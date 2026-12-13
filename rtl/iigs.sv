@@ -463,15 +463,17 @@ module iigs
                 cpu_dout;
 
   assign we = hdd_dma ? hdd_dma_we : ~cpu_we_n;
-  assign valid = cpu_vpa | cpu_vda;
+  assign valid = hdd_dma | cpu_vpa | cpu_vda;
+  wire   io_valid = IO & valid;
   
   // φ2 is a clock ENABLE, not a clock - always use CLK_14M as clock
 
   wire slowram_we;
 
   // IWM device select ($C0E0-$C0EF)
-  wire iwm_device_select = IO & (cpu_addr[7:4] == 4'hE);
+  wire iwm_device_select = io_valid & (cpu_addr[7:4] == 4'hE);
 
+`ifdef DEBUG_IO
   // Debug: IOLC inhibit testing
   always @(posedge CLK_14M) begin
     if (phi2 && addr_bef[15:8] == 8'hC0 && (bank_bef == 8'h00 || bank_bef == 8'h01) && shadow[6]) begin
@@ -479,11 +481,12 @@ module iigs
                bank_bef, addr_bef, we, IO, fastram_ce, shadow, din, cpu_din);
     end
   end
+`endif
 
   // Combinational ADB read detection - bypasses io_dout timing issue for ADB reads
   // ADB addresses: $C000, $C010, $C024, $C025, $C026, $C027, $C044, $C045
   // NOTE: $C064-$C067 are paddle timer reads, $C070 is paddle trigger - NOT ADB
-  wire adb_read = IO & ~we & (
+  wire adb_read = io_valid & ~we & (
     addr_bef[7:0] == 8'h00 |  // $C000 - Keyboard data
     addr_bef[7:0] == 8'h10 |  // $C010 - Keyboard strobe
     addr_bef[7:0] == 8'h24 |  // $C024 - Mouse data
@@ -494,9 +497,10 @@ module iigs
     addr_bef[7:0] == 8'h45    // $C045 - Mouse Y (alternate)
   );
 
-  // Use combinational logic but add debug to detect timing issues
+  // Use combinational logic
   assign { bank_bef, addr_bef } = hdd_dma ? {DMAREG, hdd_dma_addr} : cpu_addr;
   
+`ifdef DEBUG_BANK
   // Debug: Track bank changes to detect potential timing issues
   reg [7:0] prev_bank;
   always @(posedge CLK_14M) begin
@@ -508,6 +512,7 @@ module iigs
       prev_bank <= bank_bef;
     end
   end
+`endif
 
   // ---------------------------------------------------------------------------
   // MMU: logical -> physical address translation and memory decode.
@@ -534,6 +539,7 @@ module iigs
     .bank_latch(NEWVIDEO[0]),
     .shadow_all(CYAREG[4]),
     .SLTROMSEL(SLTROMSEL),
+    .SLOTC3ROM(SLOTC3ROM),
     .INTCXROM(INTCXROM),
     .INTC8ROM(INTC8ROM),
 
@@ -845,7 +851,7 @@ module iigs
   // IO side effects (reset, write, address-sensitive)
   always_ff @(posedge CLK_14M) begin
     // Track active read cycle for SCC to one-shot cs
-    if (!(IO && ~we && (addr[11:0] >= 12'h038) && (addr[11:0] <= 12'h03b))) begin
+    if (!(io_valid && ~we && (addr[11:0] >= 12'h038) && (addr[11:0] <= 12'h03b))) begin
       scc_rd_active <= 1'b0;
     end
 `ifdef DEBUG_RESET
@@ -891,6 +897,7 @@ module iigs
 
       SLTROMSEL<=0;
       TEXTCOLOR<='hf2;
+      BORDERCOLOR<=4'h0;
       speaker_state<=0;
       DISK35<=0;
       VGCINT<=0; //23
@@ -958,7 +965,7 @@ module iigs
     end
 
     scc_cs <= 1'b0;
-    if (IO) begin
+    if (io_valid) begin
       // interrupt_clear_pulse is now auto-cleared after use, no need to clear here
       
       if (we)
@@ -988,31 +995,27 @@ module iigs
             12'h00E: begin if (iie_switch_bank) begin $display("**ALTCHARSET %x",0); ALTCHARSET<= 1'b0; end end
             12'h00F: begin if (iie_switch_bank) begin $display("**ALTCHARSET %x",1); ALTCHARSET<= 1'b1; end end
 `else
-            12'h000: begin if (iie_switch_bank) begin STORE80<= 1'b0 ; end end
-            12'h001: begin if (iie_switch_bank) begin STORE80<= 1'b1 ; end end
-            12'h002: begin if (iie_switch_bank) begin RAMRD<= 1'b0 ; end end
-            12'h003: begin if (iie_switch_bank) begin RAMRD<= 1'b1 ; end end
-            12'h004: begin if (iie_switch_bank) begin RAMWRT<= 1'b0 ; end end
-            12'h005: begin if (iie_switch_bank) begin RAMWRT<= 1'b1 ; end end
-            12'h006: begin if (iie_switch_bank) begin INTCXROM<= 1'b0; end end
-            12'h007: begin if (iie_switch_bank) begin INTCXROM <= 1'b1; end end
-            12'h008: begin if (iie_switch_bank) begin ALTZP<= 1'b0; end end
-            12'h009: begin if (iie_switch_bank) begin ALTZP<= 1'b1; end end
-            12'h00A: begin if (iie_switch_bank) begin SLOTC3ROM<= 1'b0; end end
-            12'h00B: begin if (iie_switch_bank) begin SLOTC3ROM<= 1'b1; end end
-            12'h00C: begin if (iie_switch_bank) begin EIGHTYCOL<= 1'b0; end end
-            12'h00D: begin if (iie_switch_bank) begin EIGHTYCOL<= 1'b1; end end
-            12'h00E: begin if (iie_switch_bank) begin ALTCHARSET<= 1'b0; end end
-            12'h00F: begin if (iie_switch_bank) begin ALTCHARSET<= 1'b1; end end
+            12'h000: begin if (phi2 && iie_switch_bank) begin STORE80<= 1'b0 ; end end
+            12'h001: begin if (phi2 && iie_switch_bank) begin STORE80<= 1'b1 ; end end
+            12'h002: begin if (phi2 && iie_switch_bank) begin RAMRD<= 1'b0 ; end end
+            12'h003: begin if (phi2 && iie_switch_bank) begin RAMRD<= 1'b1 ; end end
+            12'h004: begin if (phi2 && iie_switch_bank) begin RAMWRT<= 1'b0 ; end end
+            12'h005: begin if (phi2 && iie_switch_bank) begin RAMWRT<= 1'b1 ; end end
+            12'h006: begin if (phi2 && iie_switch_bank) begin INTCXROM<= 1'b0; end end
+            12'h007: begin if (phi2 && iie_switch_bank) begin INTCXROM <= 1'b1; end end
+            12'h008: begin if (phi2 && iie_switch_bank) begin ALTZP<= 1'b0; end end
+            12'h009: begin if (phi2 && iie_switch_bank) begin ALTZP<= 1'b1; end end
+            12'h00A: begin if (phi2 && iie_switch_bank) begin SLOTC3ROM<= 1'b0; end end
+            12'h00B: begin if (phi2 && iie_switch_bank) begin SLOTC3ROM<= 1'b1; end end
+            12'h00C: begin if (phi2 && iie_switch_bank) begin EIGHTYCOL<= 1'b0; end end
+            12'h00D: begin if (phi2 && iie_switch_bank) begin EIGHTYCOL<= 1'b1; end end
+            12'h00E: begin if (phi2 && iie_switch_bank) begin ALTCHARSET<= 1'b0; end end
+            12'h00F: begin if (phi2 && iie_switch_bank) begin ALTCHARSET<= 1'b1; end end
 `endif
-            12'h010, 12'h026, 12'h027, 12'h070: begin
-              // Note: $C010 (key strobe clear) now handled directly by ADB module
-              if (addr[11:0]==12'h070) begin
-                paddle_trigger <= 1'b1;  // Trigger paddle timers
-`ifdef DEBUG_IO
-                $display("PADDLE TRIGGER");
-`endif
-              end
+            12'h070: begin
+              if (phi2) paddle_trigger <= 1'b1;
+            end
+            12'h010, 12'h026, 12'h027: begin
               adb_addr <= addr[7:0];
               adb_strobe <= 1'b1;
               adb_din <= dout;
@@ -1026,42 +1029,34 @@ module iigs
                 begin
                   //key_reads<=1;
                 end
-            12'h021: ;  // MONOCHROME latch removed (write-only, never read)
-            12'h022: TEXTCOLOR <= dout;
+            12'h021: ;
+            12'h022: if (phi2) TEXTCOLOR <= dout;
 `ifdef DEBUG_IO
-            12'h023: begin $display("VGCINT 23 2 %x 1 %x",dout[2],dout[1]);VGCINT <= { VGCINT[7:3],dout[2:1],VGCINT[0]} ; end // code can only modify the enable bits
+            12'h023: if (phi2) begin $display("VGCINT 23 2 %x 1 %x",dout[2],dout[1]);VGCINT <= { VGCINT[7:3],dout[2:1],VGCINT[0]} ; end
 `else
-            12'h023: VGCINT <= { VGCINT[7:3],dout[2:1],VGCINT[0]} ; // code can only modify the enable bits
+            12'h023: if (phi2) VGCINT <= { VGCINT[7:3],dout[2:1],VGCINT[0]} ;
 `endif
-            // C028: ROMBANK register does not exist as a separate register on real Apple IIgs hardware.
-            // The Hardware Reference Manual states ROMBANK "must always be 0" and "do not modify this bit".
-            // ROMBANK is only accessible as bit 1 of STATEREG (C068), where it exists but has no functional 
-            // effect (no ROM bank switching occurs). Both KEGS and GSPlus emulators treat C028 as completely
-            // unimplemented. Any software accessing C028 is likely erroneous or written for third-party cards.
-            // 12'h028: [REMOVED - does not exist on real hardware]
 `ifdef DEBUG_IO
-            12'h029: begin $display("**NEWVIDEO %x",dout);NEWVIDEO <= dout; end
+            12'h029: if (phi2) begin $display("**NEWVIDEO %x",dout);NEWVIDEO <= dout; end
 `else
-            12'h029: NEWVIDEO <= dout;
+            12'h029: if (phi2) NEWVIDEO <= dout;
 `endif
-            12'h02b: C02BVAL <= dout; // from gsplus
+            12'h02b: if (phi2) C02BVAL <= dout;
 `ifdef DEBUG_IO
-            12'h02d: begin SLTROMSEL <= dout & 8'hF6; $display("**SLTROMSEL <= %02x (slot7_external=%0d)", dout, dout[7]); end
+            12'h02d: if (phi2) begin SLTROMSEL <= dout & 8'hF6; $display("**SLTROMSEL <= %02x (slot7_external=%0d)", dout, dout[7]); end
 `else
-            12'h02d: begin SLTROMSEL <= dout & 8'hF6; end  // bits 0,3 not implemented: physical capture reads v & F6, and C02D.3 does not change slot 3
+            12'h02d: if (phi2) begin SLTROMSEL <= dout & 8'hF6; end
 `endif
             12'h030: begin if (phi2) speaker_state <= ~speaker_state; end
-            12'h031: begin
+            12'h031: if (phi2) begin
               DISK35<= dout & 8'hc0;
 `ifdef DEBUG_VERBOSE
-              // Only log when the value actually changes to avoid flooding the log
-              // (the ROM writes $C031 on every command boundary).
               if ((dout & 8'hc0) != DISK35)
                 $display("IWM DBG: WR $C031 <= %02h (DISK35 bit6=%0d bit7=%0d)", dout, (dout>>6)&1'b1, (dout>>7)&1'b1);
 `endif
             end
             12'h032:
-              begin
+              if (phi2) begin
 `ifdef DEBUG_IO
                 $display("VGCINT 32: bit6 %x bit5 %x",dout[6],dout[5]);
 `endif
@@ -1069,7 +1064,6 @@ module iigs
                   VGCINT[6]<=1'b0;
                 if (dout[5]==1'b0)
                   VGCINT[5]<=1'b0;
-                // clear 7 if both are cleared
                 if ((VGCINT[5]==0 || dout[5]==0) && (VGCINT[6]==0 || dout[6]==0))
                   VGCINT[7]<=1'b0;
               end
@@ -1078,26 +1072,21 @@ module iigs
               prtc_strobe <= 1'b1;
               prtc_addr <= ~addr[0];
               prtc_din <= dout;
-              if (~addr[0])
-                BORDERCOLOR=dout[3:0];
+              if (~addr[0] && phi2)
+                BORDERCOLOR <= dout[3:0];
             end
-            12'h035: begin
+            12'h035: if (phi2) begin
 `ifdef DEBUG_IO
               $display("SHADOW_REG_WRITE: old=%08b new=%08b", shadow, dout);
-              $display("  bit0(TXT1):%b->%b bit1(HGR1):%b->%b bit2(HGR2):%b->%b bit3(SHGR):%b->%b",
-                       shadow[0], dout[0], shadow[1], dout[1], shadow[2], dout[2], shadow[3], dout[3]);
-              $display("  bit4(AUX):%b->%b bit5(TXT2):%b->%b bit6(LC):%b->%b bit7(RSVD):%b->%b",
-                       shadow[4], dout[4], shadow[5], dout[5], shadow[6], dout[6], shadow[7], dout[7]);
-              $display("  TXT1_shadow_enable: %b->%b (0=active)", shadow[0], dout[0]);
 `endif
               shadow <= dout;
             end
 `ifdef DEBUG_IO
-            12'h036: begin $display("__CYAREG %x",dout);CYAREG <= dout; end
+            12'h036: if (phi2) begin $display("__CYAREG %x",dout);CYAREG <= dout; end
 `else
-            12'h036: begin CYAREG <= dout; end
+            12'h036: if (phi2) begin CYAREG <= dout; end
 `endif
-            12'h037: DMAREG <= dout;
+            12'h037: if (phi2) DMAREG <= dout;
             // SCC (Serial Communications Controller) - Zilog 8530
             12'h038, 12'h039, 12'h03a, 12'h03b: begin
 	      if (phi2) begin
@@ -1123,7 +1112,7 @@ module iigs
 `ifdef DEBUG_IRQ
               $display("INTEN: %02x -> %02x",INTEN,{INTEN[7:5],dout[4:0]});
 `endif
-              INTEN <= {INTEN[7:5],dout[4:0]};
+              if (phi2) INTEN <= {INTEN[7:5],dout[4:0]};
 `ifdef DEBUG_IRQ
               if (~dout[3]) $display("INTEN: VBL interrupt disabled, will be cleared centrally");
               if (~dout[4]) $display("INTEN: Quarter-second interrupt disabled, will be cleared centrally");
@@ -1152,24 +1141,24 @@ module iigs
             12'h05e: begin if (!zip_unlocked) begin $display("**CLRAN3"); AN3<=1'b0; end end  // CLRAN3 (annunciator only while ZipGS locked)
             12'h05f: begin if (!zip_unlocked) begin $display("**SETAN3"); AN3<=1'b1; end end  // SETAN3 (annunciator only while ZipGS locked)
 `else
-            12'h050: begin TEXTG<=1'b0;end
-            12'h051: begin TEXTG<=1'b1;end
-            12'h052: begin MIXG<=1'b0;end
-            12'h053: begin MIXG<=1'b1;end
-            12'h054: begin PAGE2<=1'b0; end
-            12'h055: begin PAGE2<=1'b1; end
-            12'h056: begin HIRES_MODE<=1'b0; end // LORES - turn off hi-res
-            12'h057: begin HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
-            12'h05e: begin if (!zip_unlocked) AN3<=1'b0; end  // CLRAN3 (annunciator only while ZipGS locked)
-            12'h05f: begin if (!zip_unlocked) AN3<=1'b1; end  // SETAN3 (annunciator only while ZipGS locked)
+            12'h050: if (phi2) begin TEXTG<=1'b0;end
+            12'h051: if (phi2) begin TEXTG<=1'b1;end
+            12'h052: if (phi2) begin MIXG<=1'b0;end
+            12'h053: if (phi2) begin MIXG<=1'b1;end
+            12'h054: if (phi2) begin PAGE2<=1'b0; end
+            12'h055: if (phi2) begin PAGE2<=1'b1; end
+            12'h056: if (phi2) begin HIRES_MODE<=1'b0; end // LORES - turn off hi-res
+            12'h057: if (phi2) begin HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
+            12'h05e: if (phi2) begin if (!zip_unlocked) AN3<=1'b0; end  // CLRAN3 (annunciator only while ZipGS locked)
+            12'h05f: if (phi2) begin if (!zip_unlocked) AN3<=1'b1; end  // SETAN3 (annunciator only while ZipGS locked)
 `endif
             // $C068: bit0 stays high during boot sequence, why?
             // if bit0=1 it means that internal ROM at SCx00 is selected
             // does it mean slot cards are not accessible?
 `ifdef DEBUG_IO
-            12'h068: begin $display("** WR68: %x  ALTZP %x PAGE2 %x RAMRD %x RAMWRT %x RDROM %x LCRAM2 %x ROMBANK %x INTCXROM %x ",dout,dout[7],dout[6],dout[5],dout[4],dout[3],dout[2],dout[1],dout[0]); {ALTZP,PAGE2,RAMRD,RAMWRT,RDROM,LCRAM2,ROMBANK,INTCXROM} <= {dout[7:4],dout[3],dout[2:0]}; end
+            12'h068: if (phi2) begin $display("** WR68: %x  ALTZP %x PAGE2 %x RAMRD %x RAMWRT %x RDROM %x LCRAM2 %x ROMBANK %x INTCXROM %x ",dout,dout[7],dout[6],dout[5],dout[4],dout[3],dout[2],dout[1],dout[0]); {ALTZP,PAGE2,RAMRD,RAMWRT,RDROM,LCRAM2,ROMBANK,INTCXROM} <= {dout[7:4],dout[3],dout[2:0]}; end
 `else
-            12'h068: begin {ALTZP,PAGE2,RAMRD,RAMWRT,RDROM,LCRAM2,ROMBANK,INTCXROM} <= {dout[7:4],dout[3],dout[2:0]}; end
+            12'h068: if (phi2) begin {ALTZP,PAGE2,RAMRD,RAMWRT,RDROM,LCRAM2,ROMBANK,INTCXROM} <= {dout[7:4],dout[3],dout[2:0]}; end
 `endif
 
 
@@ -1332,11 +1321,7 @@ module iigs
 `endif
             end
             12'h070: begin
-              // Paddle trigger - NOT an ADB address
-              paddle_trigger <= 1'b1;
-`ifdef DEBUG_IO
-              $display("PADDLE TRIGGER (READ)");
-`endif
+              if (phi2) paddle_trigger <= 1'b1;
             end
             // NOTE: $C064-$C067 are paddle timer reads, handled below at lines 1205-1208
 
@@ -1366,7 +1351,7 @@ module iigs
             // (HORIZCNT) read handlers. clear_vgcint there clears the scanline status bit (5)
             // and only clears the any-pending bit (7) when the 1-second status (6) is also
             // clear -- so we mirror that exactly. The 1-second interrupt is left untouched.
-            12'h02e, 12'h02f: begin
+            12'h02e, 12'h02f: if (phi2) begin
               VGCINT[5] <= 1'b0;
               if (VGCINT[6] == 1'b0)
                 VGCINT[7] <= 1'b0;
@@ -1428,16 +1413,16 @@ module iigs
             12'h05e: begin if (!zip_unlocked) begin $display("**CLRAN3"); AN3<=1'b0; end end  // CLRAN3 (annunciator only while ZipGS locked)
             12'h05f: begin if (!zip_unlocked) begin $display("**SETAN3"); AN3<=1'b1; end end  // SETAN3 (annunciator only while ZipGS locked)
 `else
-            12'h050: begin TEXTG<=1'b0;end
-            12'h051: begin TEXTG<=1'b1;end
-            12'h052: begin MIXG<=1'b0;end
-            12'h053: begin MIXG<=1'b1;end
-            12'h054: begin PAGE2<=1'b0; end
-            12'h055: begin PAGE2<=1'b1; end
-            12'h056: begin HIRES_MODE<=1'b0; end // LORES - turn off hi-res
-            12'h057: begin HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
-            12'h05e: begin if (!zip_unlocked) AN3<=1'b0; end  // CLRAN3 (annunciator only while ZipGS locked)
-            12'h05f: begin if (!zip_unlocked) AN3<=1'b1; end  // SETAN3 (annunciator only while ZipGS locked)
+            12'h050: if (phi2) begin TEXTG<=1'b0;end
+            12'h051: if (phi2) begin TEXTG<=1'b1;end
+            12'h052: if (phi2) begin MIXG<=1'b0;end
+            12'h053: if (phi2) begin MIXG<=1'b1;end
+            12'h054: if (phi2) begin PAGE2<=1'b0; end
+            12'h055: if (phi2) begin PAGE2<=1'b1; end
+            12'h056: if (phi2) begin HIRES_MODE<=1'b0; end // LORES - turn off hi-res
+            12'h057: if (phi2) begin HIRES_MODE<=1'b1; end // LORES - turn on hi-res
+            12'h05e: if (phi2) begin if (!zip_unlocked) AN3<=1'b0; end  // CLRAN3 (annunciator only while ZipGS locked)
+            12'h05f: if (phi2) begin if (!zip_unlocked) AN3<=1'b1; end  // SETAN3 (annunciator only while ZipGS locked)
 `endif
             // Joystick/Paddle I/O
             12'h061: begin
@@ -1661,15 +1646,18 @@ module iigs
 `ifdef DEBUG_VERBOSE
       $display("VGC scanline_irq: set VGCINT[5]=1 (enable=%0d)", VGCINT[1]);
 `endif
-      if (VGCINT[1]) // if it is enabled, set the bit
+      if (VGCINT[1])
         begin
+`ifdef DEBUG_IRQ
           $display("firing scanline");
+`endif
           VGCINT[7]<=1'b1;
         end
     end
-    if (onesecond_irq & VGCINT[2]) begin
+    if (onesecond_irq) begin
       VGCINT[6]<=1'b1;
-      VGCINT[7]<=1'b1;
+      if (VGCINT[2])
+        VGCINT[7]<=1'b1;
 `ifdef DEBUG_VERBOSE
       $display("VGC 1-second irq: set VGCINT[6]=1");
 `endif
@@ -1925,6 +1913,7 @@ wire [7:0] mega2_float = !m2_bus_driven ? cpu_last_bus :
 // Floating bus: reads from non-existent RAM banks return the bank number.
 // On ROM 01, banks FC/FD are unpopulated and read the same way (physical capture).
 wire [7:0] floating_bus = ((bank_bef >= RAMSIZE && bank_bef < 8'hE0) ||
+                           (bank_bef >= 8'hE2 && bank_bef <= 8'hFB) ||
                            (rom_select && (bank_bef == 8'hFC || bank_bef == 8'hFD))) ? bank_bef : 8'h80;
 
 wire [7:0] din =
@@ -2116,11 +2105,14 @@ wire ready_out;
   end
 `endif
 
+  wire snd_busy;
+  wire snd_busy_stall = accel_active & snd_busy & io_valid & (addr_bef[11:2] == 10'h00F);
+
   P65C816 cpu(
               .CLK(CLK_14M),
               .RST_N(~reset),
               .CE(phi2),
-              .RDY_IN(~hdd_dma & ~mem_stall & ~uth_stall),
+              .RDY_IN(~hdd_dma & ~mem_stall & ~uth_stall & ~snd_busy_stall),
               .NMI_N(twgs_nmi_n),
               .IRQ_N(cpu_irq_n),
               .ABORT_N(1'b1),
@@ -2190,7 +2182,7 @@ wire ready_out;
 
       // Handle C047 clear on BOTH read and write (scope to IO region)
       // Reference emulators (Clemens, GSplus) clear VBL/QSEC on both read and write operations
-      if (IO && phi2 && (addr_bef[11:0] == 12'h047)) begin
+      if (io_valid && phi2 && (addr_bef[11:0] == 12'h047)) begin
         interrupt_clear_pulse <= 1'b1;
 `ifdef DEBUG_VERBOSE
         if (we) begin
@@ -2598,7 +2590,7 @@ wire ready_out;
             .ca(),
             .CLK_14M(CLK_14M),
             .clk_7M_en(clk_7M_en),
-            .ph0_en(phi2),    // Gate on CPU clock (ph2_en) not raw ph0 to prevent double-fire during sync waits
+            .ph0_en(phi2 & ~hdd_dma & ~mem_stall & ~uth_stall & ~snd_busy_stall),
             .reset(reset),
             .select(snd_strobe),
             .wr(snd_rw),
@@ -2608,6 +2600,7 @@ wire ready_out;
             .sound_out_l(AUDIO_L),
             .sound_out_r(AUDIO_R),
             .irq(snd_irq),
+            .busy(snd_busy),
             .speaker_state(speaker_state),
             .audio_mode(audio_mode)
             );
@@ -2726,7 +2719,7 @@ wire ready_out;
       .we         (we),
       .din        (dout),
       .dout       (ssc_card_dout),
-      .cycle_end  (phi2 & ~hdd_dma & ~mem_stall & ~uth_stall),
+      .cycle_end  (phi2 & ~hdd_dma & ~mem_stall & ~uth_stall & ~snd_busy_stall),
       .irq        (ssc_card_irq),
       .txd        (ssc_card_txd),
       .rxd        (ssc_enable ? act_rxd_in   : 1'b1),
@@ -2867,7 +2860,7 @@ wire [7:0] zip_slot_delay;
 // cycle, same pattern as the $C030 speaker toggle). IO already excludes
 // EXTERNAL_IO and non-I/O banks. zip_regs_en=0 (OSD Card is not ZipGS)
 // blocks the unlock sequence so the Zip never becomes visible.
-wire       zip_wr_stb = IO && we && phi2 && (addr_bef[7:3] == 5'b01011) && zip_regs_en;
+wire       zip_wr_stb = io_valid && we && phi2 && (addr_bef[7:3] == 5'b01011) && zip_regs_en;
 // All software-visibility consumers (read overlay, AN3 write guards, fast
 // register timing) key off this; forcing it low with zip_regs_en also covers
 // a mid-session OSD disable while software had the Zip unlocked.
@@ -2996,6 +2989,7 @@ wire twgs_chain_sig = twgs_present && !twgs_boot_armed && phi2 &&
                       cpu_vda && !cpu_vpa && !we &&
                       bank_bef == 8'h00 && addr_bef == 16'hFFFC &&
                       twgs_last_pbr == 8'hBC;
+reg  [3:0]  twgs_disp_cnt;
 always @(posedge CLK_14M) begin
   if (reset) begin
     twgs_nmi_state <= 2'd0;
@@ -3004,6 +2998,7 @@ always @(posedge CLK_14M) begin
     twgs_nmi_tries <= 4'd0;
     twgs_nmi_win   <= 16'd0;
     twgs_nmi_wait  <= 1'b0;
+    twgs_disp_cnt  <= 4'd0;
   end else begin
     if (twgs_nmi_pulse != 7'd0) twgs_nmi_pulse <= twgs_nmi_pulse - 7'd1;
     case (twgs_nmi_state)
@@ -3012,21 +3007,22 @@ always @(posedge CLK_14M) begin
               twgs_nmi_cnt   <= 26'd0;
               twgs_nmi_tries <= 4'd0;
               twgs_nmi_wait  <= 1'b0;
+              twgs_disp_cnt  <= 4'd0;
             end
       2'd1: begin
-              // Count only while execution is OUTSIDE bank $BC: the firmware
-              // has an early $00FFFC sanity read too, but it keeps executing
-              // in $BC afterwards -- the countdown holds until the real
-              // handoff (after which the firmware never runs again), so the
-              // NMI lands 2.5 s into the IIgs ROM's own boot.
               if (!twgs_nmi_wait) begin
-                if (twgs_last_pbr != 8'hBC)
+                if (twgs_last_pbr != 8'hBC) begin
                   twgs_nmi_cnt <= twgs_nmi_cnt + 26'd1;
+                  if (twgs_disp_hit) begin
+                    if (twgs_disp_cnt == 4'd8)
+                      twgs_nmi_wait <= 1'b1;
+                    else
+                      twgs_disp_cnt <= twgs_disp_cnt + 4'd1;
+                  end
+                end
                 if (twgs_nmi_cnt == TWGS_NMI_DELAY)
                   twgs_nmi_wait <= 1'b1;
               end else if (twgs_disp_hit) begin
-                // Fire on the dispatcher's PLY so the NMI is taken right
-                // before its RTL (see twgs_disp_ply above).
                 twgs_nmi_state <= 2'd2;
                 twgs_nmi_pulse <= 7'd127;   // ~9 us low: clean edge
                 twgs_nmi_win   <= 16'd0;
@@ -3127,7 +3123,7 @@ reg [14:0] iwm_holdoff;
 always @(posedge CLK_14M) begin
   if (reset)
     iwm_holdoff <= 15'd0;
-  else if (phi2 && IO && addr_bef[7:4] == 4'hE)
+  else if (phi2 && io_valid && addr_bef[7:4] == 4'hE)
     iwm_holdoff <= 15'd28636;               // 2 ms at 14.318 MHz
   else if (iwm_holdoff != 15'd0)
     iwm_holdoff <= iwm_holdoff - 15'd1;
@@ -3141,10 +3137,10 @@ end
 // So each access arms a retriggerable native-speed window (same mechanism as
 // iwm_holdoff). Without this the boot beep is ~8x too high and paddles peg when
 // accelerated. Unconditional: it only affects fast_thresh while accelerating.
-wire acc_spkr  = phi2 && IO && (addr_bef[7:0] == 8'h30);   // $C030 speaker toggle
-wire acc_ptrig = phi2 && IO && (addr_bef[7:4] == 4'h7);    // $C070-$C07F paddle trigger
-wire acc_pdl   = phi2 && IO && (addr_bef[7:2] == 6'h19);   // $C064-$C067 paddle read
-wire acc_ctr   = phi2 && IO && (addr_bef[7:1] == 7'h17);   // $C02E/$C02F video counter
+wire acc_spkr  = phi2 && io_valid && (addr_bef[7:0] == 8'h30);   // $C030 speaker toggle
+wire acc_ptrig = phi2 && io_valid && (addr_bef[7:0] == 8'h70);   // $C070 paddle trigger (NOT $C071-$C07F IRQ ROM!)
+wire acc_pdl   = phi2 && io_valid && (addr_bef[7:2] == 6'h19);   // $C064-$C067 paddle read
+wire acc_ctr   = phi2 && io_valid && (addr_bef[7:1] == 7'h17);   // $C02E/$C02F video counter
 reg [15:0] beep_holdoff;
 reg [15:0] pdl_holdoff;
 reg [15:0] counter_holdoff;
@@ -3248,6 +3244,7 @@ clock_divider clk_div_inst (
     .we(we),
     .valid(valid),
     .is_rom_access(rom_ce),
+    .rom_select(rom_select),
     .reset(reset),
     .stretch(1'b0),  // legacy unused stretch input (superseded by ph0_*_vid below)
     .disk_motor_hold(iwm_enbl),  // IWM /ENBL (with mode-bit-2 holdover) keeps 1 MHz through spin-down, 3.5" too

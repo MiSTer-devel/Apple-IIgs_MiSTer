@@ -161,7 +161,7 @@ module zipgs_regs (
       unlock    <= 3'd0;
       disabled  <= 1'b1;      // power-on: acceleration off (native machine)
       sp        <= 4'd0;      // 100% (of the enabled speed) once engaged
-      speed_reg <= 3'd0;
+      speed_reg <= 3'd3;      // 7.16 MHz ready when software writes $C05B enable
       reg_c059  <= 8'h57;     // KEGS/GSplus power on with $5F; we clear bit 3
                               // (CPS follow OFF) as a deliberate divergence —
                               // following $C036 bit 7 during the Zip CDA speed
@@ -188,7 +188,7 @@ module zipgs_regs (
         if (host_speed != (disabled ? 3'd0 : speed_reg)) begin
           if (host_speed == 3'd0) begin
             disabled  <= 1'b1;
-            speed_reg <= 3'd0;
+            speed_reg <= sp_to_code(sp);
           end else begin
             disabled  <= 1'b0;
             speed_reg <= host_speed;
@@ -218,6 +218,7 @@ module zipgs_regs (
             end
             else if ((wr_data & 8'hF0) == 8'hA0) unlock <= 3'd0;
             else if (zip_unlocked)               disabled <= 1'b1;
+            else                                 unlock <= 3'd0;
           end
           3'h3: if (zip_unlocked) disabled <= 1'b0;              // $C05B: enable
           3'h5: if (zip_unlocked) begin                          // $C05D: speed

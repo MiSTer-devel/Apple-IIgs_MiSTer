@@ -14,6 +14,7 @@ module clock_divider (
     input wire we,                     // Write enable signal
     input wire valid,                  // VPA|VDA: bus cycle is valid (address bus meaningful)
     input wire is_rom_access,          // True when accessing ROM (refresh hidden)
+    input wire rom_select,             // 1 = ROM1 (no TXT2 shadow), 0 = ROM3
 
     // Fast-cycle length in CLK_14M ticks minus one (accelerator speed step).
     // 4 = native 5-tick / 2.864 MHz; 3 = 3.58; 2 = 4.77; 1 = 7.16; 0 = 14.32.
@@ -105,10 +106,12 @@ wire [3:0] eff_thresh_now = dma_active ? 4'd4 : fast_thresh;
 // SDRAM_SIM coherency checker (stale ROM fetch right after a boot
 // floppy-scan hold-off at --speed 4; the 14.3 MHz GS/OS boot corruption).
 // Reset value = native.
-reg [3:0] eff_thresh = 4'd4;
+reg [3:0]  eff_thresh = 4'd4;
+wire [3:0] active_thresh = (eff_thresh < eff_thresh_now) ? eff_thresh_now : eff_thresh;
+wire       fast_downshift;
 always @(posedge clk_14M) begin
-    if (reset)       eff_thresh <= 4'd4;
-    else if (ph2_en) eff_thresh <= eff_thresh_now;
+    if (reset)                        eff_thresh <= 4'd4;
+    else if (ph2_en || fast_downshift) eff_thresh <= eff_thresh_now;
 end
 
 // Combinational mirror of the registered slowMem classification below (keep
@@ -122,11 +125,14 @@ end
 // so the hold can never trigger and native timing is bit-identical.
 // $C058-$C05F while the Zip registers are unlocked: on-card, full speed
 wire zipreg_access = zipregs_fast && (addr[15:3] == 13'b1100000001011);
+wire fpi_shd_bank  = (bank == 8'h00 || bank == 8'h01 || (cyareg[4] && bank >= 8'h02 && bank <= 8'h7F));
+wire fpi_io_bank   = fpi_shd_bank && !shadow[6];
+wire odd_fpi_bank  = bank[0];
 
 wire slow_class_now = valid && !zipreg_access && (
-     (slot_access && fast_thresh != 4'd4) ||
+     slot_access ||
      (bank == 8'hE0 || bank == 8'hE1) ||
-     ( (bank == 8'h00 || bank == 8'h01) && addr[15:8] == 8'hC0 && !shadow[6] &&
+     ( fpi_io_bank && addr[15:8] == 8'hC0 &&
        !(
          (addr == 16'hC02D && !we) ||
          (addr == 16'hC035) ||
@@ -136,13 +142,13 @@ wire slow_class_now = valid && !zipreg_access && (
          (addr >= 16'hC071 && addr <= 16'hC07F)
        )
      ) ||
-     (we && (bank == 8'h00 || bank == 8'h01) &&
+     (we && fpi_shd_bank &&
         (
             (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||
-            (addr >= 16'h0800 && addr <= 16'h0BFF && ~shadow[5]) ||
-            (addr >= 16'h2000 && addr <= 16'h3FFF && ~shadow[1] && !(bank == 8'h01 && shadow[4])) ||
-            (addr >= 16'h4000 && addr <= 16'h5FFF && ~shadow[2] && !(bank == 8'h01 && shadow[4])) ||
-            (addr >= 16'h2000 && addr <= 16'h9FFF && bank == 8'h01 && ~shadow[3])
+            (addr >= 16'h0800 && addr <= 16'h0BFF && ~shadow[5] && ~rom_select) ||
+            (addr >= 16'h2000 && addr <= 16'h3FFF && ~shadow[1] && !(odd_fpi_bank && shadow[4])) ||
+            (addr >= 16'h4000 && addr <= 16'h5FFF && ~shadow[2] && !(odd_fpi_bank && shadow[4])) ||
+            (addr >= 16'h2000 && addr <= 16'h9FFF && odd_fpi_bank && ~shadow[3])
         )
      ));
 reg [3:0]  refresh_counter;    // Refresh cycle counter (every 9th cycle)
@@ -253,9 +259,8 @@ wire accel_active = (fast_thresh != 4'd4);
 // prevents ph2_en_r from rising while slow_class_now is set, so the gate
 // never sees a 1 to suppress).
 reg  ph2_en_r;
-// Note: keyed off the LATCHED eff_thresh (not live fast_thresh) so the gate
-// agrees with the cycle length actually in effect for the current cycle.
-wire fast_escape = (eff_thresh != 4'd4) && !dma_active && !slow && !slowMem && slow_class_now;
+assign fast_downshift = ph2_en_r && (eff_thresh < eff_thresh_now) && !slow && !slowMem;
+wire fast_escape = ((eff_thresh != 4'd4) && !dma_active && !slow && !slowMem && slow_class_now) || fast_downshift;
 assign ph2_en = ph2_en_r & ~fast_escape;
 
 wire slow_request = (cyareg[7] == 1'b0 && !accel_active) ||
@@ -298,29 +303,29 @@ always @(posedge clk_14M) begin
         // Track motor state UNCONDITIONALLY (like MAME does)
         // The cyareg bits gate whether motor forces slow mode (in slow_request), not tracking
 
-        if (IO && addr == 16'hC0C9) begin
+        if (valid && IO && addr == 16'hC0C9) begin
             waitforC0C8 <= 1;
         end
-        if (IO && addr == 16'hC0D9) begin
+        if (valid && IO && addr == 16'hC0D9) begin
             waitforC0D8 <= 1;
         end
-        if (IO && addr == 16'hC0E9) begin
+        if (valid && IO && addr == 16'hC0E9) begin
             waitforC0E8 <= 1;
         end
-        if (IO && addr == 16'hC0F9) begin
+        if (valid && IO && addr == 16'hC0F9) begin
             waitforC0F8 <= 1;
         end
 
-        if (waitforC0C8 && IO && addr == 16'hC0C8) begin
+        if (waitforC0C8 && valid && IO && addr == 16'hC0C8) begin
             waitforC0C8 <= 0;
         end
-        if (waitforC0D8 && IO && addr == 16'hC0D8) begin
+        if (waitforC0D8 && valid && IO && addr == 16'hC0D8) begin
             waitforC0D8 <= 0;
         end
-        if (waitforC0E8 && IO && addr == 16'hC0E8) begin
+        if (waitforC0E8 && valid && IO && addr == 16'hC0E8) begin
             waitforC0E8 <= 0;
         end
-        if (waitforC0F8 && IO && addr == 16'hC0F8) begin
+        if (waitforC0F8 && valid && IO && addr == 16'hC0F8) begin
             waitforC0F8 <= 0;
         end
 
@@ -405,13 +410,9 @@ always @(posedge clk_14M) begin
         // internal cycles are always fast (no memory access occurring).
         slowMem <= 1'b0;
         if ( valid && !zipreg_access && (
-             (slot_access && fast_thresh != 4'd4) ||
+             slot_access ||
              (bank == 8'hE0 || bank == 8'hE1) ||
-             ( (bank == 8'h00 || bank == 8'h01) && addr[15:8] == 8'hC0 && !shadow[6] &&
-               // IOLC shadow gate: $C0xx in banks 00/01 is real I/O (slow) only when
-               // I/O+LanguageCard shadowing is enabled (shadow[6]=0). When inhibited
-               // (shadow[6]=1) it is plain fast RAM and must not incur a SYNC penalty.
-               // Matches gssquared is_iolc_shadowed(); normal operation has shadow[6]=0.
+             ( fpi_io_bank && addr[15:8] == 8'hC0 &&
                !(
                  (addr == 16'hC02D && !we_reg) ||   // Slot ROM Select: read-fast, write-slow
                  (addr == 16'hC035) ||               // Shadow register: always fast
@@ -421,15 +422,13 @@ always @(posedge clk_14M) begin
                  (addr >= 16'hC071 && addr <= 16'hC07F)  // Interrupt ROM: always fast
                )
              ) ||
-             (we_reg && (bank == 8'h00 || bank == 8'h01) &&
+             (we_reg && fpi_shd_bank &&
                 (
-                    // Shadow bits are "inhibit" flags: bit=0 means shadow ENABLED (slow access)
-                    // bit=1 means shadow DISABLED (fast access). Use inverted bits for slowMem.
-                    (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||                              // Text 1
-                    (addr >= 16'h0800 && addr <= 16'h0BFF && ~shadow[5]) ||                              // Text 2
-                    (addr >= 16'h2000 && addr <= 16'h3FFF && ~shadow[1] && !(bank == 8'h01 && shadow[4])) || // HiRes 1
-                    (addr >= 16'h4000 && addr <= 16'h5FFF && ~shadow[2] && !(bank == 8'h01 && shadow[4])) || // HiRes 2
-                    (addr >= 16'h2000 && addr <= 16'h9FFF && bank == 8'h01 && ~shadow[3])                // SHR (bank 01)
+                    (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||
+                    (addr >= 16'h0800 && addr <= 16'h0BFF && ~shadow[5] && ~rom_select) ||
+                    (addr >= 16'h2000 && addr <= 16'h3FFF && ~shadow[1] && !(odd_fpi_bank && shadow[4])) ||
+                    (addr >= 16'h4000 && addr <= 16'h5FFF && ~shadow[2] && !(odd_fpi_bank && shadow[4])) ||
+                    (addr >= 16'h2000 && addr <= 16'h9FFF && odd_fpi_bank && ~shadow[3])
                 )
              )
            ))
@@ -579,8 +578,8 @@ always @(posedge clk_14M) begin
             // At accelerated speeds, hold the fire while the current access
             // classifies slow (slow_class_now) so the registered slowMem can
             // reroute it to a sync cycle — see the comment at slow_class_now.
-            if (ph2_counter >= (fast_stretch ? (eff_thresh + 4'd2) : eff_thresh)
-                && !(slow_class_now && eff_thresh != 4'd4)) begin
+            if (ph2_counter >= (fast_stretch ? (active_thresh + 4'd2) : active_thresh)
+                && !(slow_class_now && active_thresh != 4'd4)) begin
                 ph2_counter <= 4'd0;
                 ph2_en_r <= 1'b1;
                 fast_stretch <= 1'b0;       // stretch consumed

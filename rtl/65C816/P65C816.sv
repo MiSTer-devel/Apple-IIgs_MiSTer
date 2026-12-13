@@ -631,7 +631,7 @@ module P65C816
    // Do not gate writes on reset/interrupt state here; microcode controls sequencing.
    always @* begin
       WE = 1'b1;
-      if (MC.OUT_BUS != 3'b000)
+      if (MC.OUT_BUS != 3'b000 && !IsResetInterrupt)
          WE = 1'b0;
    end
 
@@ -883,10 +883,10 @@ module P65C816
          4'b0110 :
             ADDR_BUS = {8'h00, ((AA[15:0]) + ADDR_INC)};
          4'b0011, 4'b0111 :
-            if (EF == 1'b0 || MC.ADDR_BUS[2] == 1'b0 || D[7:0] != 8'h00)
+            if (EF == 1'b0 || !(MC.ADDR_BUS[2] || IR[4:0] == 5'b10001 || IR[4:0] == 5'b10010) || D[7:0] != 8'h00)
                ADDR_BUS = {8'h00, (DX + ADDR_INC)};
             else
-               // Emulation mode with DL=0: force page wrapping
+               // Emulation mode with DL=0: force page wrapping for (dp,X), (dp),Y, and (dp)
                ADDR_BUS = {8'h00, DX[15:8], DX[7:0] + ADDR_INC[7:0]};
          4'b1000 :
             // Stack addressing variant A:
@@ -1025,18 +1025,15 @@ module P65C816
       else
          MLB = 1'b1;
 
-      if (LAST_CYCLE == 1'b1 & STATE == 1 & MC.VA == 2'b00)
-         twoCls = 1'b1;
-      else
-         twoCls = 1'b0;
+      twoCls = 1'b0;
 
       if ((IsBRKInterrupt == 1'b1 | IsCOPInterrupt == 1'b1) & STATE == 1 & GotInterrupt == 1'b0)
          softInt = 1'b1;
       else
          softInt = 1'b0;
 
-      VDA = MC.VA[1];
-      VPA = MC.VA[0] | (twoCls & ((IRQ_ACTIVE & (~P[2])) | NMI_ACTIVE)) | softInt;
+      VDA = MC.VA[1] & ~(GotInterrupt & (STATE == 4'd0));
+      VPA = (MC.VA[0] & ~(GotInterrupt & (STATE == 4'd0))) | softInt;
    end
 
    assign RDY_OUT = EN;

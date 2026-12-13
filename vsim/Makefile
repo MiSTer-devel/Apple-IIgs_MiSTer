@@ -190,6 +190,12 @@ audiotest:
 	(cd obj_dir_audio; make -f Vsound.mk)
 	./obj_dir_audio/Vaudio_tb
 
+# Standalone 65C816 CPU + FPI/CYA clock_divider + ZipGS unit test.
+cputest:
+	$V -cc --exe --top-module cpu_clk_top --Mdir ./obj_dir_cpu -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/65C816 -CFLAGS "-O2" rtl/cpu_clk_top.sv ../rtl/65C816/P65C816_pkg.sv ../rtl/65C816/P65C816.sv ../rtl/65C816/AddrGen.sv ../rtl/65C816/BCDAdder.v ../rtl/65C816/AddSubBCD.sv ../rtl/65C816/ALU.sv ../rtl/65C816/bit_adder.v ../rtl/65C816/adder4.v ../rtl/65C816/mcode.sv ../rtl/clock_divider.v ../rtl/zipgs_regs.sv cpu_clk_tb.cpp -o Vcpu_tb
+	(cd obj_dir_cpu; make -f Vcpu_clk_top.mk)
+	./obj_dir_cpu/Vcpu_tb
+
 # Standalone Z8530 SCC hardware accuracy unit test.
 scctest:
 	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl --top-module scc_top --Mdir ./obj_dir_scc8530 -CFLAGS "-O2" \
@@ -211,4 +217,4 @@ ssctest:
 
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_audio obj_dir_scc8530 obj_dir_modem obj_dir_ssc
+	rm -rf obj_dir_mmu obj_dir_audio obj_dir_cpu

@@ -16,7 +16,8 @@ module soundglu
    output reg [3:0]  volume,
    output reg        ram_wr,
    output reg        doc_wr,
-   output reg        doc_host_en
+   output reg        doc_host_en,
+   output wire       busy
    );
 
    localparam [1:0] ST_IDLE      = 2'd0;
@@ -30,6 +31,7 @@ module soundglu
    reg       exec_ram;
    reg       exec_wr;
    reg [7:0] read_data_reg;
+   assign busy = (sound_cycle_state != ST_IDLE);
 
    initial begin
       volume = 4'd12;

@@ -14,6 +14,7 @@ module sound
     output [15:0]     sound_out_r,
     output [3:0]      ca,
     output            irq,
+    output            busy,
     input             speaker_state,
     input [1:0]       audio_mode);
 
@@ -142,7 +143,8 @@ module sound
       .volume(glu_volume),
       .ram_wr(ram_wr),
       .doc_wr(doc_wr),
-      .doc_host_en(doc_host_en));
+      .doc_host_en(doc_host_en),
+      .busy(busy));
 
    syncram ram(
       .clk(CLK_14M),
