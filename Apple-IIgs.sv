@@ -117,6 +117,7 @@ localparam CONF_STR = {
 	"P2O[30:29],Network,eth0,macvlan,tap0,eth1;",
 	"P3,Video;",
 	"P3-;",
+	"P3O[47:45],Monitor,Color RGB (Std),Composite ($C021),Mono White,Mono Green,Mono Amber;",
 	"P3O[122:121],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"P3O[32:31],Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
 	"P3O[33],Vertical crop,Off,216p(5x);",
@@ -577,6 +578,7 @@ iigs iigs (
 	.hps_uart_mode(hps_uart_mode),
 	.hps_uart_speed(hps_uart_speed),
 	.audio_mode(status[44:43]),
+	.monitor_type(status[47:45]),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),

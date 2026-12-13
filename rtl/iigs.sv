@@ -246,6 +246,7 @@ module iigs
     input  [7:0]  hps_uart_mode,
     input  [31:0] hps_uart_speed,
     input  [1:0]  audio_mode,
+    input  [2:0]  monitor_type,
 
     // Sim-only: cross-wire SCC channel A<->B (TXD<->RXD) to emulate an
     // external serial loopback cable (for the diagnostic External Serial test).
@@ -295,6 +296,7 @@ module iigs
    logic [7:0] shadow/*verilator public_flat*/;
    logic [7:0] TEXTCOLOR;
    logic [3:0] BORDERCOLOR;
+   logic       MONOCOLOR;
    logic [7:0] SLTROMSEL;
    logic [7:0] CYAREG;
    logic [7:0] DMAREG; // DMA bank register
@@ -898,6 +900,7 @@ module iigs
       SLTROMSEL<=0;
       TEXTCOLOR<='hf2;
       BORDERCOLOR<=4'h0;
+      MONOCOLOR<=1'b0;
       speaker_state<=0;
       DISK35<=0;
       VGCINT<=0; //23
@@ -1029,7 +1032,7 @@ module iigs
                 begin
                   //key_reads<=1;
                 end
-            12'h021: ;
+            12'h021: if (phi2) MONOCOLOR <= dout[7];
             12'h022: if (phi2) TEXTCOLOR <= dout;
 `ifdef DEBUG_IO
             12'h023: if (phi2) begin $display("VGCINT 23 2 %x 1 %x",dout[2],dout[1]);VGCINT <= { VGCINT[7:3],dout[2:1],VGCINT[0]} ; end
@@ -1765,6 +1768,20 @@ begin
   end
 end
 
+// Mega II Aux DRAM ($E1:2000-$9FFF) SHR linearize mux (NEWVIDEO[7:6]):
+// When SHR (bit 7) or CPU linearize (bit 6) is active, even/odd bytes in
+// $E1:2000-$9FFF map to the lower ($2000-$5FFF) and upper ($6000-$9FFF)
+// halves of physical Mega II Aux RAM; VGC SHR fetches always use the
+// linearized layout while VGC Apple II modes always use the IIe layout.
+wire [14:0] slow_a_off  = addr[14:0] - 15'h2000;
+wire        slow_a_lin  = bank[0] && (addr >= 16'h2000) && (addr < 16'hA000) && (NEWVIDEO[7] | NEWVIDEO[6]);
+wire [16:0] slow_a_addr = slow_a_lin ? {1'b1, 16'h2000 + {1'b0, slow_a_off[0], slow_a_off[14:1]}}
+                                     : {bank[0], addr};
+wire [14:0] slow_b_off  = video_addr[14:0] - 15'h2000;
+wire        slow_b_lin  = video_addr[16] && (video_addr[15:0] >= 16'h2000) && (video_addr[15:0] < 16'hA000) && NEWVIDEO[7];
+wire [16:0] slow_b_addr = slow_b_lin ? {1'b1, 16'h2000 + {1'b0, slow_b_off[0], slow_b_off[14:1]}}
+                                     : video_addr[16:0];
+
 /* verilator lint_off PINMISSING */
 `ifdef VERILATOR
 dpram #(.widthad_a(17),.prefix("slow"),.p(" e")) slowram
@@ -1773,7 +1790,7 @@ bram #(.widthad_a(17)) slowram
 `endif
 (
         .clock_a(CLK_14M),
-        .address_a({bank[0], addr}),
+        .address_a(slow_a_addr),
         .data_a(dout),
         .q_a(slowram_dout),
         .wren_a(slowram_we),
@@ -1783,7 +1800,7 @@ bram #(.widthad_a(17)) slowram
         .enable_a(slowram_ce),
 `endif
         .clock_b(clk_vid),
-        .address_b(video_addr[16:0]),
+        .address_b(slow_b_addr),
         .data_b(8'b0),
         .q_b(video_data),
         .wren_b(1'b0),
@@ -1896,6 +1913,9 @@ vgc vgc(
         .MIXG(MIXG),
         .SHRG(NEWVIDEO[7]),
         .DHRG_MONO(NEWVIDEO[5]),
+        .MONOCOLOR(MONOCOLOR),
+        .LANGSEL(C02BVAL[3] ? C02BVAL[7:5] : 3'd0),
+        .monitor_type(monitor_type),
         .shr_bus_byte(shr_bus_byte)
 );
 
@@ -2989,7 +3009,13 @@ wire twgs_chain_sig = twgs_present && !twgs_boot_armed && phi2 &&
                       cpu_vda && !cpu_vpa && !we &&
                       bank_bef == 8'h00 && addr_bef == 16'hFFFC &&
                       twgs_last_pbr == 8'hBC;
-reg  [3:0]  twgs_disp_cnt;
+// Early arm on Ctrl-OA-Esc Desk Accessories entry (_SaveAll before _ChooseCDA:
+// FE:CF71 / FE:DA36 on ROM 03, FE:AE08 on ROM 01) so no-disk boots install
+// "TransWarp GS" right before the CDA menu is built even if opened < 2.5 s,
+// while disk boots wait the full 2.5 s (after GS/OS loads SYSTEM/DESK.ACCS).
+wire twgs_cda_entry = cpu_vpa && cpu_vda && phi2 && (bank_bef == 8'hFE) &&
+                      (rom_select ? (addr_bef == 16'hAE08)
+                                  : (addr_bef == 16'hCF71 || addr_bef == 16'hDA36));
 always @(posedge CLK_14M) begin
   if (reset) begin
     twgs_nmi_state <= 2'd0;
@@ -2998,7 +3024,6 @@ always @(posedge CLK_14M) begin
     twgs_nmi_tries <= 4'd0;
     twgs_nmi_win   <= 16'd0;
     twgs_nmi_wait  <= 1'b0;
-    twgs_disp_cnt  <= 4'd0;
   end else begin
     if (twgs_nmi_pulse != 7'd0) twgs_nmi_pulse <= twgs_nmi_pulse - 7'd1;
     case (twgs_nmi_state)
@@ -3007,18 +3032,13 @@ always @(posedge CLK_14M) begin
               twgs_nmi_cnt   <= 26'd0;
               twgs_nmi_tries <= 4'd0;
               twgs_nmi_wait  <= 1'b0;
-              twgs_disp_cnt  <= 4'd0;
             end
       2'd1: begin
               if (!twgs_nmi_wait) begin
                 if (twgs_last_pbr != 8'hBC) begin
                   twgs_nmi_cnt <= twgs_nmi_cnt + 26'd1;
-                  if (twgs_disp_hit) begin
-                    if (twgs_disp_cnt == 4'd8)
-                      twgs_nmi_wait <= 1'b1;
-                    else
-                      twgs_disp_cnt <= twgs_disp_cnt + 4'd1;
-                  end
+                  if (twgs_cda_entry)
+                    twgs_nmi_wait <= 1'b1;
                 end
                 if (twgs_nmi_cnt == TWGS_NMI_DELAY)
                   twgs_nmi_wait <= 1'b1;
