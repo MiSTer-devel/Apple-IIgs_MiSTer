@@ -34,7 +34,8 @@ always @(posedge clk or posedge reset) begin
     if (reset) begin
         timer_expired <= 1'b1;
         trigger_tick <= 32'd0;
-    end else if (trigger) begin
+    end else if (trigger && timer_expired) begin
+        // NE558 monostable one-shot: a running timer ignores re-triggers until expired
         timer_expired <= 1'b0;
         trigger_tick <= tick_counter;
     end else if (!timer_expired) begin

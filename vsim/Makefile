@@ -202,6 +202,12 @@ vgctest:
 	(cd obj_dir_vgc; make -f Vvgc_top.mk)
 	./obj_dir_vgc/Vvgc_tb
 
+# Standalone ADB + Gameport NE558 + Z8530 SCC + WOZ1/FLUX safety unit test.
+periphtest:
+	$V -cc --exe --top-module periph_top --Mdir ./obj_dir_periph -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/periph_top.sv ../rtl/rom.v ../rtl/bram.sv ../rtl/adb.v ../rtl/paddle_timer.v ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/scc8530.v ../rtl/woz_floppy_controller.sv periph_tb.cpp -o Vperiph_tb
+	(cd obj_dir_periph; make -f Vperiph_top.mk)
+	./obj_dir_periph/Vperiph_tb
+
 # Standalone Z8530 SCC hardware accuracy unit test.
 scctest:
 	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl --top-module scc_top --Mdir ./obj_dir_scc8530 -CFLAGS "-O2" \
@@ -223,4 +229,4 @@ ssctest:
 
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_audio obj_dir_cpu obj_dir_vgc
+	rm -rf obj_dir_mmu obj_dir_audio obj_dir_cpu obj_dir_vgc obj_dir_periph

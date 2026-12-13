@@ -144,7 +144,20 @@ module woz_floppy_controller #(
     // During S_SAVE_TRACK, sd_buff_addr drives BRAM directly. Port A is synchronous, so
     // q_a updates on clk edges; register the save-side output before handing it to the
     // block device so the address/data pairing is stable at the simulator boundary.
-    wire [BRAM_ADDR_WIDTH-1:0] save_bram_addr = {blocks_processed[BRAM_ADDR_WIDTH-10:0], sd_buff_addr};
+    // For WOZ1 (trks_byte_offset != 0, typically 256), track N's 6656 bytes sit at
+    // raw offset [trks_byte_offset .. trks_byte_offset+6655] inside the 14-block span,
+    // while [0 .. trks_byte_offset-1] (WOZ1 header/TMAP or prev track) were stashed at
+    // BRAM [6656 .. 6656+trks_byte_offset-1] and [trks_byte_offset+6656 .. 7167] (next
+    // track) were stashed at BRAM [trks_byte_offset+6656 .. 7167] during S_READ_TRACK.
+    wire [15:0] raw_save_off = {blocks_processed[6:0], sd_buff_addr};
+    wire [15:0] v1_save_off  = (raw_save_off < {7'd0, trks_byte_offset})
+                             ? (16'd6656 + raw_save_off)
+                             : ((raw_save_off - {7'd0, trks_byte_offset}) < 16'd6656)
+                               ? (raw_save_off - {7'd0, trks_byte_offset})
+                               : raw_save_off;
+    wire [BRAM_ADDR_WIDTH-1:0] save_bram_addr = is_woz_v1
+        ? v1_save_off[BRAM_ADDR_WIDTH-1:0]
+        : {blocks_processed[BRAM_ADDR_WIDTH-10:0], sd_buff_addr};
     wire saving_active = (state == S_SAVE_TRACK);
     wire [BRAM_ADDR_WIDTH-1:0] bram_addr_a = saving_active ? save_bram_addr : track_load_addr[BRAM_ADDR_WIDTH-1:0];
 
@@ -177,8 +190,11 @@ module woz_floppy_controller #(
     // Using the latched address ensures the modified byte is written back to the correct location.
     // TMAP and FLUX each have 160 entries. Leave cached tracks and any
     // pending save intact if the mechanism reports an out-of-range index.
+    reg         latched_readonly;
+    wire        write_side_is_flux = (IS_35_INCH && track_id[0]) ? is_flux_side1 : is_flux_side0;
+    wire        write_blocked      = latched_readonly || (info_wp != 8'd0) || write_side_is_flux;
     wire track_id_in_map = track_id < 8'd160;
-    wire mapped_bit_we = bit_we && track_id_in_map;
+    wire mapped_bit_we = bit_we && track_id_in_map && woz_valid && !write_blocked;
     wire [15:0] bram_addr_b = mapped_bit_we ? bit_wr_addr : bit_addr;
 
     // Dual port RAM for Track Data (Side 0) — used by both 3.5" and 5.25"
@@ -339,7 +355,7 @@ module woz_floppy_controller #(
 
     // Disk type mismatch: WOZ INFO disk_type 1=5.25", 2=3.5"
     assign disk_type_mismatch = woz_valid && ((IS_35_INCH && info_disk_type == 8'd1) || (!IS_35_INCH && info_disk_type == 8'd2));
-    assign disk_write_protected = woz_valid && (info_wp != 8'd0);
+    assign disk_write_protected = woz_valid && ((info_wp != 8'd0) || latched_readonly || selected_is_flux);
     assign optimal_bit_timing   = woz_valid ? info_bit_timing : 8'd0;
 
     // WOZ Parsing
@@ -530,6 +546,7 @@ module woz_floppy_controller #(
                 trks_base_block <= 16'd0;
                 trks_byte_offset <= 9'd0;
                 v1_bit_count <= 16'd0;
+                latched_readonly <= 1'b0;
 	        end else begin
 
             // Default signals
@@ -571,6 +588,7 @@ module woz_floppy_controller #(
 	            // Mount detection
 	            if (img_mounted && !prev_mounted) begin
 	                state <= S_DETECT;
+	                latched_readonly <= img_readonly;
 	                ready <= 0;
 	                busy <= 1;
 	                woz_valid <= 0;
@@ -621,6 +639,7 @@ module woz_floppy_controller #(
 	            // Unmount: drop validity immediately.
 	            if (!img_mounted && prev_mounted) begin
 	                woz_valid <= 1'b0;
+	                latched_readonly <= 1'b0;
 	                ready <= 1'b0;
 	                busy <= 1'b0;
 	                dirty_side0 <= 1'b0;
@@ -1539,17 +1558,26 @@ module woz_floppy_controller #(
                          rd_last_blk <= sd_buff_blk;
                          if (is_woz_v1) begin
                              // WOZ v1: Track data starts at trks_byte_offset within the first block.
-                             // Adjust BRAM write address so track data starts at BRAM[0].
-                             // Also capture bit_count from track entry bytes 6648-6649.
+                             // Adjust BRAM write address so track data (0..6655) starts at BRAM[0],
+                             // while preserving prefix bytes (0..trks_byte_offset-1 -> header/prev track)
+                             // at BRAM[6656..6656+trks_byte_offset-1] and suffix bytes
+                             // (trks_byte_offset+6656..7167 -> next track) at BRAM[raw_addr] so
+                             // S_SAVE_TRACK writes back all 13/14 blocks without corrupting neighbors!
                              reg [15:0] v1_raw_addr;
                              reg [15:0] v1_track_byte;
                              v1_raw_addr = {rd_blk_index, sd_buff_addr};
                              v1_track_byte = v1_raw_addr - {7'd0, trks_byte_offset};
 
-                             // Only write bytes that are part of the track entry (0..6655)
-                             if (v1_raw_addr >= {7'd0, trks_byte_offset} &&
-                                 v1_track_byte < 16'd6656) begin
+                             if (v1_raw_addr < {7'd0, trks_byte_offset}) begin
+                                 track_load_addr <= 16'd6656 + v1_raw_addr;
+                                 track_load_data <= sd_buff_dout;
+                                 track_load_we <= 1;
+                             end else if (v1_track_byte < 16'd6656) begin
                                  track_load_addr <= v1_track_byte;
+                                 track_load_data <= sd_buff_dout;
+                                 track_load_we <= 1;
+                             end else if (v1_raw_addr < 16'd7168) begin
+                                 track_load_addr <= v1_raw_addr;
                                  track_load_data <= sd_buff_dout;
                                  track_load_we <= 1;
                              end

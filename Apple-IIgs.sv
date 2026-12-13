@@ -132,9 +132,9 @@ localparam CONF_STR = {
 
 	"R0,Warm Reset;",
 	"R1,Cold Reset;",
-	"JA,Fire 1,Fire 2,Fire 3;",
-	"jn,A|P,B,Y;",
-	"jp,Y|P,B,Y;",
+	"JA,Fire 1,Fire 2,Fire 3,Fire 4;",
+	"jn,A|P,B,Y,X;",
+	"jp,Y|P,B,Y,X;",
 	"V,v",`BUILD_DATE
 };
 
@@ -160,11 +160,14 @@ wire [63:0] img_size;
 
 
 wire [32:0] TIMESTAMP;
-wire [15:0] joystick_0;
-//wire [15:0] joystick_a0;
+wire [31:0] joystick_0;
+wire [31:0] joystick_1;
 wire [15:0] joystick_l_analog_0;
 wire [15:0] joystick_l_analog_1;
 wire  [7:0] paddle_0;
+wire  [7:0] paddle_1;
+wire  [7:0] paddle_2;
+wire  [7:0] paddle_3;
 
 wire [10:0] ps2_key;
 wire [24:0] ps2_mouse;
@@ -222,9 +225,13 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.ps2_kbd_led_use(3'b001),
 
 	.joystick_0(joystick_0),
+	.joystick_1(joystick_1),
 	.joystick_l_analog_0(joystick_l_analog_0),
 	.joystick_l_analog_1(joystick_l_analog_1),
 	.paddle_0(paddle_0),
+	.paddle_1(paddle_1),
+	.paddle_2(paddle_2),
+	.paddle_3(paddle_3),
 
 	.ioctl_download(ioctl_download),
 	.ioctl_wr(ioctl_wr),
@@ -555,13 +562,13 @@ iigs iigs (
 
 	// Joystick and paddle inputs
 	.joystick_0(joystick_0),
-	// .joystick_1(joystick_1),
-	 .joystick_l_analog_0(joystick_l_analog_0),
-	 .joystick_l_analog_1(joystick_l_analog_1),
+	.joystick_1(joystick_1),
+	.joystick_l_analog_0(joystick_l_analog_0),
+	.joystick_l_analog_1(joystick_l_analog_1),
 	.paddle_0(paddle_0),
-	// .paddle_1(paddle_1),
-	// .paddle_2(paddle_2),
-	// .paddle_3(paddle_3)
+	.paddle_1(paddle_1),
+	.paddle_2(paddle_2),
+	.paddle_3(paddle_3),
 
 	.UART_TXD(UART_TXD),
 	.UART_RXD(UART_RXD),
@@ -1228,13 +1235,27 @@ reg         woz3_stable_side_reg;
 reg         img_mounted3_d = 0;
 reg         woz_ctrl_525_mount = 0;
 reg         woz_ctrl_525_remount_pending = 0;
+reg         woz_ctrl_ro = 0;
+reg         woz_ctrl_525_ro = 0;
+reg         drive35_eject_pend = 0;
+reg  [1:0]  drive35_eject_wait = 2'd0;
 
 always @(posedge clk_sys) begin
 	img_mounted2_d <= img_mounted[2];
-	if (drive35_eject_req) begin
-		woz_ctrl_mount <= 1'b0;
+	if (drive35_eject_req && woz_ctrl_mount && !drive35_eject_pend) begin
+		// Drop motor-active first so woz_ctrl flushes any dirty track before unmount
+		drive35_eject_pend <= 1'b1;
+		drive35_eject_wait <= 2'd3;
 		woz_ctrl_remount_pending <= 1'b0;
+	end else if (drive35_eject_pend) begin
+		if (drive35_eject_wait != 2'd0)
+			drive35_eject_wait <= drive35_eject_wait - 2'd1;
+		else if (!woz_ctrl_busy) begin
+			woz_ctrl_mount <= 1'b0;
+			drive35_eject_pend <= 1'b0;
+		end
 	end else if (~img_mounted2_d & img_mounted[2]) begin
+		woz_ctrl_ro <= img_readonly;
 		if (woz_ctrl_mount) begin
 			// Already mounted: force unmount first, then remount next cycle
 			woz_ctrl_mount <= 0;
@@ -1251,6 +1272,7 @@ always @(posedge clk_sys) begin
 
 	img_mounted3_d <= img_mounted[3];
 	if (~img_mounted3_d & img_mounted[3]) begin
+		woz_ctrl_525_ro <= img_readonly;
 		if (woz_ctrl_525_mount) begin
 			woz_ctrl_525_mount <= 0;
 			woz_ctrl_525_remount_pending <= (img_size != 0);
@@ -1300,7 +1322,7 @@ woz_floppy_controller #(
 
 	// Disk Status
 	.img_mounted(woz_ctrl_mount),
-	.img_readonly(img_readonly),
+	.img_readonly(woz_ctrl_ro),
 	.img_size(img_size),
 
 	// Drive Interface
@@ -1308,7 +1330,7 @@ woz_floppy_controller #(
 	.ready(woz_ctrl_ready),
 	.disk_mounted(woz_ctrl_disk_mounted),
 	.busy(woz_ctrl_busy),
-	.active(floppy35_motor_on),  // 3.5" motor state (not 5.25" inertia)
+	.active(floppy35_motor_on & ~drive35_eject_pend),  // 3.5" motor state; drops on eject to flush dirty tracks
 
 	// Bitstream Interface
 	.bit_count(woz_ctrl_bit_count),
@@ -1363,7 +1385,7 @@ woz_floppy_controller #(
 
 	// Disk Status
 	.img_mounted(woz_ctrl_525_mount),
-	.img_readonly(img_readonly),
+	.img_readonly(woz_ctrl_525_ro),
 	.img_size(img_size),
 
 	// Drive Interface
