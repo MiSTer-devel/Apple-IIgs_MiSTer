@@ -1,0 +1,406 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cmath>
+#include <vector>
+#include "Vsound.h"
+#include "verilated.h"
+
+struct AudioHarness {
+    Vsound dut;
+    uint64_t tick_count = 0;
+    bool clk7 = false;
+
+    AudioHarness() {
+        dut.CLK_14M = 0;
+        dut.clk_7M_en = 0;
+        dut.ph0_en = 0;
+        dut.select = 0;
+        dut.reset = 1;
+        dut.wr = 0;
+        dut.host_addr = 0;
+        dut.host_data_in = 0;
+        dut.speaker_state = 0;
+        dut.audio_mode = 0;
+    }
+
+    void tick(int n = 1) {
+        for (int i = 0; i < n; i++) {
+            clk7 = !clk7;
+            dut.clk_7M_en = clk7 ? 1 : 0;
+            dut.CLK_14M = 0;
+            dut.eval();
+            dut.CLK_14M = 1;
+            dut.eval();
+            tick_count++;
+        }
+    }
+
+    void reset() {
+        dut.reset = 1;
+        dut.select = 0;
+        dut.ph0_en = 0;
+        dut.wr = 0;
+        tick(64);
+        dut.reset = 0;
+        tick(32);
+    }
+
+    // Perform a realistic 1 MHz-synced SoundGLU write (14 ticks total, ph0_en on final tick)
+    void glu_write(uint8_t reg, uint8_t val, int cycle_ticks = 14) {
+        dut.host_addr = reg & 3;
+        dut.host_data_in = val;
+        dut.wr = 1;
+        dut.select = 1;
+        for (int i = 0; i < cycle_ticks - 1; i++) {
+            dut.ph0_en = 0;
+            tick(1);
+        }
+        dut.ph0_en = 1;
+        tick(1);
+        dut.ph0_en = 0;
+        dut.select = 0;
+        dut.wr = 0;
+    }
+
+    uint8_t glu_read(uint8_t reg, int cycle_ticks = 14) {
+        dut.host_addr = reg & 3;
+        dut.wr = 0;
+        dut.select = 1;
+        for (int i = 0; i < cycle_ticks - 1; i++) {
+            dut.ph0_en = 0;
+            tick(1);
+        }
+        uint8_t val = dut.host_data_out;
+        dut.ph0_en = 1;
+        tick(1);
+        dut.ph0_en = 0;
+        dut.select = 0;
+        return val;
+    }
+
+    void wait_glu_idle() {
+        for (int i = 0; i < 64; i++) {
+            if ((glu_read(0, 4) & 0x80) == 0) return;
+        }
+    }
+
+    void doc_write(uint8_t reg, uint8_t val, uint8_t vol = 15) {
+        glu_write(0, 0x00 | (vol & 0x0F));
+        glu_write(2, reg);
+        glu_write(3, 0x00);
+        glu_write(1, val);
+        tick(20);
+    }
+
+    uint8_t doc_read(uint8_t reg, uint8_t vol = 15) {
+        // Use auto-increment ($20, matching Apple IIgs ROM FF:7345) so the
+        // second pipeline read fetches reg+1 instead of double-popping $E0.
+        glu_write(0, 0x20 | (vol & 0x0F));
+        glu_write(2, reg);
+        glu_write(3, 0x00);
+        glu_read(1); // prime pipeline (fetches reg, advances SNDAPL to reg+1)
+        tick(20);
+        uint8_t v = glu_read(1);
+        tick(20);
+        return v;
+    }
+
+    void ram_write(uint16_t addr, uint8_t val, uint8_t vol = 15) {
+        glu_write(0, 0x40 | (vol & 0x0F));
+        glu_write(2, addr & 0xFF);
+        glu_write(3, (addr >> 8) & 0xFF);
+        glu_write(1, val);
+        tick(20);
+    }
+};
+
+static int g_failures = 0;
+#define CHECK(cond, fmt, ...) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        g_failures++; \
+    } \
+} while (0)
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    AudioHarness h;
+
+    // -------------------------------------------------------------------------
+    // Test 1: SoundGLU Auto-Increment & Immediate SNDAPL Rewrite Across All Phases
+    // (Verifies no deferred increment_pending corrupts SNDAPL/SNDAPH)
+    // -------------------------------------------------------------------------
+    h.reset();
+    for (int phase = 0; phase < 16; phase++) {
+        h.tick(1);
+        // Enable RAM + Auto-Inc
+        h.glu_write(0, 0x6F);
+        h.glu_write(2, 0xFC);
+        h.glu_write(3, 0x12);
+        for (int b = 0; b < 8; b++) {
+            h.glu_write(1, 0xA0 + b);
+            // Only 4 fast cycles (4 ticks at 14.3 MHz) between $C03D phi2 and next cycle start!
+            h.tick(4);
+        }
+        h.tick(20);
+        uint16_t ptr = h.glu_read(2) | (uint16_t(h.glu_read(3)) << 8);
+        CHECK(ptr == 0x1304, "phase %d: expected auto-inc ptr 0x1304, got 0x%04X", phase, ptr);
+
+        // Immediately rewrite SNDAPL after an auto-inc $C03D write (minimum 14.3 MHz gap: 3 fast ticks + 14 slow ticks)
+        h.glu_write(1, 0x55);
+        h.tick(3);
+        h.glu_write(2, 0x40);
+        h.glu_write(3, 0x00);
+        h.tick(20);
+        uint16_t ptr2 = h.glu_read(2) | (uint16_t(h.glu_read(3)) << 8);
+        CHECK(ptr2 == 0x0040, "phase %d: SNDAPL corrupted by stale auto-inc! got 0x%04X", phase, ptr2);
+
+        // Verify all 8 written bytes in DOC RAM at 0x12FC..0x1303
+        h.glu_write(2, 0xFC);
+        h.glu_write(3, 0x12);
+        h.glu_read(1); // prime
+        h.tick(4);
+        for (int b = 0; b < 8; b++) {
+            uint8_t got = h.glu_read(1);
+            h.tick(4);
+            CHECK(got == (0xA0 + b), "phase %d byte %d: expected 0x%02X got 0x%02X", phase, b, 0xA0 + b, got);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 2: Physical ROM 03 OIR ($E0) Captures (PR #14) & No Dropped IRQs
+    //   Case A: osc 1..4 all end together -> 43 45 47 49 C9
+    //   Case B: osc 4 ends first, then 1..3 -> 49 43 45 47 C7
+    // -------------------------------------------------------------------------
+    auto setup_oneshot_page = [&]() {
+        h.reset();
+        for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0x90);
+        h.doc_write(0xE1, 31 << 1); // 32 oscillators enabled ($3E, ROM 03 default)
+    };
+
+    auto wait_irq = [&](int max_rounds = 10) {
+        for (int t = 0; t < 16 * 36 * max_rounds; t++) {
+            if (h.dut.irq) break;
+            h.tick(1);
+        }
+    };
+
+    // Case A: all four (osc 1, 2, 3, 4) end together -> 43 45 47 49 C9
+    setup_oneshot_page();
+    for (int o = 1; o <= 4; o++) {
+        h.doc_write(0x00 + o, 0x00);
+        h.doc_write(0x20 + o, 0x80);
+        h.doc_write(0x40 + o, 0x80);
+        h.doc_write(0x80 + o, 0x01);
+        h.doc_write(0xC0 + o, 0x00);
+        h.doc_write(0xA0 + o, 0x0B); // One-Shot + IRQ + Halted
+    }
+    h.tick(16 * 40); // let prevhalt settle across a full 32-osc scan
+    for (int o = 1; o <= 4; o++) h.doc_write(0xA0 + o, 0x0A); // start One-Shot + IRQ
+    wait_irq(10);
+    h.tick(16 * 8); // let osc 2..4 finish in the same round (scanner now in 9..31)
+    CHECK(h.dut.irq == 1, "Case A: expected DOC IRQ high");
+    {
+        const uint8_t expA[5] = {0x43, 0x45, 0x47, 0x49, 0xC9};
+        for (int k = 0; k < 5; k++) {
+            if (k < 4) wait_irq(2);
+            else h.tick(16 * 36);
+            uint8_t v = h.doc_read(0xE0);
+            CHECK(v == expA[k], "Case A read %d: expected 0x%02X got 0x%02X", k, expA[k], v);
+        }
+        CHECK(h.dut.irq == 0, "Case A: expected DOC IRQ cleared");
+    }
+
+    // Case B: osc 4 ends first, then osc 1, 2, 3 end before OIR is read -> 49 43 45 47 C7
+    setup_oneshot_page();
+    for (int o = 1; o <= 4; o++) {
+        uint8_t fh = (o == 4) ? 0x80 : 0x20;
+        h.doc_write(0x00 + o, 0x00);
+        h.doc_write(0x20 + o, fh);
+        h.doc_write(0x40 + o, 0x80);
+        h.doc_write(0x80 + o, 0x01);
+        h.doc_write(0xC0 + o, 0x00);
+        h.doc_write(0xA0 + o, 0x0B);
+    }
+    h.tick(16 * 40);
+    for (int o = 1; o <= 4; o++) h.doc_write(0xA0 + o, 0x0A);
+    h.tick(16 * 34 * 24); // osc 4 latched OIR at ~5 rounds, then 1..3 set irq_pending at ~17 rounds
+    {
+        const uint8_t expB[5] = {0x49, 0x43, 0x45, 0x47, 0xC7};
+        for (int k = 0; k < 5; k++) {
+            if (k < 4) wait_irq(2);
+            else h.tick(16 * 36);
+            uint8_t v = h.doc_read(0xE0);
+            CHECK(v == expB[k], "Case B read %d: expected 0x%02X got 0x%02X", k, expB[k], v);
+        }
+    }
+
+    // Case C: Boundary race sweep — read $E0 right around oscillator wrap across 64 phase offsets;
+    // every wrap MUST be observed exactly once (never swallowed!).
+    setup_oneshot_page();
+    h.doc_write(0xE1, 1 << 1); // 2 oscs
+    for (int trial = 0; trial < 64; trial++) {
+        h.doc_write(0x00, 0x00);
+        h.doc_write(0x20, 0x80); // wraps in 3 scans
+        h.doc_write(0x40, 0x80);
+        h.doc_write(0x80, 0x01);
+        h.doc_write(0xC0, 0x00);
+        h.doc_write(0xA0, 0x0B);
+        h.tick(16 * 6 + trial);
+        h.doc_write(0xA0, 0x0A);
+
+        // Prime $E0 read and poll across the exact wrap boundary
+        h.glu_write(0, 0x0F);
+        h.glu_write(2, 0xE0);
+        h.glu_read(1); // prime
+        bool seen_osc0 = false;
+        for (int poll = 0; poll < 30; poll++) {
+            h.tick(3);
+            uint8_t r = h.glu_read(1);
+            if ((r & 0x80) == 0) {
+                CHECK((r & 0x3E) == 0x00, "trial %d: wrong osc in OIR 0x%02X", trial, r);
+                seen_osc0 = true;
+                break;
+            }
+        }
+        CHECK(seen_osc0, "trial %d: oscillator 0 interrupt was SWALLOWED on boundary!", trial);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 3: Swap Mode Isolation (Even Swap Osc 2 MUST NOT Reset Neighbor Osc 1!)
+    // + FTA Delta Demo (Even Swap + Odd One-Shot halts) & SoundSmith POLY.SYNTH (Even One-Shot + Odd Swap loops)
+    // -------------------------------------------------------------------------
+    h.reset();
+    for (int i = 0; i < 256; i++) {
+        h.ram_write(0x0100 + i, 0xA0);
+        h.ram_write(0x0200 + i, 0x60);
+    }
+    h.doc_write(0xE1, 3 << 1); // 4 oscs (0..3)
+    // Osc 1: Free-Run slow ramp (freq = 0x0200 -> 1 byte per scan, 256 scans to wrap)
+    h.doc_write(0x01, 0x00); h.doc_write(0x21, 0x02); h.doc_write(0x41, 0x80);
+    h.doc_write(0x81, 0x01); h.doc_write(0xC1, 0x00); h.doc_write(0xA1, 0x00);
+    // Osc 2 & 3: Fast Swap pair (freq = 0x8000 -> wraps every ~3 scans!)
+    for (int o = 2; o <= 3; o++) {
+        h.doc_write(0x00 + o, 0x00); h.doc_write(0x20 + o, 0x80); h.doc_write(0x40 + o, 0x80);
+        h.doc_write(0x80 + o, (o == 2) ? 0x01 : 0x02); h.doc_write(0xC0 + o, 0x00);
+        h.doc_write(0xA0 + o, (o == 2) ? 0x07 : 0x07);
+    }
+    h.tick(16 * 8);
+    h.doc_write(0xA2, 0x06); // Start Osc 2 in Swap mode while Osc 3 waits halted in Swap mode
+    // Let Osc 2<->3 swap dozens of times over 180 scans, while Osc 1 with IRQ enabled ($08) should wrap at 256 scans!
+    h.doc_write(0xA1, 0x08); // Free-run + IRQ on Osc 1
+    bool osc1_wrapped = false;
+    for (int step = 0; step < 320; step++) {
+        h.tick(16 * 6);
+        if (h.dut.irq) { osc1_wrapped = true; break; }
+    }
+    CHECK(osc1_wrapped, "Osc 1 never wrapped — Even Swap Osc 2 falsely hard-synced Osc 1!");
+
+    // FTA Delta Demo intro voice: Osc 0 = Swap (mode 3), Osc 1 = One-Shot (mode 1, halted) -> plays once & both halt
+    h.reset();
+    for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0xA0);
+    h.doc_write(0xE1, 1 << 1);
+    for (int o = 0; o <= 1; o++) {
+        h.doc_write(0x00 + o, 0x00); h.doc_write(0x20 + o, 0x40); h.doc_write(0x40 + o, 0x80);
+        h.doc_write(0x80 + o, 0x01); h.doc_write(0xC0 + o, 0x00);
+    }
+    h.doc_write(0xA0, 0x07); // Swap halted
+    h.doc_write(0xA1, 0x03); // One-shot halted
+    h.tick(16 * 8);
+    h.doc_write(0xA0, 0x06); // Start Osc 0 Swap
+    h.tick(16 * 4 * 40);     // Wait past both tables
+    CHECK((h.doc_read(0xA0) & 1) == 1 && (h.doc_read(0xA1) & 1) == 1,
+          "Delta Demo Swap(even)+OneShot(odd) failed to halt: A0=%02X A1=%02X",
+          h.doc_read(0xA0), h.doc_read(0xA1));
+
+    // SoundSmith POLY.SYNTH: Osc 0 = One-Shot (mode 1), Osc 1 = Swap (mode 3, halted) -> Osc 0 loops!
+    h.doc_write(0xA0, 0x03);
+    h.doc_write(0xA1, 0x07);
+    h.tick(16 * 8);
+    h.doc_write(0xA0, 0x02); // Start Osc 0 One-Shot while partner Osc 1 is halted in Swap
+    h.tick(16 * 4 * 40);
+    CHECK((h.doc_read(0xA0) & 1) == 0, "POLY.SYNTH OneShot(even)+Swap(odd) failed to keep looping!");
+
+    // -------------------------------------------------------------------------
+    // Test 4: AM Mode Unsigned Volume, $00 Sample Data Retention, Auto-Mono & Volume VCA + Saturation
+    // -------------------------------------------------------------------------
+    h.reset();
+    for (int i = 0; i < 256; i++) {
+        h.ram_write(0x0100 + i, 0x7F); // AM modulator byte 0x7F -> partner volume MUST be 0x7F (not 0xFF!)
+        h.ram_write(0x0200 + i, 0xFF); // Max positive carrier (+127)
+    }
+    h.doc_write(0xE1, 3 << 1); // 4 oscs
+    // Osc 1 (odd, mode 2 AM) modulates Osc 2
+    h.doc_write(0x01, 0x00); h.doc_write(0x21, 0x10); h.doc_write(0x81, 0x01); h.doc_write(0xC1, 0x00);
+    h.doc_write(0x02, 0x00); h.doc_write(0x22, 0x10); h.doc_write(0x82, 0x02); h.doc_write(0xC2, 0x00);
+    h.doc_write(0xA2, 0x00); // Osc 2 running, CA0=0
+    h.doc_write(0xA1, 0x04); // Osc 1 AM running
+    h.tick(16 * 6 * 8);
+    CHECK(h.doc_read(0x42) == 0x7F, "AM mode volume expected 0x7F, got 0x%02X", h.doc_read(0x42));
+
+    // Auto-Mono check: only CA0=0 voice is active -> both L and R must receive equal positive signal!
+    h.dut.audio_mode = 0; // Auto
+    h.glu_write(0, 0x0F); // Volume 15
+    h.tick(16 * 25000);   // Let IIR + 18ms RC volume settle
+    int16_t mono_l = (int16_t)h.dut.sound_out_l;
+    int16_t mono_r = (int16_t)h.dut.sound_out_r;
+    CHECK(mono_l > 4000 && mono_l == mono_r, "Auto-Mono failed: L=%d R=%d", mono_l, mono_r);
+
+    // Strict Stereo Card mode (audio_mode = 1): CA0=0 -> Right only (Left has only speaker bias)
+    h.dut.audio_mode = 1;
+    h.tick(16 * 1000);
+    int16_t st_l = (int16_t)h.dut.sound_out_l;
+    int16_t st_r = (int16_t)h.dut.sound_out_r;
+    CHECK(st_r > 4000 && st_l < 0, "Strict Stereo Card routing failed: L=%d R=%d", st_l, st_r);
+
+    // Sub-ms $C03C vol=0 blip immunity vs full mute glide
+    h.dut.audio_mode = 0;
+    h.tick(16 * 1000);
+    int16_t before_blip = (int16_t)h.dut.sound_out_r;
+    h.glu_write(0, 0x40); // vol=0 blip for 100 us (~90 osc_en slots)
+    h.tick(16 * 90);
+    int16_t after_blip = (int16_t)h.dut.sound_out_r;
+    CHECK(after_blip > (before_blip * 95) / 100, "Sub-ms $C03C vol=0 blip caused dropout: %d -> %d", before_blip, after_blip);
+
+    // Full mute (hold vol=0 for ~200 ms -> exact 0 output on both L and R)
+    h.tick(16 * 200000);
+    CHECK((int16_t)h.dut.sound_out_l == 0 && (int16_t)h.dut.sound_out_r == 0,
+          "Volume 0 mute failed to reach 0: L=%d R=%d", (int16_t)h.dut.sound_out_l, (int16_t)h.dut.sound_out_r);
+
+    // Saturation test (no 16-bit wrap-around to negative when 2 loud oscillators align at max vol!)
+    h.reset();
+    for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0xFF); // +127
+    h.doc_write(0xE1, 1 << 1); // Only 2 oscillators enabled -> massive per-slot duty cycle!
+    h.dut.speaker_state = 1;   // +speaker_raw too
+    for (int o = 0; o <= 1; o++) {
+        h.doc_write(0x00 + o, 0x00); h.doc_write(0x20 + o, 0x01); h.doc_write(0x40 + o, 0xFF);
+        h.doc_write(0x80 + o, 0x01); h.doc_write(0xC0 + o, 0x00); h.doc_write(0xA0 + o, 0x00);
+    }
+    h.glu_write(0, 0x0F); // Max volume 15
+    bool ever_negative = false;
+    for (int s = 0; s < 50000; s++) {
+        h.tick(16);
+        if (s > 1000 && ((int16_t)h.dut.sound_out_l < 0 || (int16_t)h.dut.sound_out_r < 0))
+            ever_negative = true;
+    }
+    CHECK(!ever_negative && (int16_t)h.dut.sound_out_l == 32767,
+          "Saturation failed (16-bit wrap-around!): ever_neg=%d L=%d", ever_negative, (int16_t)h.dut.sound_out_l);
+
+    // $00 halt: r_sample_data ($60) must NEVER latch 0x00
+    h.ram_write(0x0105, 0x00);
+    h.doc_write(0xA0, 0x03);
+    h.tick(16 * 6);
+    h.doc_write(0x20, 0x02);
+    h.doc_write(0xA0, 0x02);
+    h.tick(16 * 40);
+    CHECK((h.doc_read(0xA0) & 1) == 1, "Osc 0 failed to halt on $00 byte");
+    CHECK(h.doc_read(0x60) == 0xFF, "Data reg $60 latched 0x00 instead of retaining last non-zero byte (0x%02X)", h.doc_read(0x60));
+
+    if (g_failures == 0) {
+        std::printf("audio_tb: ALL TESTS PASSED (0 failures)\n");
+        return 0;
+    }
+    std::fprintf(stderr, "audio_tb: %d FAILURES\n", g_failures);
+    return 1;
+}

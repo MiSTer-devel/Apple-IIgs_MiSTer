@@ -1,112 +1,124 @@
 module soundglu
-  (input	     CLK_14M,
-   input	     clk_7M_en,
-   input	     ph0_en,
-   input	     reset,
-   input	     select,
-   input	     wr,
-   input [1:0]	     host_addr,
-   input [7:0]	     host_data_in,
-   input [7:0]	     sound_data_in,
-   input	     osc_en,
-   output reg	     ram_access,
+  (input             CLK_14M,
+   input             clk_7M_en,
+   input             ph0_en,
+   input             reset,
+   input             select,
+   input             wr,
+   input [1:0]       host_addr,
+   input [7:0]       host_data_in,
+   input [7:0]       sound_data_in,
+   input             osc_en,
+   output reg        ram_access,
    output reg [7:0]  host_data_out,
    output reg [15:0] sound_addr,
    output reg [7:0]  sound_data_out,
-   output reg	     ram_wr,
-   output reg	     doc_wr,
-   output reg	     doc_host_en
+   output reg [3:0]  volume,
+   output reg        ram_wr,
+   output reg        doc_wr,
+   output reg        doc_host_en
    );
 
-   localparam	     ST_IDLE = 0;
-   localparam	     ST_PENDING = 1;
-   localparam	     ST_FINISHING = 2;
+   localparam [1:0] ST_IDLE      = 2'd0;
+   localparam [1:0] ST_PENDING   = 2'd1;
+   localparam [1:0] ST_DOC_EXEC  = 2'd2;
+   localparam [1:0] ST_FINISHING = 2'd3;
 
-   reg		    auto_increment;
-   reg [3:0]	    volume;
-   reg [1:0]	    sound_cycle_state;
-   reg		    sound_write_pending;
-   reg [7:0]	    read_data_reg;
-   reg		    select_d;
-   reg		    increment_pending;
+   reg       auto_increment;
+   reg [1:0] sound_cycle_state;
+   reg       sound_write_pending;
+   reg       exec_ram;
+   reg       exec_wr;
+   reg [7:0] read_data_reg;
+
+   initial begin
+      volume = 4'd12;
+   end
+
+   always @(*) begin
+      case (host_addr)
+         2'd0: host_data_out = {sound_cycle_state != ST_IDLE, ram_access, auto_increment, 1'b1, volume};
+         2'd1: host_data_out = read_data_reg;
+         2'd2: host_data_out = sound_addr[7:0];
+         2'd3: host_data_out = sound_addr[15:8];
+      endcase
+   end
 
    always @(posedge CLK_14M) begin
-      doc_wr <= 0;
-      ram_wr <= 0;
+      doc_wr      <= 1'b0;
+      ram_wr      <= 1'b0;
+      doc_host_en <= 1'b0;
 
-      select_d <= select;
+      case (sound_cycle_state)
+         ST_PENDING: begin
+            if (osc_en) begin
+               exec_ram <= ram_access;
+               exec_wr  <= sound_write_pending;
+               if (ram_access) begin
+                  if (!sound_write_pending)
+                     read_data_reg <= sound_data_in;
+                  else
+                     ram_wr <= 1'b1;
+                  sound_cycle_state <= ST_FINISHING;
+               end else begin
+                  sound_cycle_state <= ST_DOC_EXEC;
+               end
+            end
+         end
 
-      if (increment_pending && !select_d && select) begin
-	 sound_addr <= sound_addr + 1'd1;
-	 increment_pending <= 0;
+         ST_DOC_EXEC: begin
+            doc_host_en       <= 1'b1;
+            doc_wr            <= exec_wr;
+            sound_cycle_state <= ST_FINISHING;
+         end
+
+         ST_FINISHING: begin
+            if (!exec_ram && !exec_wr)
+               read_data_reg <= sound_data_in;
+            sound_write_pending <= 1'b0;
+            sound_cycle_state   <= ST_IDLE;
+            if (auto_increment)
+               sound_addr <= sound_addr + 16'd1;
+         end
+
+         default: ;
+      endcase
+
+      if (select && ph0_en) begin
+         if (wr) begin
+            case (host_addr)
+               2'd0: begin
+                  ram_access     <= host_data_in[6];
+                  auto_increment <= host_data_in[5];
+                  volume         <= host_data_in[3:0];
+               end
+               2'd1: begin
+                  sound_cycle_state   <= ST_PENDING;
+                  sound_write_pending <= 1'b1;
+                  sound_data_out      <= host_data_in;
+               end
+               2'd2: sound_addr[7:0]  <= host_data_in;
+               2'd3: sound_addr[15:8] <= host_data_in;
+            endcase
+         end else if (host_addr == 2'd1) begin
+            if (sound_cycle_state == ST_IDLE || sound_cycle_state == ST_FINISHING) begin
+               sound_cycle_state   <= ST_PENDING;
+               sound_write_pending <= 1'b0;
+            end
+         end
       end
-
-      // osc_en high means the DOC just executed its cycle, so it's
-      // time to execute the pending host access
-      if (sound_cycle_state == ST_PENDING && osc_en) begin
-	 sound_cycle_state <= ST_FINISHING;
-	 doc_host_en <= !ram_access;
-	 doc_wr <= !ram_access && sound_write_pending;
-	 ram_wr <= ram_access && sound_write_pending;
-	 read_data_reg <= sound_data_in;
-      end
-      else if (sound_cycle_state == ST_FINISHING) begin
-	 doc_host_en <= 0;
-	 sound_write_pending <= 0;
-	 sound_cycle_state <= ST_IDLE;
-	 
-	 if (auto_increment)
-	   increment_pending <= 1;
-      end
-
-      // CPU interface
-      if (select) begin
-	 if (wr && ph0_en) begin
-	    case (host_addr)
-	      0: begin // Sound Control
-		 //$display("%m: %h => SNDCTL", host_data_in);
-		 ram_access <= host_data_in[6];
-		 auto_increment <= host_data_in[5];
-		 volume <= host_data_in[3:0];
-	      end
-	      1: begin // Sound Data
-		 //if (!ram_access)
-		 //  $display("%m: %h => SNDDATA", host_data_in);
-		 sound_cycle_state <= ST_PENDING;
-		 sound_write_pending <= 1;
-		 sound_data_out <= host_data_in;
-	      end
-	      2: begin
-		 sound_addr[7:0] <= host_data_in;  // Address Pointer Low
-		 //$display("%m: %h => SNDAPL", host_data_in);
-	      end
-	      3: begin
-		 sound_addr[15:8] <= host_data_in; // Address Pointer High
-		 //$display("%m: %h => SNDAPH", host_data_in);
-	      end
-	    endcase // case (host_addr)
-	 end // if (wr && ph0_en)
-	 else begin
-	    case (host_addr)
-	      0: host_data_out <= {sound_cycle_state == ST_PENDING, ram_access, auto_increment, 1'b1, volume}; // Sound Control
-	      1: begin // Sound Data
-		 host_data_out <= read_data_reg; 
-		 if (ph0_en) begin
-		    sound_cycle_state <= ST_PENDING;
-		    sound_write_pending <= 0;
-		 end
-	      end
-	      2: host_data_out <= sound_addr[7:0];  // Address Pointer Low
-	      3: host_data_out <= sound_addr[15:8]; // Address Pointer High
-	    endcase
-	 end // else: !if(wr && ph0_en)
-      end // if (select)
 
       if (reset) begin
-	 sound_cycle_state <= ST_IDLE;
-	 doc_host_en <= 0;
-	 sound_write_pending <= 0;
-	 select_d <= 0;
+         sound_cycle_state   <= ST_IDLE;
+         sound_write_pending <= 1'b0;
+         exec_ram            <= 1'b0;
+         exec_wr             <= 1'b0;
+         ram_access          <= 1'b0;
+         auto_increment      <= 1'b0;
+         sound_addr          <= 16'd0;
+         doc_host_en         <= 1'b0;
+         doc_wr              <= 1'b0;
+         ram_wr              <= 1'b0;
       end
-   end // if (clk_7M_en)
-endmodule // soundglu
+   end
+endmodule

@@ -23,257 +23,280 @@
 `timescale 1ns/1ns
 
 module es5503
-   (input	      CLK_14M,
-    input	      clk_7M_en,
-    input	      reset,
-    input	      wr,
-    input	      host_en,
-    input [7:0]	      reg_addr,
-    input [7:0]	      reg_data_in,
-    input [7:0]	      sample_data_in,
+   (input             CLK_14M,
+    input             clk_7M_en,
+    input             reset,
+    input             wr,
+    input             host_en,
+    input [7:0]       reg_addr,
+    input [7:0]       reg_data_in,
+    input [7:0]       sample_data_in,
     output reg [7:0]  data_out,
-    output reg [16:0] addr_out,
+    output [16:0]     addr_out,
     output reg [15:0] sound_out,
     output reg [3:0]  ca,
-    output	      irq,
-    output	      osc_en
+    output reg        voice_active,
+    output reg        round_end,
+    output            irq,
+    output            osc_en
     );
 
-   // Global configuration
-   reg [4:0]	     oscs_enabled;
+   reg [4:0]  oscs_enabled;
+   reg [4:0]  current_osc;
+   reg        refreshing;
+   reg        current_refresh;
 
-   // Global state
-   reg [4:0]	     current_osc;
-   reg		     refreshing;
-   reg		     current_refresh;
+   reg [7:0]  r_freq_low    [31:0];
+   reg [7:0]  r_freq_high   [31:0];
+   reg [7:0]  r_volume      [31:0];
+   reg [7:0]  r_sample_data [31:0];
+   reg [7:0]  r_table_ptr   [31:0];
+   reg [7:0]  r_control     [31:0];
+   reg [7:0]  r_table_size  [31:0];
 
-   // Per-oscillator configuration
-   reg [7:0]	     r_freq_low    [31:0];
-   reg [7:0]	     r_freq_high   [31:0];
-   reg [7:0]	     r_volume      [31:0];
-   reg [7:0]	     r_sample_data [31:0];
-   reg [7:0]	     r_table_ptr   [31:0];
-   reg [7:0]	     r_control     [31:0];
-   reg [7:0]	     r_table_size  [31:0];
+   reg [23:0] accumulator   [31:0];
+   reg [31:0] prevhalt;
+   reg [31:0] irq_pending;
+   reg [4:0]  oir_osc;
+   reg        oir_active;
 
-   // Oscillator state
-   reg [23:0]	     accumulator [31:0];
-   reg [31:0]	     irq_pending;
-   reg [4:0]	     irq_fifo [31:0];   // Interrupting oscillators, oldest first
-   reg [4:0]	     irq_head;
-   reg [4:0]	     irq_tail;
-   reg [4:0]	     irq_last;          // The OIR's oscillator once the queue is empty
+   reg [2:0]  clk_phase;
+   reg        osc_en_d;
 
-   // Accumulator adder / wrap detection
-   wire [24:0]	     accumulator_sum;
-   wire [24:0]	     accumulator_flip;
-   wire		     accumulator_wrapped;
-
-   reg [2:0]	     clk_phase;
-   reg		     osc_en_d;
-
-   // Convenience signals
-   wire	[4:0]	     next_osc = current_osc + 5'b1;
-
-   assign osc_en = (clk_phase == 3'b111) & clk_7M_en;
+   wire [4:0] next_osc = current_osc + 5'd1;
+   wire [4:0] partner_osc = current_osc ^ 5'd1;
+   wire       osc_prep = (clk_phase == 3'b110) & clk_7M_en;
+   assign     osc_en   = (clk_phase == 3'b111) & clk_7M_en;
+   assign     irq      = oir_active;
 
    always @(posedge CLK_14M) begin
       osc_en_d <= osc_en;
       if (clk_7M_en)
-	clk_phase <= reset ? 3'b000 : clk_phase + 3'b001;
+         clk_phase <= reset ? 3'b000 : clk_phase + 3'b001;
    end
 
-   assign accumulator_sum = accumulator[current_osc] +
-			    {9'b0,
-			     r_freq_high[current_osc],
-			     r_freq_low[current_osc]};
-
-   assign accumulator_flip ={accumulator_sum[24],
-			     accumulator_sum[23:0] ^ accumulator[current_osc]};
-
-   assign accumulator_wrapped = accumulator_flip[17 + {2'b00, r_table_size[current_osc][2:0]}];
-
-   assign irq = |irq_pending;
-
-   integer	     i;
-
-   task log_keyon (input [4:0] osc);
-      $display("Key on: osc %d vol %h freq %h ptr %h size %h control %h",
-	       osc, r_volume[osc], {r_freq_high[osc], r_freq_low[osc]},
-	       r_table_ptr[osc], r_table_size[osc], r_control[osc]);
-   endtask // log_keyon
+   wire [23:0] top_mask    = 24'hFF_FFFF >> (3'd7 - r_table_size[current_osc][2:0]);
+   wire [23:0] acc_masked  = accumulator[current_osc] & top_mask;
+   wire [24:0] acc_sum     = {1'b0, acc_masked} +
+                             {9'b0, r_freq_high[current_osc], r_freq_low[current_osc]};
+   wire        acc_wrapped = acc_sum > {1'b0, top_mask};
+   wire [23:0] acc_next    = acc_sum[23:0] & top_mask;
 
    function [15:0] mux_addr (input [23:0] acc,
-			     input [7:0]  tbl_ptr,
-			     input [2:0]  tbl_index,
-			     input [2:0]  res_index);
-      reg [7:0]				  ptr_mask;
-      reg [15:0]			  acc_mask;
-      reg [23:0]			  acc_shifted;
-      reg [15:0]			  acc_bits;
-      reg [15:0]			  ptr_bits;
+                             input [7:0]  tbl_ptr,
+                             input [2:0]  tbl_index,
+                             input [2:0]  res_index);
+      reg [7:0]  ptr_mask;
+      reg [15:0] acc_mask;
+      reg [23:0] acc_shifted;
+      reg [15:0] acc_bits;
+      reg [15:0] ptr_bits;
       begin
-	  ptr_mask = 8'hff << tbl_index;
-	  acc_mask = (16'hffff >> (8 - tbl_index));
-	  acc_shifted = acc >> (9 + res_index - tbl_index); 
-	  acc_bits = acc_shifted[15:0] & acc_mask;
-	  ptr_bits = ({8'h0, tbl_ptr} & {8'h0, ptr_mask[7:0]}) << 8;
-
-	 mux_addr = acc_bits[15:0] | ptr_bits;
+         ptr_mask    = 8'hff << tbl_index;
+         acc_mask    = (16'hffff >> (8 - tbl_index));
+         acc_shifted = acc >> (9 + res_index - tbl_index);
+         acc_bits    = acc_shifted[15:0] & acc_mask;
+         ptr_bits    = ({8'h0, tbl_ptr} & {8'h0, ptr_mask[7:0]}) << 8;
+         mux_addr    = acc_bits[15:0] | ptr_bits;
       end
-   endfunction // mux_addr
+   endfunction
+
+   assign addr_out = {r_table_size[current_osc][6],
+                      mux_addr(acc_masked,
+                               r_table_ptr[current_osc],
+                               r_table_size[current_osc][5:3],
+                               r_table_size[current_osc][2:0])};
+
+   always @(*) begin
+      case (reg_addr[7:5])
+         3'd0: data_out = r_freq_low[reg_addr[4:0]];
+         3'd1: data_out = r_freq_high[reg_addr[4:0]];
+         3'd2: data_out = r_volume[reg_addr[4:0]];
+         3'd3: data_out = r_sample_data[reg_addr[4:0]];
+         3'd4: data_out = r_table_ptr[reg_addr[4:0]];
+         3'd5: data_out = r_control[reg_addr[4:0]];
+         3'd6: data_out = {1'b1, r_table_size[reg_addr[4:0]][6:0]};
+         3'd7: begin
+            case (reg_addr[1:0])
+               2'd0: data_out = {~oir_active, 1'b1, oir_osc, 1'b1};
+               2'd1: data_out = {2'b11, oscs_enabled, 1'b1};
+               2'd2: data_out = 8'h80;
+               2'd3: data_out = 8'hFF;
+            endcase
+         end
+      endcase
+   end
+
+   wire       was_halted      = r_control[current_osc][0];
+   wire [1:0] mode            = r_control[current_osc][2:1];
+   wire       even_osc        = ~current_osc[0];
+   wire       partner_swapped = r_control[partner_osc][0] && (r_control[partner_osc][2:1] == 2'd3);
+
+   integer i;
+   reg     ended;
+   reg     will_be_halted;
+   reg     next_irq_pend;
 
    always @(posedge CLK_14M) begin
-      addr_out <= {r_table_size[current_osc][6],
-		   mux_addr(accumulator[current_osc],
-			    r_table_ptr[current_osc],
-			    r_table_size[current_osc][5:3],
-			    r_table_size[current_osc][2:0])};
+      round_end <= 1'b0;
 
-      if (wr && host_en) begin
-`ifdef DEBUG_SOUND
-	 $display("%m: CPU write %h=%h", reg_addr, reg_data_in);
-`endif
-	 case (reg_addr[7:5])
-	   0: begin
-	      //if (current_osc == 0)
-		//$display("freq_low[0] <= %h", reg_data_in);
-	      r_freq_low[reg_addr[4:0]] <= reg_data_in;
-	   end
-	   1: begin r_freq_high[reg_addr[4:0]] <= reg_data_in;
-	      //if (current_osc == 0)
-		//$display("freq_high[0] <= %h", reg_data_in);
-	   end
-	   2: r_volume[reg_addr[4:0]] <= reg_data_in;
-	   // r_sample_data; read-only
-	   4: r_table_ptr[reg_addr[4:0]] <= reg_data_in;
-	   5: begin
-	      r_control[reg_addr[4:0]] <= reg_data_in;
-	      if (r_control[reg_addr[4:0]][0] && !reg_data_in[0]) begin
-		 accumulator[reg_addr[4:0]] <= 0;
-		 // Don't halt on the next scan in case this was 8'h00
-		 r_sample_data[reg_addr[4:0]] <= 'h80;
-		 //log_keyon(reg_addr[4:0]);
-	      end
-	   end
-	   6: r_table_size[reg_addr[4:0]] <= reg_data_in;
-	   7: if (reg_addr[4:0] == 5'h01)
-		   oscs_enabled <= reg_data_in[5:1];
-	 endcase // case (reg_addr[7:5])
-      end // if (wr)
-      else begin // read
-	 case (reg_addr[7:5])
-	   0: data_out <= r_freq_low[reg_addr[4:0]];
-	   1: data_out <= r_freq_high[reg_addr[4:0]];
-	   2: data_out <= r_volume[reg_addr[4:0]];
-	   3: data_out <= r_sample_data[reg_addr[4:0]];
-	   4: data_out <= r_table_ptr[reg_addr[4:0]];
-	   5: data_out <= r_control[reg_addr[4:0]];
-	   6: data_out <= r_table_size[reg_addr[4:0]];
-	   7: case (reg_addr[1:0])
-		0: begin // OIR
-		   // The GLU takes data_out before host_en, so it must already show
-		   // the oscillator this read removes from the queue
-		   data_out <= {~irq, 1'b1, irq ? irq_fifo[irq_head] : irq_last, 1'b1};
-		   if (irq && host_en) begin
-		      irq_pending[irq_fifo[irq_head]] <= 1'b0;
-		      irq_last <= irq_fifo[irq_head];
-		      irq_head <= irq_head + 1'd1;
-		   end
-		end
-		1: data_out <= {2'b0, oscs_enabled, 1'b0};
-		// ADC; not implemented
-	      endcase // case (reg_addr[1:0])
-	 endcase // case (reg_addr[7:5])
-      end // else: !if(wr)
+      if (osc_prep && !refreshing) begin
+         if (prevhalt[current_osc] && r_control[current_osc][1])
+            accumulator[current_osc] <= 24'd0;
+         prevhalt[current_osc] <= r_control[current_osc][0];
+      end
 
-      if (osc_en) begin
-	 if (!r_control[current_osc][0] && !refreshing) begin
-	    //$display("Osc %d running", current_osc);
-	    // Accumulator/halt update
-	    accumulator[current_osc] <= accumulator_sum[23:0];
+      if (osc_en_d) begin
+         if (!refreshing) begin
+            ca <= r_control[current_osc][7:4];
 
-	    // Halt the oscillator
-	    if (accumulator_wrapped || r_sample_data[current_osc] == 8'h00) begin
-	       r_control[current_osc][0] <= (r_control[current_osc][1] ||
-					     r_sample_data[current_osc] == 8'h00);
+            if (sample_data_in != 8'h00)
+               r_sample_data[current_osc] <= sample_data_in;
 
-	       if (r_control[current_osc][1]) // oneshot or swap; clear the oscillator
-		  accumulator[current_osc] <= 0;
+            ended = 1'b0;
+            will_be_halted = was_halted;
 
-	       if (r_control[current_osc][2]) begin // Sync/swap/AM
-		  accumulator[current_osc] <= 0;
+            if (!was_halted) begin
+               if (sample_data_in == 8'h00) begin
+                  sound_out    <= 16'h0000;
+                  voice_active <= 1'b0;
+               end else if (mode == 2'd2 && !even_osc) begin
+                  sound_out    <= 16'h0000;
+                  voice_active <= 1'b0;
+                  if (current_osc != 5'd31 && !r_control[next_osc][0])
+                     r_volume[next_osc] <= sample_data_in;
+               end else begin
+                  sound_out    <= $signed(sample_data_in ^ 8'h80) *
+                                  $signed({8'b0, r_volume[current_osc]});
+                  voice_active <= 1'b1;
+               end
 
-		  // Sync occurs when the current oscillator is even and not 0,
-		  // the mode is 2, and the previous oscillator is not halted.
-		  // Halting the current oscillator was already handled above
-		  if ((current_osc != 5'd0) && (current_osc[0] == 1'd0) && (r_control[current_osc - 1][1] == 1'b0))
-		    accumulator[current_osc - 1] <= 24'h0;
+               if (sample_data_in == 8'h00) begin
+                  accumulator[current_osc]  <= acc_next;
+                  r_control[current_osc][0] <= 1'b1;
+                  ended          = 1'b1;
+                  will_be_halted = 1'b1;
+               end else if (acc_wrapped) begin
+                  accumulator[current_osc] <= acc_next;
+                  ended = 1'b1;
+                  case (mode)
+                     2'd1: begin
+                        if (!even_osc || !partner_swapped) begin
+                           r_control[current_osc][0] <= 1'b1;
+                           will_be_halted = 1'b1;
+                        end
+                     end
+                     2'd2: begin
+                        if (even_osc) begin
+                           accumulator[current_osc] <= 24'd0;
+                           accumulator[partner_osc] <= 24'd0;
+                        end
+                     end
+                     2'd3: begin
+                        r_control[current_osc][0] <= 1'b1;
+                        will_be_halted = 1'b1;
+                     end
+                     default: ;
+                  endcase
+               end else begin
+                  accumulator[current_osc] <= acc_next;
+               end
+            end else begin
+               sound_out    <= 16'h0000;
+               voice_active <= 1'b0;
+               ended        = (sample_data_in == 8'h00);
+               if (even_osc && partner_swapped && (sample_data_in != 8'h00)) begin
+                  r_control[current_osc][0] <= 1'b0;
+                  will_be_halted = 1'b0;
+               end
+            end
 
-		  // Swap occurs when the mode is 3 for both even and odd
-		  if (r_control[current_osc][2:1] == 2'd3) begin
-		     r_control[current_osc ^ 5'h01][0] <= 1'b0;   // Swap occurs even if partner is halted
-		     r_sample_data[current_osc ^ 5'h01] <= 8'h80; // Prevent halt on the first scan
-		     accumulator[current_osc ^ 5'h01] <= 24'h0;
-		  end
-	       end
+            next_irq_pend = irq_pending[current_osc];
+            if (ended) begin
+               if (r_control[current_osc][3])
+                  next_irq_pend = 1'b1;
+               if (even_osc && (mode == 2'd3) && will_be_halted)
+                  r_control[partner_osc][0] <= 1'b0;
+            end
+            irq_pending[current_osc] <= next_irq_pend;
 
-	       // IRQ handling
-	       if (r_control[current_osc][3] && !irq_pending[current_osc]) begin
-		  irq_pending[current_osc] <= 1;
-		  irq_fifo[irq_tail] <= current_osc;
-		  irq_tail <= irq_tail + 1'd1;
-	       end
-	    end // if (accumulator_wrapped || r_sample_data[current_osc] == 8'h00)
+            if (next_irq_pend && !oir_active) begin
+               oir_osc    <= current_osc;
+               oir_active <= 1'b1;
+            end
+         end else begin
+            voice_active <= 1'b0;
+            if (current_refresh)
+               round_end <= 1'b1;
+         end
 
-	    // Output sample update
-	    if (r_control[current_osc][2:1] == 2'd2 && current_osc[0] == 1'd1) begin
-	       // AM mode; no sample playback, just set the partner's volume
-	       sound_out <= 16'h0000;
-	       if (current_osc != 5'd31) // Oscillator 31 has no partner for AM
-		 r_volume[next_osc] <= r_sample_data[current_osc] ^ 8'h80;
-	    end
-	    else // All other modes
-	      sound_out <= $signed(r_sample_data[current_osc] ^ 8'h80) *
-			   $signed({8'b0, r_volume[current_osc]});
+         if (current_osc == oscs_enabled && !refreshing) begin
+            refreshing      <= 1'b1;
+            current_refresh <= 1'b0;
+         end else if (refreshing) begin
+            if (current_refresh) begin
+               refreshing  <= 1'b0;
+               current_osc <= 5'd0;
+            end else begin
+               current_refresh <= 1'b1;
+            end
+         end else begin
+            current_osc <= next_osc;
+         end
+      end
 
-	    ca <= r_control[current_osc][7:4];
-	 end // if (!r_control[current_osc][0])
-	 else begin // Not running
-	    sound_out <= 16'h0000;
-	 end // else: !if(!r_control[current_osc][0])
-      end // if (osc_en)
-      else if (osc_en_d) begin
-	 // We're using a synchronous sound RAM, so the data comes in one cycle later
-	 if (!r_control[current_osc][0])
-	   r_sample_data[current_osc] <= sample_data_in;
-
-	 if (current_osc == oscs_enabled && !refreshing) begin
-	    refreshing <= 1;
-	    current_refresh <= 0;
-	 end
-	 else if (refreshing) begin
-	    if (current_refresh) begin
-	       refreshing <= 0;
-	       current_osc <= 0;
-	    end
-	    else
-	      current_refresh <= 1;
-	 end
-	 else
-	   current_osc <= next_osc;
-      end // if (osc_en_d)
+      if (host_en) begin
+         if (wr) begin
+            case (reg_addr[7:5])
+               3'd0: r_freq_low[reg_addr[4:0]]  <= reg_data_in;
+               3'd1: r_freq_high[reg_addr[4:0]] <= reg_data_in;
+               3'd2: r_volume[reg_addr[4:0]]    <= reg_data_in;
+               3'd3: ;
+               3'd4: r_table_ptr[reg_addr[4:0]] <= reg_data_in;
+               3'd5: begin
+                  r_control[reg_addr[4:0]]   <= reg_data_in;
+                  irq_pending[reg_addr[4:0]] <= 1'b0;
+               end
+               3'd6: r_table_size[reg_addr[4:0]] <= reg_data_in;
+               3'd7: begin
+                  if (reg_addr[1:0] == 2'd1) begin
+                     oscs_enabled    <= reg_data_in[5:1];
+                     refreshing      <= 1'b0;
+                     current_refresh <= 1'b0;
+                  end
+               end
+            endcase
+         end else begin
+            if (reg_addr[7:5] == 3'd7 && reg_addr[1:0] == 2'd0 && oir_active) begin
+               irq_pending[oir_osc] <= 1'b0;
+               oir_active           <= 1'b0;
+            end
+         end
+      end
 
       if (reset) begin
-	 current_osc <= 0;
-	 refreshing <= 0;
-	 current_refresh <= 0;
-	 for (i=0; i < 32; i=i+1) accumulator[i] <= 0;
-	 irq_pending <= 0;
-	 irq_head <= 0;
-	 irq_tail <= 0;
-	 irq_last <= 5'h1f;
-	 sound_out <= 16'h0000;
+         current_osc     <= 5'd0;
+         oscs_enabled    <= 5'd0;
+         refreshing      <= 1'b0;
+         current_refresh <= 1'b0;
+         for (i = 0; i < 32; i = i + 1) begin
+            accumulator[i]   <= 24'd0;
+            r_freq_low[i]    <= 8'h00;
+            r_freq_high[i]   <= 8'h00;
+            r_volume[i]      <= 8'h00;
+            r_sample_data[i] <= 8'h80;
+            r_table_ptr[i]   <= 8'h00;
+            r_control[i]     <= 8'h01;
+            r_table_size[i]  <= 8'h00;
+         end
+         prevhalt     <= 32'hFFFF_FFFF;
+         irq_pending  <= 32'd0;
+         oir_osc      <= 5'h1F;
+         oir_active   <= 1'b0;
+         sound_out    <= 16'h0000;
+         ca           <= 4'd0;
+         voice_active <= 1'b0;
+         round_end    <= 1'b0;
       end
-   end // always @ (posedge clk)
-endmodule // es5503
+   end
+endmodule

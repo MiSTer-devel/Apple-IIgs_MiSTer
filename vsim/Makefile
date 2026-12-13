@@ -184,7 +184,11 @@ mmutest:
 	(cd obj_dir_mmu; make -f Vmmu.mk)
 	./obj_dir_mmu/Vmmu_tb
 
-V_NOWARN_DECL ?= $(shell $(V) --lint-only -Wno-USEBEFOREDECL 2>&1 | grep -q "Unknown warning" || echo -Wno-USEBEFOREDECL)
+# Standalone ES5503 DOC + SoundGLU + Audio mixer hardware accuracy unit test.
+audiotest:
+	$V -cc --exe --top-module sound --Mdir ./obj_dir_audio -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-REALCVT -Wno-fatal -CFLAGS "-O2" ../sys/iir_filter.v ../rtl/syncram.v ../rtl/soundglu.v ../rtl/es5503.v ../rtl/sound.v audio_tb.cpp -o Vaudio_tb
+	(cd obj_dir_audio; make -f Vsound.mk)
+	./obj_dir_audio/Vaudio_tb
 
 # Standalone Z8530 SCC hardware accuracy unit test.
 scctest:
@@ -207,4 +211,4 @@ ssctest:
 
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_modem obj_dir_ssc
+	rm -rf obj_dir_mmu obj_dir_audio obj_dir_scc8530 obj_dir_modem obj_dir_ssc

@@ -245,6 +245,7 @@ module iigs
     input         modem_auto_answer,
     input  [7:0]  hps_uart_mode,
     input  [31:0] hps_uart_speed,
+    input  [1:0]  audio_mode,
 
     // Sim-only: cross-wire SCC channel A<->B (TXD<->RXD) to emulate an
     // external serial loopback cable (for the diagnostic External Serial test).
@@ -2607,7 +2608,8 @@ wire ready_out;
             .sound_out_l(AUDIO_L),
             .sound_out_r(AUDIO_R),
             .irq(snd_irq),
-            .speaker_state(speaker_state)
+            .speaker_state(speaker_state),
+            .audio_mode(audio_mode)
             );
 
   // =========================================================================
