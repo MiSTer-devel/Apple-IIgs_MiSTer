@@ -410,9 +410,11 @@ static void build_woz1_image() {
     }
 }
 
-static void build_woz3_flux_image() {
-    // Minimal WOZ2/v3 image with a FLUX chunk mapping track 0 -> TRKS entry 0 (at block 3)
-    sd_disk.assign(16 * 512, 0x00);
+static void build_woz3_flux_image(uint32_t flux_bytes = 500) {
+    // WOZ2/v3 image with a FLUX chunk mapping track 0 -> TRKS entry 0 (at block 3)
+    uint16_t flux_blocks = uint16_t((flux_bytes + 511u) / 512u);
+    uint32_t flux_chunk_off = (3u + flux_blocks) * 512u;
+    sd_disk.assign(flux_chunk_off + 1024u, 0x00);
     const uint8_t hdr[12] = {'W','O','Z','2', 0xFF,0x0A,0x0D,0x0A, 0,0,0,0};
     std::memcpy(&sd_disk[0], hdr, 12);
     auto put_u32 = [](uint8_t* p, uint32_t v) {
@@ -427,18 +429,19 @@ static void build_woz3_flux_image() {
     std::memcpy(&sd_disk[80], "TMAP", 4); put_u32(&sd_disk[84], 160);
     std::memset(&sd_disk[88], 0xFF, 160);
 
-    // TRKS chunk: 1280-byte table + 512 bytes data = 1792 bytes (ends at 256 + 1792 = 2048 = block 4)
-    std::memcpy(&sd_disk[248], "TRKS", 4); put_u32(&sd_disk[252], 1280 + 512);
-    // Entry 0: start_block = 3 (offset 1536), block_count = 1, byte_count = 500
+    // TRKS chunk: 1280-byte table + flux_blocks * 512 bytes data
+    std::memcpy(&sd_disk[248], "TRKS", 4); put_u32(&sd_disk[252], 1280u + uint32_t(flux_blocks) * 512u);
     sd_disk[256 + 0] = 3; sd_disk[256 + 1] = 0;
-    sd_disk[256 + 2] = 1; sd_disk[256 + 3] = 0;
-    put_u32(&sd_disk[256 + 4], 500);
-    for (int i = 0; i < 512; i++) sd_disk[1536 + i] = 0x20; // 125ns flux intervals
+    sd_disk[256 + 2] = flux_blocks & 0xFF; sd_disk[256 + 3] = (flux_blocks >> 8) & 0xFF;
+    put_u32(&sd_disk[256 + 4], flux_bytes);
+    for (uint32_t i = 0; i < uint32_t(flux_blocks) * 512u; i++) {
+        // Unique per-chunk & per-offset pattern so every 8KB chunk (0..4) is distinguishable!
+        sd_disk[1536u + i] = uint8_t(((i >> 13) * 37u) ^ (i & 0xFFu) ^ ((i >> 8) * 11u));
+    }
 
-    // FLUX chunk at offset 2048 (block 4)
-    std::memcpy(&sd_disk[2048], "FLUX", 4); put_u32(&sd_disk[2052], 160);
-    std::memset(&sd_disk[2056], 0xFF, 160);
-    sd_disk[2056 + 0] = 0; // Track 0 uses FLUX entry 0!
+    std::memcpy(&sd_disk[flux_chunk_off], "FLUX", 4); put_u32(&sd_disk[flux_chunk_off + 4], 160);
+    std::memset(&sd_disk[flux_chunk_off + 8], 0xFF, 160);
+    sd_disk[flux_chunk_off + 8 + 0] = 0; // Track 0 uses FLUX entry 0!
 }
 
 static void test_woz_safety() {
@@ -542,7 +545,40 @@ static void test_woz_safety() {
     for (int i = 0; i < 64; i++) step_with_sd();
     CHECK(sd_disk == orig_disk, "WOZ3 FLUX track was corrupted by bitstream write!");
 
-    std::printf("  PASS: WOZ1 256B-offset save round-trip, per-slot img_readonly & FLUX write guard\n");
+    // (d) >16KB (35,000-byte = 5-chunk, even chunk 4 -> chunk 0 wrap!) FLUX 2x8KB Ping-Pong Streaming!
+    dut->woz_img_mounted = 0;
+    step_with_sd(); step_with_sd();
+    const uint32_t kBigFlux = 35000; // Chunks 0, 1, 2, 3, and partial even chunk 4 (32768..34999)
+    build_woz3_flux_image(kBigFlux);
+    dut->woz_img_size = sd_disk.size();
+    dut->woz_bit_addr = 0;
+    dut->woz_img_mounted = 1;
+    dut->woz_active = 1;
+    guard = 0;
+    while (!dut->woz_ready && guard < 400000) { step_with_sd(); guard++; }
+    CHECK(dut->woz_ready == 1 && dut->woz_is_flux == 1, "Big 35KB FLUX track failed initial load");
+
+    // Stream two full revolutions (2 * 35,000 bytes), giving SD 20 clocks per byte (~1.4us, 3x faster than 4us real flux!)
+    int stream_mismatches = 0;
+    for (int rev = 0; rev < 2; rev++) {
+        for (uint32_t pos = 0; pos < kBigFlux; pos++) {
+            dut->woz_bit_addr = uint16_t(pos);
+            // Allow 1 BRAM cycle + background SD chunk prefetch service
+            for (int c = 0; c < 12; c++) step_with_sd();
+            uint8_t got = dut->woz_bit_data;
+            uint8_t exp = sd_disk[1536u + pos];
+            if (got != exp) {
+                if (stream_mismatches < 5) {
+                    std::fprintf(stderr, "  FLUX stream rev=%d pos=%u (chunk=%u) got=%02X exp=%02X\n",
+                                 rev, pos, pos >> 13, got, exp);
+                }
+                stream_mismatches++;
+            }
+        }
+    }
+    CHECK(stream_mismatches == 0, "35KB FLUX 2x8KB ping-pong streaming had %d byte mismatches across 2 revolutions!", stream_mismatches);
+
+    std::printf("  PASS: WOZ1 256B-offset save, img_readonly, FLUX write guard & 35KB 2x8KB FLUX ping-pong streaming\n");
 }
 
 int main(int argc, char** argv) {

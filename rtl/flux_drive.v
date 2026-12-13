@@ -990,8 +990,8 @@ module flux_drive (
             if (motor_spinning) begin  // Only step when motor is on
             // NOTE: 3.5" Sony drives use command-based stepping (cmd 1 = step on)
             // implemented in the sony_cmd_strobe handler above.
-            // Only 5.25" drives use the traditional 4-phase stepper logic below.
-            if (!IS_35_INCH) begin
+            // Only the currently selected 5.25" drive (on the 5.25" bus) energizes stepper coils.
+            if (!IS_35_INCH && !SEL35 && (DRIVE_SELECT == DRIVE_SLOT)) begin
                 // 5.25" 4-phase stepper logic.
                 //
                 // Apply the phase table ONCE PER PHASE-LINE TRANSITION (edge-

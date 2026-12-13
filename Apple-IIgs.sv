@@ -89,8 +89,10 @@ localparam CONF_STR = {
 	"-;",
 	"S0,HDVPO 2MG;",
 	"S1,HDVPO 2MG;",
-	"S2,WOZPO 2MG,WOZ 3.5;",
-	"S3,WOZDSKDO PO NIB2MG,WOZ 5.25;",
+	"S2,WOZPO 2MG,WOZ 3.5 D1;",
+	"S5,WOZ,WOZ 3.5 D2;",
+	"S3,WOZDSKDO PO NIB2MG,WOZ 5.25 D1;",
+	"S6,WOZ,WOZ 5.25 D2;",
 	"-;",
 	"O[14:12],CPU Speed,2.8 MHz (Std),3.6 MHz,4.8 MHz,7.2 MHz,14.3 MHz;",
 	"P1,Accelerator;",
@@ -142,19 +144,19 @@ wire forced_scandoubler;
 wire  [1:0] buttons;
 wire [127:0] status;
 
-wire [31:0] sd_lba[5];
-reg   [3:0] sd_rd;         // slots 0-3 (disks); slot 4 = bk_sd_rd below
-reg   [3:0] sd_wr;
-wire  [4:0] sd_ack;
+wire [31:0] sd_lba[7];
+reg   [6:0] sd_rd;         // slots 0-3,5-6 (disks); slot 4 = bk_sd_rd below
+reg   [6:0] sd_wr;
+wire  [6:0] sd_ack;
 wire [13:0] sd_buff_addr;   // [13:9] = block index within a multi-block request
-wire  [5:0] sd_blk_cnt[5];
+wire  [5:0] sd_blk_cnt[7];
 assign sd_blk_cnt[0] = 6'd0;
 assign sd_blk_cnt[1] = 6'd0;
 assign sd_blk_cnt[4] = 6'd0;
 wire  [7:0] sd_buff_dout;
-wire  [7:0] sd_buff_din[5];
+wire  [7:0] sd_buff_din[7];
 wire        sd_buff_wr;
-wire  [4:0] img_mounted;
+wire  [6:0] img_mounted;
 wire        img_readonly;
 wire [63:0] img_size;    
 
@@ -179,7 +181,7 @@ wire [7:0] ioctl_dout;
 wire [15:0] ioctl_index;
 reg ioctl_wait = 0;
 
-hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
+hps_io #(.CONF_STR(CONF_STR),.VDNUM(7)) hps_io
 (
 	.clk_sys(clk_sys),
 	.HPS_BUS(HPS_BUS),
@@ -190,8 +192,8 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 
 	.sd_lba(sd_lba),
 	.sd_blk_cnt(sd_blk_cnt),
-	.sd_rd({bk_sd_rd, sd_rd}),
-	.sd_wr({bk_sd_wr, sd_wr}),
+	.sd_rd({sd_rd[6:5], bk_sd_rd, sd_rd[3:0]}),
+	.sd_wr({sd_wr[6:5], bk_sd_wr, sd_wr[3:0]}),
 	.sd_ack(sd_ack),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
@@ -445,6 +447,7 @@ wire phi2;
 wire phi0;
 wire clk_7M;
 wire drive35_eject_req;
+wire drive35_2_eject_req;
 wire [7:0] iigs_r, iigs_g, iigs_b;
 wire       iigs_shrg;
 
@@ -499,6 +502,22 @@ iigs iigs (
 	.WOZ_TRACK3_BIT_DATA_IN(WOZ_TRACK3_BIT_DATA_IN),
 	.WOZ_TRACK3_BIT_WE(WOZ_TRACK3_BIT_WE),
 	.WOZ_TRACK3_BIT_WR_ADDR(WOZ_TRACK3_BIT_WR_ADDR),
+	// 3.5" drive 2
+	.WOZ_TRACK4(WOZ_TRACK4),
+	.WOZ_TRACK4_BIT_ADDR(WOZ_TRACK4_BIT_ADDR),
+	.WOZ_TRACK4_STABLE_SIDE(WOZ_TRACK4_STABLE_SIDE),
+	.WOZ_TRACK4_BIT_DATA(WOZ_TRACK4_BIT_DATA),
+	.WOZ_TRACK4_BIT_COUNT(WOZ_TRACK4_BIT_COUNT),
+	.WOZ_TRACK4_LOAD_COMPLETE(WOZ_TRACK4_LOAD_COMPLETE),
+	.WOZ_TRACK4_IS_FLUX(WOZ_TRACK4_IS_FLUX),
+	.WOZ_TRACK4_FLUX_SIZE(WOZ_TRACK4_FLUX_SIZE),
+	.WOZ_TRACK4_FLUX_TOTAL_TICKS(WOZ_TRACK4_FLUX_TOTAL_TICKS),
+	.WOZ_TRACK4_WP(WOZ_TRACK4_WP),
+	.WOZ_TRACK4_READY(WOZ_TRACK4_READY),
+	.WOZ_TRACK4_DATA_VALID(WOZ_TRACK4_DATA_VALID),
+	.WOZ_TRACK4_BIT_DATA_IN(WOZ_TRACK4_BIT_DATA_IN),
+	.WOZ_TRACK4_BIT_WE(WOZ_TRACK4_BIT_WE),
+	.WOZ_TRACK4_BIT_WR_ADDR(WOZ_TRACK4_BIT_WR_ADDR),
 	// 5.25" drive 1
 	.WOZ_TRACK1(WOZ_TRACK1),
 	.WOZ_TRACK1_QTRACK(WOZ_TRACK1_QTRACK),
@@ -515,12 +534,31 @@ iigs iigs (
 	.WOZ_TRACK1_BIT_DATA_IN(WOZ_TRACK1_BIT_DATA_IN),
 	.WOZ_TRACK1_BIT_WE(WOZ_TRACK1_BIT_WE),
 	.WOZ_TRACK1_BIT_WR_ADDR(WOZ_TRACK1_BIT_WR_ADDR),
+	// 5.25" drive 2
+	.WOZ_TRACK2(WOZ_TRACK2),
+	.WOZ_TRACK2_QTRACK(WOZ_TRACK2_QTRACK),
+	.WOZ_TRACK2_DATA_VALID(WOZ_TRACK2_DATA_VALID),
+	.WOZ_TRACK2_BIT_ADDR(WOZ_TRACK2_BIT_ADDR),
+	.WOZ_TRACK2_BIT_DATA(WOZ_TRACK2_BIT_DATA),
+	.WOZ_TRACK2_BIT_COUNT(WOZ_TRACK2_BIT_COUNT),
+	.WOZ_TRACK2_LOAD_COMPLETE(WOZ_TRACK2_LOAD_COMPLETE),
+	.WOZ_TRACK2_IS_FLUX(WOZ_TRACK2_IS_FLUX),
+	.WOZ_525_2_BIT_TIMING(WOZ_525_2_BIT_TIMING),
+	.WOZ_TRACK2_FLUX_SIZE(WOZ_TRACK2_FLUX_SIZE),
+	.WOZ_TRACK2_FLUX_TOTAL_TICKS(WOZ_TRACK2_FLUX_TOTAL_TICKS),
+	.WOZ_TRACK2_WP(WOZ_TRACK2_WP),
+	.WOZ_TRACK2_BIT_DATA_IN(WOZ_TRACK2_BIT_DATA_IN),
+	.WOZ_TRACK2_BIT_WE(WOZ_TRACK2_BIT_WE),
+	.WOZ_TRACK2_BIT_WR_ADDR(WOZ_TRACK2_BIT_WR_ADDR),
 	// Disk ready to IWM (all 4 drives)
 	.DISK_READY(DISK_READY),
 	// Floppy motor status
 	.floppy_motor_on(floppy_motor_on),
+	.floppy525_2_motor_on(floppy525_2_motor_on),
 	.floppy35_motor_on(floppy35_motor_on),
+	.floppy35_2_motor_on(floppy35_2_motor_on),
 	.drive35_eject_req(drive35_eject_req),
+	.drive35_2_eject_req(drive35_2_eject_req),
 	.top_addr(addr_bus),
 	.rom_bankaddr(rom_bankaddr),
 	.top_din(sdram_dout),
@@ -1072,11 +1110,9 @@ assign sd_lba[0] = {16'b0, hdd_sector};  // Unit 0
 assign sd_lba[1] = {16'b0, hdd_sector};  // Unit 1
 assign sd_lba[2] = woz_sd_lba;
 assign sd_lba[3] = woz_sd_525_lba;
-// Per-ROM image: ROM1 and ROM3 use different PRAM layouts/checksums, so each
-// would invalidate (and re-default) the other's saved image. The file is two
-// 512-byte blocks — block 0 = ROM3, block 1 = ROM1 — selected by the live ROM
-// switch, so each ROM only ever sees its own image.
 assign sd_lba[4] = {31'd0, rom_select};  // rom_select: 0=ROM3, 1=ROM1
+assign sd_lba[5] = woz_sd_2_lba;
+assign sd_lba[6] = woz_sd_525_2_lba;
 
 // ---- PRAM / TWGS NVRAM save-restore (slot 4) ----------------------------
 // X68000-style: mountable SD file (SC4: remounted automatically at core
@@ -1143,6 +1179,12 @@ always @(*) begin
        sd_wr[2] = woz_sd_wr;
        sd_rd[3] = woz_sd_525_rd;
        sd_wr[3] = woz_sd_525_wr;
+       sd_rd[4] = 1'b0;
+       sd_wr[4] = 1'b0;
+       sd_rd[5] = woz_sd_2_rd;
+       sd_wr[5] = woz_sd_2_wr;
+       sd_rd[6] = woz_sd_525_2_rd;
+       sd_wr[6] = woz_sd_525_2_wr;
 end
 
 wire fd_disk_1;
@@ -1197,7 +1239,55 @@ wire [15:0] WOZ_TRACK1_BIT_WR_ADDR;  // Write address (latched)
 
 // Floppy motor state (for dirty track flush on motor-off)
 wire        floppy_motor_on;
+wire        floppy525_2_motor_on;
 wire        floppy35_motor_on;
+wire        floppy35_2_motor_on;
+
+// 3.5" drive 2 WOZ bit interface
+wire [7:0]  WOZ_TRACK4;
+wire [15:0] WOZ_TRACK4_BIT_ADDR;
+wire        WOZ_TRACK4_STABLE_SIDE;
+wire [7:0]  WOZ_TRACK4_BIT_DATA;
+wire [31:0] WOZ_TRACK4_BIT_COUNT;
+wire        WOZ_TRACK4_LOAD_COMPLETE;
+wire        WOZ_TRACK4_IS_FLUX;
+wire [31:0] WOZ_TRACK4_FLUX_SIZE;
+wire [31:0] WOZ_TRACK4_FLUX_TOTAL_TICKS;
+wire        WOZ_TRACK4_WP;
+wire        WOZ_TRACK4_READY;
+wire        WOZ_TRACK4_DATA_VALID;
+wire [7:0]  WOZ_TRACK4_BIT_DATA_IN;
+wire        WOZ_TRACK4_BIT_WE;
+wire [15:0] WOZ_TRACK4_BIT_WR_ADDR;
+wire        woz_ctrl_2_ready, woz_ctrl_2_disk_mounted, woz_ctrl_2_busy;
+wire [31:0] woz_sd_2_lba;
+wire        woz_sd_2_rd, woz_sd_2_wr;
+reg         img_mounted5_d = 0, woz_ctrl_2_mount = 0, woz_ctrl_2_remount_pending = 0, woz_ctrl_2_ro = 0;
+reg         woz4_stable_side_reg = 0;
+reg         drive35_2_eject_pend = 0;
+reg  [1:0]  drive35_2_eject_wait = 2'd0;
+
+// 5.25" drive 2 WOZ bit interface
+wire [5:0]  WOZ_TRACK2;
+wire [8:0]  WOZ_TRACK2_QTRACK;
+wire        WOZ_TRACK2_DATA_VALID;
+wire [7:0]  woz_track2_id = (WOZ_TRACK2_QTRACK >= 9'd2) ? (WOZ_TRACK2_QTRACK[7:0] - 8'd2) : 8'd0;
+wire [15:0] WOZ_TRACK2_BIT_ADDR;
+wire [7:0]  WOZ_TRACK2_BIT_DATA;
+wire [31:0] WOZ_TRACK2_BIT_COUNT;
+wire        WOZ_TRACK2_LOAD_COMPLETE;
+wire        WOZ_TRACK2_IS_FLUX;
+wire [31:0] WOZ_TRACK2_FLUX_SIZE;
+wire [31:0] WOZ_TRACK2_FLUX_TOTAL_TICKS;
+wire        WOZ_TRACK2_WP;
+wire [7:0]  WOZ_525_2_BIT_TIMING;
+wire [7:0]  WOZ_TRACK2_BIT_DATA_IN;
+wire        WOZ_TRACK2_BIT_WE;
+wire [15:0] WOZ_TRACK2_BIT_WR_ADDR;
+wire        woz_ctrl_525_2_ready, woz_ctrl_525_2_disk_mounted, woz_ctrl_525_2_busy;
+wire [31:0] woz_sd_525_2_lba;
+wire        woz_sd_525_2_rd, woz_sd_525_2_wr;
+reg         img_mounted6_d = 0, woz_ctrl_525_2_mount = 0, woz_ctrl_525_2_remount_pending = 0, woz_ctrl_525_2_ro = 0;
 
 wire [3:0] DISK_READY;
 
@@ -1283,6 +1373,48 @@ always @(posedge clk_sys) begin
 		woz_ctrl_525_mount <= 1;
 		woz_ctrl_525_remount_pending <= 0;
 	end
+
+	// 3.5" Drive 2 (SD index 5)
+	img_mounted5_d <= img_mounted[5];
+	if (drive35_2_eject_req && woz_ctrl_2_mount && !drive35_2_eject_pend) begin
+		drive35_2_eject_pend <= 1'b1;
+		drive35_2_eject_wait <= 2'd3;
+		woz_ctrl_2_remount_pending <= 1'b0;
+	end else if (drive35_2_eject_pend) begin
+		if (drive35_2_eject_wait != 2'd0)
+			drive35_2_eject_wait <= drive35_2_eject_wait - 2'd1;
+		else if (!woz_ctrl_2_busy) begin
+			woz_ctrl_2_mount <= 1'b0;
+			drive35_2_eject_pend <= 1'b0;
+		end
+	end else if (~img_mounted5_d & img_mounted[5]) begin
+		woz_ctrl_2_ro <= img_readonly;
+		if (woz_ctrl_2_mount) begin
+			woz_ctrl_2_mount <= 0;
+			woz_ctrl_2_remount_pending <= (img_size != 0);
+		end else begin
+			woz_ctrl_2_mount <= (img_size != 0);
+		end
+	end else if (woz_ctrl_2_remount_pending) begin
+		woz_ctrl_2_mount <= 1;
+		woz_ctrl_2_remount_pending <= 0;
+	end
+	woz4_stable_side_reg <= WOZ_TRACK4_STABLE_SIDE;
+
+	// 5.25" Drive 2 (SD index 6)
+	img_mounted6_d <= img_mounted[6];
+	if (~img_mounted6_d & img_mounted[6]) begin
+		woz_ctrl_525_2_ro <= img_readonly;
+		if (woz_ctrl_525_2_mount) begin
+			woz_ctrl_525_2_mount <= 0;
+			woz_ctrl_525_2_remount_pending <= (img_size != 0);
+		end else begin
+			woz_ctrl_525_2_mount <= (img_size != 0);
+		end
+	end else if (woz_ctrl_525_2_remount_pending) begin
+		woz_ctrl_525_2_mount <= 1;
+		woz_ctrl_525_2_remount_pending <= 0;
+	end
 end
 
 assign WOZ_TRACK3_BIT_DATA = woz_ctrl_bit_data;
@@ -1298,9 +1430,9 @@ assign WOZ_TRACK1_FLUX_SIZE = woz_ctrl_525_flux_size;
 assign WOZ_TRACK1_FLUX_TOTAL_TICKS = woz_ctrl_525_flux_total_ticks;
 
 assign DISK_READY[0] = woz_ctrl_525_disk_mounted;
-assign DISK_READY[1] = 1'b0;
+assign DISK_READY[1] = woz_ctrl_525_2_disk_mounted;
 assign DISK_READY[2] = woz_ctrl_disk_mounted;
-assign DISK_READY[3] = 1'b0;
+assign DISK_READY[3] = woz_ctrl_2_disk_mounted;
 
 woz_floppy_controller #(
 	.IS_35_INCH(1)
@@ -1421,6 +1553,98 @@ woz_floppy_controller #(
 	// Write-protect flag from WOZ INFO chunk
 	.disk_write_protected(WOZ_TRACK1_WP),
 	.optimal_bit_timing(WOZ_525_BIT_TIMING),
+	.dbg_load_sum(),
+	.dbg_load_bytes(),
+	.dbg_load_blocks()
+);
+
+// =========================================================================
+// 3.5" Drive 2 WOZ Floppy Controller (SD index 5)
+// =========================================================================
+woz_floppy_controller #(
+	.IS_35_INCH(1)
+) woz_ctrl_2 (
+	.clk(clk_sys),
+	.reset(reset),
+	.sd_lba(woz_sd_2_lba),
+	.sd_rd(woz_sd_2_rd),
+	.sd_wr(woz_sd_2_wr),
+	.sd_ack(sd_ack[5]),
+	.sd_buff_addr(sd_buff_addr[8:0]),
+	.sd_buff_blk(sd_buff_addr[13:9]),
+	.sd_blk_cnt(sd_blk_cnt[5]),
+	.sd_buff_dout(sd_buff_dout),
+	.sd_buff_din(sd_buff_din[5]),
+	.sd_buff_wr(sd_buff_wr),
+	.img_mounted(woz_ctrl_2_mount),
+	.img_readonly(woz_ctrl_2_ro),
+	.img_size(img_size),
+	.track_id(WOZ_TRACK4),
+	.ready(WOZ_TRACK4_READY),
+	.disk_mounted(woz_ctrl_2_disk_mounted),
+	.busy(woz_ctrl_2_busy),
+	.active(floppy35_2_motor_on & ~drive35_2_eject_pend),
+	.bit_count(WOZ_TRACK4_BIT_COUNT),
+	.bit_addr(WOZ_TRACK4_BIT_ADDR),
+	.stable_side(woz4_stable_side_reg),
+	.bit_data(WOZ_TRACK4_BIT_DATA),
+	.bit_data_in(WOZ_TRACK4_BIT_DATA_IN),
+	.bit_we(WOZ_TRACK4_BIT_WE),
+	.bit_wr_addr(WOZ_TRACK4_BIT_WR_ADDR),
+	.track_load_complete(WOZ_TRACK4_LOAD_COMPLETE),
+	.is_flux_track(WOZ_TRACK4_IS_FLUX),
+	.flux_data_size(WOZ_TRACK4_FLUX_SIZE),
+	.flux_total_ticks(WOZ_TRACK4_FLUX_TOTAL_TICKS),
+	.track_data_valid(WOZ_TRACK4_DATA_VALID),
+	.disk_type_mismatch(),
+	.disk_write_protected(WOZ_TRACK4_WP),
+	.optimal_bit_timing(),
+	.dbg_load_sum(),
+	.dbg_load_bytes(),
+	.dbg_load_blocks()
+);
+
+// =========================================================================
+// 5.25" Drive 2 WOZ Floppy Controller (SD index 6)
+// =========================================================================
+woz_floppy_controller #(
+	.IS_35_INCH(0)
+) woz_ctrl_525_2 (
+	.clk(clk_sys),
+	.reset(reset),
+	.sd_lba(woz_sd_525_2_lba),
+	.sd_rd(woz_sd_525_2_rd),
+	.sd_wr(woz_sd_525_2_wr),
+	.sd_ack(sd_ack[6]),
+	.sd_buff_addr(sd_buff_addr[8:0]),
+	.sd_buff_blk(sd_buff_addr[13:9]),
+	.sd_blk_cnt(sd_blk_cnt[6]),
+	.sd_buff_dout(sd_buff_dout),
+	.sd_buff_din(sd_buff_din[6]),
+	.sd_buff_wr(sd_buff_wr),
+	.img_mounted(woz_ctrl_525_2_mount),
+	.img_readonly(woz_ctrl_525_2_ro),
+	.img_size(img_size),
+	.track_id(woz_track2_id),
+	.ready(woz_ctrl_525_2_ready),
+	.disk_mounted(woz_ctrl_525_2_disk_mounted),
+	.busy(woz_ctrl_525_2_busy),
+	.active(floppy525_2_motor_on),
+	.bit_count(WOZ_TRACK2_BIT_COUNT),
+	.bit_addr(WOZ_TRACK2_BIT_ADDR),
+	.stable_side(1'b0),
+	.bit_data(WOZ_TRACK2_BIT_DATA),
+	.bit_data_in(WOZ_TRACK2_BIT_DATA_IN),
+	.bit_we(WOZ_TRACK2_BIT_WE),
+	.bit_wr_addr(WOZ_TRACK2_BIT_WR_ADDR),
+	.track_load_complete(WOZ_TRACK2_LOAD_COMPLETE),
+	.is_flux_track(WOZ_TRACK2_IS_FLUX),
+	.flux_data_size(WOZ_TRACK2_FLUX_SIZE),
+	.flux_total_ticks(WOZ_TRACK2_FLUX_TOTAL_TICKS),
+	.track_data_valid(WOZ_TRACK2_DATA_VALID),
+	.disk_type_mismatch(),
+	.disk_write_protected(WOZ_TRACK2_WP),
+	.optimal_bit_timing(WOZ_525_2_BIT_TIMING),
 	.dbg_load_sum(),
 	.dbg_load_bytes(),
 	.dbg_load_blocks()
