@@ -262,7 +262,6 @@ module flux_drive (
     // Internal motor state for 3.5" Sony drives (controlled by commands)
     reg         sony_motor_on;
     wire        sony_selected = IS_35_INCH && SEL35 && (DRIVE_SELECT == DRIVE_SLOT);
-    reg         prev_sony_selected;
 
     // Disk change latch (MAME convention: 1=normal/acknowledged, 0=disk-was-changed)
     // Sense returns !disk_switched, so 0→sense HIGH (changed), 1→sense LOW (normal)
@@ -307,12 +306,13 @@ module flux_drive (
     // The ROM can toggle SEL while issuing commands; only CA1/CA0/CA2 define the opcode.
     wire [3:0] sony_cmd = {ca1, ca0, 1'b0, ca2};
 
-    // Strobe fires on rising edge of LSTRB when this drive is selected.
-    // CRITICAL: Use global prev_lstrb (not per-slot) to prevent spurious strobes
-    // when DRIVE_SELECT changes. The ROM pulses LSTRB once per command; using
-    // per-slot tracking caused the strobe to fire multiple times when switching
-    // between drives (once for each drive with stale prev_strobe=0).
-    wire sony_cmd_strobe = IS_35_INCH && (DRIVE_SELECT == DRIVE_SLOT) && lstrb && !prev_lstrb;
+    // Strobe fires on rising edge of LSTRB when this 3.5" drive is selected
+    // (`sony_selected` = IS_35_INCH && SEL35 && DRIVE_SELECT == DRIVE_SLOT).
+    // Gating on SEL35 ($C031 bit 6) is essential when 5.25" and 3.5" drives coexist:
+    // with SEL35=0, PH0-PH3 carry 5.25" Disk II stepper phases whose PH3 transitions
+    // would otherwise be misdecoded as Sony step / motor-on / eject commands.
+    // Global prev_lstrb (not per-slot) prevents spurious edges on DRIVE_SELECT changes.
+    wire sony_cmd_strobe = sony_selected && lstrb && !prev_lstrb;
 
     // Immediate direction reflects a same-cycle strobe of 0/1.
     assign step_direction_immediate = (sony_cmd_strobe && sony_cmd == 4'h0) ? 1'b0 :
@@ -783,14 +783,17 @@ module flux_drive (
         reg [3:0] snap_pole;
 
         if (RESET) begin
-            head_phase <= 9'd0;
+            // In the 5.25" quarter-track model, Track 0.00 (PH0 pole, TMAP[0])
+            // sits at head_phase=2 (woz_track_id = HEAD_QTRACK - 2). Starting or
+            // clamping below 2 places the head at virtual track -0.5 (PH3 pole),
+            // 180 degrees out of phase with PH1 on an outward Track 0 -> 1 seek.
+            head_phase <= IS_35_INCH ? 9'd0 : 9'd2;
             prev_phases_525 <= 4'b0000;
             last_valid_phases <= 4'b0000;
             step_hold_cnt <= 14'd0;
             step_direction_slot <= 2'b00;  // Default: toward higher tracks (matches MAME m_dir=0)
             prev_lstrb <= 1'b0;            // No strobe active initially
             sony_motor_on <= 1'b0;         // Default: motor off
-            prev_sony_selected <= 1'b0;
             EJECT_REQ <= 1'b0;
             disk_switched <= 1'b1;  // Normal at reset; mount/unmount edge detection (below) handles real changes
             prev_disk_mounted <= 1'b0;
@@ -804,8 +807,6 @@ module flux_drive (
                 step_busy_cnt <= step_busy_cnt - 9'd1;
             if (track0_settle_cnt != 17'd0)
                 track0_settle_cnt <= track0_settle_cnt - 17'd1;
-
-            prev_sony_selected <= sony_selected;
 
             // Track disk removal/insertion for disk-change latch
             // MAME convention: disk_switched=1 is normal, =0 means "disk was changed"
@@ -888,7 +889,6 @@ module flux_drive (
 
                     4'h4: begin
                         // Step one track - ROM step0adr=4 (see SENDSTEPS)
-                        // Ignore SEL35 deassertions; the ROM clears $C031 between commands.
                         if (DISK_MOUNTED) begin
                             if (step_direction_slot[DRIVE_SELECT] == 1'b0) begin
                                 if ({1'b0, head_phase} + 10'd4 <= max_phase)
@@ -912,7 +912,6 @@ module flux_drive (
 
                     4'h8: begin
                         // Motor on - ROM mtronadr=8
-                        // Ignore SEL35 deassertions; the ROM clears $C031 between commands.
                         if (DISK_MOUNTED) begin
                             sony_motor_on <= 1'b1;
 `ifdef DEBUG_VERBOSE
@@ -982,16 +981,19 @@ module flux_drive (
             end
             prev_lstrb <= lstrb;
 
-            // Redirecting an enabled drive clears the previous Sony motor command.
-            // A plain IWM disable preserves it across ROM command boundaries.
-            if (SW_MOTOR_ON && prev_sony_selected && !sony_selected)
+            // Enabling the IWM while another drive (or the 5.25" bus) is selected
+            // clears this drive's Sony motor latch. A plain IWM disable ($C0E8
+            // followed by STZ $C031 on ROM exit) preserves it across command
+            // boundaries, and re-entering the same 3.5" drive sets $C031 and
+            // $C0EA/$C0EB before touching $C0E9 so warm spin is preserved.
+            if (SW_MOTOR_ON && !sony_selected)
                 sony_motor_on <= 1'b0;
 
             if (motor_spinning) begin  // Only step when motor is on
             // NOTE: 3.5" Sony drives use command-based stepping (cmd 1 = step on)
             // implemented in the sony_cmd_strobe handler above.
-            // Only 5.25" drives use the traditional 4-phase stepper logic below.
-            if (!IS_35_INCH) begin
+            // Only the currently selected 5.25" drive (on the 5.25" bus) energizes stepper coils.
+            if (!IS_35_INCH && !SEL35 && (DRIVE_SELECT == DRIVE_SLOT)) begin
                 // 5.25" 4-phase stepper logic.
                 //
                 // Apply the phase table ONCE PER PHASE-LINE TRANSITION (edge-
@@ -1061,8 +1063,8 @@ module flux_drive (
 
                 if (step_hold_cnt >= PHASE_DEBOUNCE) begin
                     new_phase = {23'd0, head_phase} + phase_change;
-                    if (new_phase < 0)
-                        head_phase <= 9'd0;
+                    if (new_phase < 2)
+                        head_phase <= 9'd2;
                     else if (new_phase > max_phase)
                         head_phase <= max_phase[8:0];
                     else
@@ -1104,8 +1106,8 @@ module flux_drive (
                         if (snap_diff > 3)  snap_diff = snap_diff - 8;
                         if (snap_diff < -4) snap_diff = snap_diff + 8;
                         new_phase = {23'd0, head_phase} + snap_diff;
-                        if (new_phase < 0)
-                            head_phase <= 9'd0;
+                        if (new_phase < 2)
+                            head_phase <= 9'd2;
                         else if (new_phase > max_phase)
                             head_phase <= max_phase[8:0];
                         else
