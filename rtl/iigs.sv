@@ -211,6 +211,23 @@ module iigs
    output             WOZ_TRACK3_BIT_WE,      // Write enable
    output [15:0]      WOZ_TRACK3_BIT_WR_ADDR, // Write address (latched)
 
+   // --- WOZ bit interface for 3.5" drive 2 ---
+   output [7:0]       WOZ_TRACK4,
+   output [15:0]      WOZ_TRACK4_BIT_ADDR,
+   output             WOZ_TRACK4_STABLE_SIDE,
+   input  [7:0]       WOZ_TRACK4_BIT_DATA,
+   input  [31:0]      WOZ_TRACK4_BIT_COUNT,
+   input              WOZ_TRACK4_READY,
+   input              WOZ_TRACK4_DATA_VALID,
+   input              WOZ_TRACK4_LOAD_COMPLETE,
+   input              WOZ_TRACK4_IS_FLUX,
+   input  [31:0]      WOZ_TRACK4_FLUX_SIZE,
+   input  [31:0]      WOZ_TRACK4_FLUX_TOTAL_TICKS,
+   input              WOZ_TRACK4_WP,
+   output [7:0]       WOZ_TRACK4_BIT_DATA_IN,
+   output             WOZ_TRACK4_BIT_WE,
+   output [15:0]      WOZ_TRACK4_BIT_WR_ADDR,
+
    // --- WOZ bit interface for 5.25" drive 1 ---
    output [5:0]       WOZ_TRACK1,           // Track number being read
    output [8:0]       WOZ_TRACK1_QTRACK,    // Full quarter-track head position (half-track seeks)
@@ -227,6 +244,23 @@ module iigs
    output [7:0]       WOZ_TRACK1_BIT_DATA_IN,   // Write byte to BRAM
    output             WOZ_TRACK1_BIT_WE,        // Write enable
    output [15:0]      WOZ_TRACK1_BIT_WR_ADDR,   // Write address (latched)
+
+   // --- WOZ bit interface for 5.25" drive 2 ---
+   output [5:0]       WOZ_TRACK2,
+   output [8:0]       WOZ_TRACK2_QTRACK,
+   input              WOZ_TRACK2_DATA_VALID,
+   output [15:0]      WOZ_TRACK2_BIT_ADDR,
+   input  [7:0]       WOZ_TRACK2_BIT_DATA,
+   input  [31:0]      WOZ_TRACK2_BIT_COUNT,
+   input              WOZ_TRACK2_LOAD_COMPLETE,
+   input              WOZ_TRACK2_IS_FLUX,
+   input      [7:0]   WOZ_525_2_BIT_TIMING,
+   input  [31:0]      WOZ_TRACK2_FLUX_SIZE,
+   input  [31:0]      WOZ_TRACK2_FLUX_TOTAL_TICKS,
+   input              WOZ_TRACK2_WP,
+   output [7:0]       WOZ_TRACK2_BIT_DATA_IN,
+   output             WOZ_TRACK2_BIT_WE,
+   output [15:0]      WOZ_TRACK2_BIT_WR_ADDR,
 
    input [3:0]        DISK_READY,
    input              FLOPPY_WP,
@@ -246,8 +280,11 @@ module iigs
 
    // Floppy motor status (for dirty track flush on motor-off)
    output             floppy_motor_on,
+   output             floppy525_2_motor_on,
    output             floppy35_motor_on,
+   output             floppy35_2_motor_on,
    output             drive35_eject_req,
+   output             drive35_2_eject_req,
 
    // Keyboard-triggered reset outputs
    output        keyboard_reset,      // Ctrl+F11 was pressed - trigger warm reset
@@ -2476,6 +2513,22 @@ wire ready_out;
       .WOZ_TRACK3_BIT_DATA_IN(WOZ_TRACK3_BIT_DATA_IN),
       .WOZ_TRACK3_BIT_WE(WOZ_TRACK3_BIT_WE),
       .WOZ_TRACK3_BIT_WR_ADDR(WOZ_TRACK3_BIT_WR_ADDR),
+      // WOZ bit interface for 3.5" drive 2
+      .WOZ_TRACK4(WOZ_TRACK4),
+      .WOZ_TRACK4_BIT_ADDR(WOZ_TRACK4_BIT_ADDR),
+      .WOZ_TRACK4_STABLE_SIDE(WOZ_TRACK4_STABLE_SIDE),
+      .WOZ_TRACK4_BIT_DATA(WOZ_TRACK4_BIT_DATA),
+      .WOZ_TRACK4_BIT_COUNT(WOZ_TRACK4_BIT_COUNT),
+      .WOZ_TRACK4_READY(WOZ_TRACK4_READY),
+      .WOZ_TRACK4_DATA_VALID(WOZ_TRACK4_DATA_VALID),
+      .WOZ_TRACK4_LOAD_COMPLETE(WOZ_TRACK4_LOAD_COMPLETE),
+      .WOZ_TRACK4_IS_FLUX(WOZ_TRACK4_IS_FLUX),
+      .WOZ_TRACK4_FLUX_SIZE(WOZ_TRACK4_FLUX_SIZE),
+      .WOZ_TRACK4_FLUX_TOTAL_TICKS(WOZ_TRACK4_FLUX_TOTAL_TICKS),
+      .WOZ_TRACK4_WP(WOZ_TRACK4_WP),
+      .WOZ_TRACK4_BIT_DATA_IN(WOZ_TRACK4_BIT_DATA_IN),
+      .WOZ_TRACK4_BIT_WE(WOZ_TRACK4_BIT_WE),
+      .WOZ_TRACK4_BIT_WR_ADDR(WOZ_TRACK4_BIT_WR_ADDR),
       // WOZ bit interface for 5.25" drive 1
       .WOZ_TRACK1(WOZ_TRACK1),
       .WOZ_TRACK1_QTRACK(WOZ_TRACK1_QTRACK),
@@ -2492,11 +2545,30 @@ wire ready_out;
       .WOZ_TRACK1_BIT_DATA_IN(WOZ_TRACK1_BIT_DATA_IN),
       .WOZ_TRACK1_BIT_WE(WOZ_TRACK1_BIT_WE),
       .WOZ_TRACK1_BIT_WR_ADDR(WOZ_TRACK1_BIT_WR_ADDR),
-      // Motor status for clock slowdown
+      // WOZ bit interface for 5.25" drive 2
+      .WOZ_TRACK2(WOZ_TRACK2),
+      .WOZ_TRACK2_QTRACK(WOZ_TRACK2_QTRACK),
+      .WOZ_TRACK2_DATA_VALID(WOZ_TRACK2_DATA_VALID),
+      .WOZ_TRACK2_BIT_ADDR(WOZ_TRACK2_BIT_ADDR),
+      .WOZ_TRACK2_BIT_DATA(WOZ_TRACK2_BIT_DATA),
+      .WOZ_TRACK2_BIT_COUNT(WOZ_TRACK2_BIT_COUNT),
+      .WOZ_TRACK2_LOAD_COMPLETE(WOZ_TRACK2_LOAD_COMPLETE),
+      .WOZ_TRACK2_IS_FLUX(WOZ_TRACK2_IS_FLUX),
+      .WOZ_525_2_BIT_TIMING(WOZ_525_2_BIT_TIMING),
+      .WOZ_TRACK2_FLUX_SIZE(WOZ_TRACK2_FLUX_SIZE),
+      .WOZ_TRACK2_FLUX_TOTAL_TICKS(WOZ_TRACK2_FLUX_TOTAL_TICKS),
+      .WOZ_TRACK2_WP(WOZ_TRACK2_WP),
+      .WOZ_TRACK2_BIT_DATA_IN(WOZ_TRACK2_BIT_DATA_IN),
+      .WOZ_TRACK2_BIT_WE(WOZ_TRACK2_BIT_WE),
+      .WOZ_TRACK2_BIT_WR_ADDR(WOZ_TRACK2_BIT_WR_ADDR),
+      // Motor status for clock slowdown & dirty track flush
       .FLOPPY_MOTOR_ON(floppy_motor_on),
+      .FLOPPY525_2_MOTOR_ON(floppy525_2_motor_on),
       .IWM_ENBL(iwm_enbl),
       .FLOPPY35_MOTOR_ON(floppy35_motor_on),
-      .DRIVE35_EJECT_REQ(drive35_eject_req)
+      .FLOPPY35_2_MOTOR_ON(floppy35_2_motor_on),
+      .DRIVE35_EJECT_REQ(drive35_eject_req),
+      .DRIVE35_2_EJECT_REQ(drive35_2_eject_req)
   );
   // Internal wires not used with flux-based IWM
 

@@ -63,11 +63,10 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
   * Supports full read and write operations, executing commands (Read/Write/Status) via registers `$C0F0–$C0F8` and performing DMA block transfers directly to system memory.
 
 ### 2. 3.5" Floppy Drives (Slot 5)
-* **OSD Mapping**: `S2` (3.5" Floppy Drive 1).
+* **OSD Mapping**: `S2` (**WOZ 3.5 D1**) and `S5` (**WOZ 3.5 D2**).
 * **Supported File Formats**:
-  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (recommended for maximum accuracy and copy-protected titles).
-  * **`.po`**: ProDOS-ordered disk images.
-  * **`.2mg`**: 2IMG disk images.
+  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2; recommended for maximum accuracy and copy-protected titles).
+  * **`.po`** / **`.2mg`**: ProDOS-ordered and 2IMG disk images (Drive 1 `S2`, converted to WOZ in RAM by MiSTer Main).
 * **Key Features**:
   * Full read and write support.
   * Emulates the Apple 3.5" drive's internal microcontroller, supporting the SmartPort protocol over the IWM bus (using registers `$C0EC`/`$C0ED` and REQ/BSY handshaking).
@@ -77,13 +76,10 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
   * Saves modified BRAM track data back to the SD card dynamically on track seek or disk unmount.
 
 ### 3. 5.25" Floppy Drives (Slot 6)
-* **OSD Mapping**: `S3` (5.25" Floppy Drive 1).
+* **OSD Mapping**: `S3` (**WOZ 5.25 D1**) and `S6` (**WOZ 5.25 D2**).
 * **Supported File Formats**:
-  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supports complex copy-protection, half-tracking, and weak bits).
-  * **`.dsk` / `.do`**: Sector-level disk images.
-  * **`.po`**: ProDOS-ordered disk images.
-  * **`.nib`**: 140KB raw track nibble images.
-  * **`.2mg`**: 2IMG disk images.
+  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2; supports complex copy-protection, half-tracking, and weak bits).
+  * **`.dsk` / `.do` / `.po` / `.nib` / `.2mg`**: Sector-level and nibble disk images (Drive 1 `S3`, converted to WOZ in RAM by MiSTer Main).
 * **Key Features**:
   * Full read and write support.
   * Emulates head positioning, stepper motor phase transitions, and track writes using block RAM (BRAM).
