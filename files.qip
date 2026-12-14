@@ -60,6 +60,7 @@ set_global_assignment -name VERILOG_FILE rtl/scc8530.v
 set_global_assignment -name VERILOG_FILE rtl/uart/rxuart.v
 set_global_assignment -name VERILOG_FILE rtl/uart/txuart.v
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/hayes_modem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/super_serial_card.sv
 
 # --- Clocking ---
 set_global_assignment -name VERILOG_FILE rtl/clock_divider.v
