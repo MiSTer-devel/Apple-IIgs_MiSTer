@@ -191,6 +191,13 @@ scctest:
 	(cd obj_dir_scc8530; make -f Vscc_top.mk)
 	./obj_dir_scc8530/Vscc_tb
 
+# Standalone TransWarp GS 0-BRAM diagnostic windows + WOZ 16KB/ping-pong unit test.
+woztest:
+	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl --top-module woz_top --Mdir ./obj_dir_woz -CFLAGS "-O2" \
+		rtl/woz_top.sv ../rtl/bram.sv ../rtl/twgs_regs.sv ../rtl/twgs_nvram.sv ../rtl/twgs_rom.sv ../rtl/twgs_card.sv ../rtl/woz_floppy_controller.sv woz_tb.cpp -o Vwoz_tb
+	(cd obj_dir_woz; make -f Vwoz_top.mk)
+	./obj_dir_woz/Vwoz_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_scc8530
+	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_woz
