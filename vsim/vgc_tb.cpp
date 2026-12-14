@@ -107,6 +107,9 @@ static void init_defaults() {
     dut->PAGE2 = 0;
     dut->TEXTG = 1;
     dut->MIXG = 0;
+    dut->clk_114 = 0;
+    dut->geo_ce_in = 0;
+    dut->geo_stretch_en = 1;
 }
 
 // 1. Test NEWVIDEO[6] Mega II Aux DRAM ($E1:2000-$9FFF) even/odd linearization
@@ -271,9 +274,30 @@ static void test_shr_irq_640_and_floatbus() {
             if (cur_irq && !prev_irq) {
                 irq_edges++;
                 CHECK(dut->V == 255 || dut->V == 265 || dut->V == 454,
-                      "Unexpected scanline_irq at V=%u H=%u", dut->V, dut->H);
+                      "Unexpected scanline_irq V at V=%u H=%u", dut->V, dut->H);
+                // True hardware HBL scanline IRQ phase (~8 Mega II cycles after H_M2_WRAP=645)
+                CHECK(dut->H >= 752 && dut->H <= 754,
+                      "scanline_irq fired outside HBL prefetch window at V=%u H=%u (exp H~753)", dut->V, dut->H);
             }
             prev_irq = cur_irq;
+
+            // Verify late-HBL FLOATBUS spots #7 (palette byte 4m+3) & #8 (SCB((V+1)|1)) on V=255 (for line 0)
+            if (dut->V == 255 && dut->H >= 758 && dut->H < 870) {
+                int slot = (dut->H - 758) / 14;
+                int sub  = (dut->H - 758) % 14;
+                if (sub >= 6 && sub <= 13) {
+                    // Byte 4*slot + 3 is odd byte of color (2*slot + 1), which we initialized to (2*slot + 1)
+                    uint8_t exp_pal = uint8_t(2 * slot + 1);
+                    CHECK(dut->video_data == exp_pal,
+                          "HBL palette floatbus slot=%d sub=%d H=%u got=%02X exp=%02X",
+                          slot, sub, dut->H, dut->video_data, exp_pal);
+                }
+            }
+            if (dut->V == 255 && dut->H >= 873 && dut->H <= 895) {
+                // SCB for (0 | 1) = SCB[1] = 0x00
+                CHECK(dut->video_data == 0x00,
+                      "HBL SCB floatbus col 17 H=%u got=%02X exp=00", dut->H, dut->video_data);
+            }
 
             if (dut->V == (256 + 5)) {
                 line5_rgb[dut->H] = rgb24();
@@ -319,7 +343,58 @@ static void test_shr_irq_640_and_floatbus() {
         }
         CHECK(bad640 == 0, "SHR 640-mode under 2x clk_vid had %d corrupted pixels", bad640);
     }
-    std::printf("  PASS: SCB $9DC8 guard, SHR 640 2x-clock pixels & 40-col SHR floating bus\n");
+
+    // Verify 3200-color SHR mid-scanline palette beam-racing + John Brooks SCB[4:0] fill-mode seed:
+    // Line 0: SCB = 0x20 (320 fill mode, palette 0, SCB[4:0]=0 -> John Brooks seed = color 2!), pixel bytes = 0x00
+    // Line 1: SCB = 0x30 (320 fill mode, palette 0 with bit4=1 -> SCB[4:0]=16 -> seed = color 0!), pixel bytes = 0x00
+    write_slow(true, 0x9D00 + 0, 0x20);
+    write_slow(true, 0x9D00 + 1, 0x30);
+    for (int k = 0; k < 160; k++) {
+        write_slow(true, 0x2000 + 0 * 160 + k, 0x00);
+        write_slow(true, 0x2000 + 1 * 160 + k, 0x00);
+    }
+    // Restore original palette 0 before V=255 HBL prefetch
+    for (int i = 0; i < 16; i++) {
+        write_slow(true, 0x9E00 + i * 2 + 0, (i << 4) | (15 - i));
+        write_slow(true, 0x9E00 + i * 2 + 1, i);
+    }
+    seek_hv(255, 740); // Before V=255 HBL prefetch (H=750..870)
+    while (dut->V != 256 || dut->H != 0) step_pix();
+
+    std::vector<uint32_t> beam_l0(912, 0), beam_l1(912, 0);
+    auto write_slow_rec = [&](bool aux, uint16_t addr, uint8_t val) {
+        beam_l0[dut->H] = rgb24();
+        write_slow(aux, addr, val);
+    };
+    while (dut->V == 256) {
+        beam_l0[dut->H] = rgb24();
+        // Mid-scanline on line 0 (H = 200..203), overwrite palette 0 color 0 with Pure Green (0F0)
+        // and color 2 with Pure Red (F00) -- simulating a 3200-color beam-racer preparing line 1!
+        if (dut->H == 200) {
+            write_slow_rec(true, 0x9E00 + 0, 0xF0); // color 0 G=F, B=0
+            write_slow_rec(true, 0x9E01 + 0, 0x00); // color 0 R=0
+            write_slow_rec(true, 0x9E00 + 4, 0x00); // color 2 G=0, B=0
+            write_slow_rec(true, 0x9E01 + 4, 0x0F); // color 2 R=F
+        } else {
+            step_pix();
+        }
+    }
+    // Now capture line 1 (V=257), which must have latched the NEW palette 0 in line 0's HBL (H=758..869)
+    // and seeded fill-mode color 0 (SCB=0x30 -> SCB[4:0]=16 -> seed 0 -> Pure Green 00FF00)!
+    for (int h = 0; h < 912; h++) {
+        beam_l1[dut->H] = rgb24();
+        step_pix();
+    }
+    int bad_l0 = 0, bad_l1 = 0;
+    uint32_t exp_l0_c2 = pal_rgb(2); // Line 0 latched BEFORE H=200 write -> undisturbed pal_rgb(2) all 640 px!
+    for (int px = 0; px < 640; px++) {
+        if (beam_l0[52 + px] != exp_l0_c2) bad_l0++;
+        if (beam_l1[52 + px] != 0x00FF00)  bad_l1++;
+    }
+    CHECK(bad_l0 == 0, "3200-color mid-scanline palette write corrupted active line 0 (%d px) or SCB=0x20 fill seed!=2", bad_l0);
+    CHECK(bad_l1 == 0, "3200-color HBL palette prefetch or SCB=0x30 fill seed!=0 failed on line 1 (%d px)", bad_l1);
+
+    std::printf("  PASS: HBL SCB/palette prefetch, $C023 IRQ phase, 3200-color beam-race, fill seed & SHR floatbus\n");
 }
 
 // 5. Test 80-column (TEXT80, LORES80, HIRES80) floating-bus MAIN byte presentation
@@ -488,6 +563,214 @@ static void test_monocolor_and_monitors() {
     std::printf("  PASS: $C021 MONOCOLOR & monitor_type (RGB, Composite, Green, Amber)\n");
 }
 
+// 8. Test HIRES40 70ns 14M bit-7 half-pixel shift, AN3=0 Rev.0 mask, col-39 clamp & VGC RGB vs NTSC Composite
+static void test_hires40_halfpix_rgb_ntsc_and_rev0() {
+    init_defaults();
+    dut->TEXTG = 0;
+    dut->HIRES_MODE = 1;
+    dut->EIGHTYCOL = 0;
+    dut->AN3 = 1;
+    dut->BORDERCOLOR = 0;
+
+    auto capture_hgr_line = [&](uint8_t mon_type, bool monocolor, bool an3) -> std::vector<uint32_t> {
+        dut->monitor_type = mon_type;
+        dut->MONOCOLOR = monocolor ? 1 : 0;
+        dut->AN3 = an3 ? 1 : 0;
+        seek_hv(256, 0);
+        std::vector<uint32_t> line(912, 0);
+        for (int h = 0; h < 912; h++) {
+            line[dut->H] = rgb24();
+            step_pix();
+        }
+        return line;
+    };
+
+    // Setup row 0 ($2000..$2027) + poison screen hole $2028 = 0xFF:
+    //   col 0: 0x01 (px0 Purple on sub[0,1])
+    //   col 1: 0x81 (bit7=1, px7 odd -> sub[14]=Black 70ns delay, sub[15,16]=Orange!)
+    //   col 2: 0x02 (px15 odd, bit7=0 -> sub[30,31]=Green!)
+    //   col 3: 0x82 (px22 even, bit7=1 -> sub[45,46]=MedBlue!)
+    //   cols 10..13: solid Purple (0x55, 0x2A, 0x55, 0x2A) -> followed at col 14..17 by solid Blue (0xD5, 0xAA, 0xD5, 0xAA)
+    //   col 39: 0x40 (bit 6 = 1, last pixel X=279 odd -> Green on sub[558,559], NOT White from $2028=0xFF!)
+    for (int c = 0; c < 40; c++) write_slow(false, 0x2000 + c, 0x00);
+    write_slow(false, 0x2000 + 0,  0x01);
+    write_slow(false, 0x2000 + 1,  0x81);
+    write_slow(false, 0x2000 + 2,  0x02);
+    write_slow(false, 0x2000 + 3,  0x82);
+    for (int c = 10; c < 14; c++) write_slow(false, 0x2000 + c, (c & 1) ? 0x2A : 0x55);
+    for (int c = 14; c < 18; c++) write_slow(false, 0x2000 + c, (c & 1) ? 0xAA : 0xD5);
+    write_slow(false, 0x2000 + 39, 0x40);
+    write_slow(false, 0x2028,      0xFF); // screen-hole poison
+
+    // A) VGC Color RGB (monitor_type = 0)
+    auto rgb_line = capture_hgr_line(0, false, true);
+    int x0 = -1;
+    for (int h = 85; h < 105; h++) {
+        if (rgb_line[h] != 0) { x0 = h; break; }
+    }
+    CHECK(x0 == 93 || x0 == 92, "HIRES40 active start x0=%d (exp 92..93 aligned with IIe window)", x0);
+    if (x0 > 0) {
+        // VGC RGB palette (dhr_pal): Purple=DD22DD, Orange=FF6600, Green=11DD00, MedBlue=2222FF
+        CHECK(rgb_line[x0 + 0] == 0xDD22DD && rgb_line[x0 + 1] == 0xDD22DD && rgb_line[x0 + 2] == 0x000000,
+              "HIRES40 RGB col0 $01 mismatch: %06X %06X %06X", rgb_line[x0], rgb_line[x0+1], rgb_line[x0+2]);
+        // Col 1 ($81): sub[14] MUST be 0 (70ns bit-7 half-pixel delay!), sub[15,16] = Orange (FF6600)!
+        CHECK(rgb_line[x0 + 14] == 0x000000 && rgb_line[x0 + 15] == 0xFF6600 && rgb_line[x0 + 16] == 0xFF6600,
+              "HIRES40 RGB col1 $81 70ns shift mismatch: %06X %06X %06X",
+              rgb_line[x0+14], rgb_line[x0+15], rgb_line[x0+16]);
+        // Col 2 ($02): sub[28+2, 28+3] = sub[30,31] = Green (11DD00)
+        CHECK(rgb_line[x0 + 30] == 0x11DD00 && rgb_line[x0 + 31] == 0x11DD00,
+              "HIRES40 RGB col2 $02 Green mismatch: %06X %06X", rgb_line[x0+30], rgb_line[x0+31]);
+        // Col 3 ($82): sub[42+3, 42+4] = sub[45,46] = MedBlue (2222FF)
+        CHECK(rgb_line[x0 + 45] == 0x2222FF && rgb_line[x0 + 46] == 0x2222FF,
+              "HIRES40 RGB col3 $82 MedBlue mismatch: %06X %06X", rgb_line[x0+45], rgb_line[x0+46]);
+        // Solid Purple interior (col 11 = x0 + 154..167) and solid Blue interior (col 15 = x0 + 214..223)
+        CHECK(rgb_line[x0 + 156] == 0xDD22DD && rgb_line[x0 + 216] == 0x2222FF,
+              "HIRES40 RGB solid Purple/Blue mismatch: %06X / %06X", rgb_line[x0+156], rgb_line[x0+216]);
+        // Col 39 ($40): sub[558,559] must be Green (11DD00), NOT White (FFFFFF), and right border [560,561] must be Black!
+        CHECK(rgb_line[x0 + 558] == 0x11DD00 && rgb_line[x0 + 559] == 0x11DD00,
+              "HIRES40 col 39 right-edge pixel corrupted by lookahead: %06X %06X (exp 11DD00)",
+              rgb_line[x0+558], rgb_line[x0+559]);
+        CHECK(rgb_line[x0 + 560] == 0x000000 && rgb_line[x0 + 561] == 0x000000,
+              "HIRES40 right border leaked screen-hole $2028: %06X %06X",
+              rgb_line[x0+560], rgb_line[x0+561]);
+
+        // B) Monochrome 560-subpixel half-pixel shift (monitor_type = 2 Mono White):
+        auto mono_line = capture_hgr_line(2, false, true);
+        CHECK(mono_line[x0 + 0] == 0xFFFFFF && mono_line[x0 + 1] == 0xFFFFFF && mono_line[x0 + 2] == 0x000000,
+              "HIRES40 Mono col0 $01 alignment mismatch");
+        CHECK(mono_line[x0 + 14] == 0x000000 && mono_line[x0 + 15] == 0xFFFFFF && mono_line[x0 + 16] == 0xFFFFFF,
+              "HIRES40 Mono col1 $81 must shift right by 1 14M subpixel: %06X %06X %06X",
+              mono_line[x0+14], mono_line[x0+15], mono_line[x0+16]);
+
+        // C) Composite NTSC Color (monitor_type = 1, MONOCOLOR = 0):
+        // Uses NTSC basis vectors (C046CC->C044CC after 4-bit graphics_rgb? No, hgr_rgb24 is full 24-bit C046CC / 3F8BCC!)
+        auto ntsc_line = capture_hgr_line(1, false, true);
+        CHECK(ntsc_line[x0 + 156] == 0xC046CC && ntsc_line[x0 + 216] == 0x3F8BCC,
+              "HIRES40 Composite NTSC Purple/Blue mismatch: %06X / %06X (exp C046CC / 3F8BCC)",
+              ntsc_line[x0+156], ntsc_line[x0+216]);
+        // Verify byte-boundary bit-7 change at col 13->14 (sub 196) does NOT corrupt col 13 pixels 4 ticks early (sub 190..192)!
+        CHECK(ntsc_line[x0 + 190] == 0xC046CC && ntsc_line[x0 + 191] == 0xC046CC,
+              "HIRES40 Composite NTSC byte-boundary bit-7 bled 4 ticks early into col 13: %06X %06X",
+              ntsc_line[x0+190], ntsc_line[x0+191]);
+
+        // D) Rev. 0 Apple ][ mode (AN3 = 0 with EIGHTYCOL = 0): bit 7 half-pixel shift disabled!
+        auto rev0_line = capture_hgr_line(0, false, false);
+        CHECK(rev0_line[x0 + 14] == 0x11DD00 && rev0_line[x0 + 15] == 0x11DD00 && rev0_line[x0 + 16] == 0x000000,
+              "HIRES40 AN3=0 Rev.0 mode failed to suppress bit-7 shift on col1 $81: %06X %06X %06X",
+              rev0_line[x0+14], rev0_line[x0+15], rev0_line[x0+16]);
+        CHECK(rev0_line[x0 + 216] == 0xDD22DD,
+              "HIRES40 AN3=0 Rev.0 mode should render $D5/$AA as Purple (DD22DD), got %06X", rev0_line[x0+216]);
+    }
+    std::printf("  PASS: HIRES40 70ns bit-7 half-pixel shift, AN3=0 Rev.0 mask, col-39 clamp & VGC RGB vs NTSC\n");
+}
+
+// 9. Test video_geom.sv 114.55 MHz per-scanline split-screen geometry (IIe-top / SHR-bottom & pure frames)
+static void test_video_geom_split_screen() {
+    init_defaults();
+    dut->BORDERCOLOR = 0x1; // Deep Red border (DD0033)
+    dut->TEXTG = 0;
+    dut->HIRES_MODE = 0;
+    dut->EIGHTYCOL = 0;
+    // Fill Lo-Res row 0..23 with Light Green (0xC -> 00DD00) so IIe active area (560 dots) is 00DD00
+    for (int a = 0x0400; a < 0x0800; a++) write_slow(false, a, 0xCC);
+    // Enable NEWVIDEO[6] linearize while initializing SHR Aux RAM ($E1:2000-$9FFF)
+    dut->NEWVIDEO = 0x41;
+    // Fill SHR palette 0 color 0 with Medium Blue (0x22F -> 2222FF) and SHR lines 100..199 with 0x00
+    write_slow(true, 0x9E00, 0x2F);
+    write_slow(true, 0x9E01, 0x02);
+    for (int y = 0; y < 200; y++) write_slow(true, 0x9D00 + y, 0x00);
+    for (int a = 0x2000; a < 0x9D00; a++) write_slow(true, a, 0x00);
+    dut->NEWVIDEO = 0x01;
+
+    // Helper: step one machine pixel while clocking clk_114 8 times (exact Apple-IIgs.sv 8:1 ratio)
+    auto step_pix_with_geom = [&](auto&& on_geo_pix) {
+        step_pix();
+        for (int k = 0; k < 8; k++) {
+            dut->geo_ce_in = (k == 0) ? 1 : 0;
+            dut->clk_114 = 0;
+            dut->eval();
+            dut->clk_114 = 1;
+            dut->eval();
+            if (dut->geo_ce_out) {
+                on_geo_pix(dut->geo_rgb_out, dut->geo_hb_out != 0, dut->geo_vb_out != 0);
+            }
+        }
+        dut->geo_ce_in = 0;
+    };
+
+    // Run 2 split-screen frames where NEWVIDEO[7] is 0 during VBL/vsync and lines 0..99 (Apple II Lo-Res),
+    // and toggled to 1 during HBL before line 100 for lines 100..199 (SHR), then back to 0 at V=456 (VBL)!
+    seek_hv(480, 0);
+    std::vector<uint32_t> f0_shr_line, f2_iie_line, f2_shr_line, f4_pure_iie_line;
+    bool prev_hb = true;
+    std::vector<uint32_t> cur_de_line;
+
+    for (int frame = 0; frame < 5; frame++) {
+        for (int line = 0; line < 262; line++) {
+            int cur_v = dut->V;
+            for (int h = 0; h < 912; h++) {
+                // Frames 0..2: IIe-top / SHR-bottom split screen; Frames 3..4: pure IIe (verifies demotion back to 728px!)
+                if (dut->H == 745) {
+                    if (frame <= 2 && dut->V >= (255 + 100) && dut->V < (255 + 200))
+                        dut->NEWVIDEO = 0xC1;
+                    else
+                        dut->NEWVIDEO = 0x01;
+                }
+                step_pix_with_geom([&](uint32_t rgb, bool hb, bool vb) {
+                    if (!hb && !vb) {
+                        cur_de_line.push_back(rgb);
+                    } else if (hb && !prev_hb && !cur_de_line.empty()) {
+                        if (frame == 0 && cur_v == (256 + 150)) f0_shr_line = cur_de_line;
+                        if (frame == 2 && cur_v == (256 + 20))  f2_iie_line = cur_de_line;
+                        if (frame == 2 && cur_v == (256 + 150)) f2_shr_line = cur_de_line;
+                        if (frame == 4 && cur_v == (256 + 20))  f4_pure_iie_line = cur_de_line;
+                        cur_de_line.clear();
+                    }
+                    prev_hb = hb;
+                });
+            }
+        }
+        if (frame == 2) {
+            CHECK(dut->geo_shr_frame == 1,
+                  "video_geom failed to auto-promote shr_frame=1 on Apple-II-top / SHR-bottom split screen");
+        }
+    }
+
+    // Transitional frame 0 (shr_frame==0, 728px): SHR half must still align to 84+560+84 without border spill!
+    CHECK(f0_shr_line.size() == 728, "Transitional frame 0 SHR line size=%zu (exp 728)", f0_shr_line.size());
+    if (f0_shr_line.size() == 728) {
+        CHECK(f0_shr_line[83] == 0xDD0033 && f0_shr_line[84] == 0x2222FF &&
+              f0_shr_line[643] == 0x2222FF && f0_shr_line[644] == 0xDD0033,
+              "Transitional frame 0 SHR edges spilled into border: [83]=%06X [84]=%06X [643]=%06X [644]=%06X",
+              f0_shr_line[83], f0_shr_line[84], f0_shr_line[643], f0_shr_line[644]);
+    }
+    CHECK(f2_iie_line.size() == 832 && f2_shr_line.size() == 832,
+          "Split-screen DE line lengths got IIe=%zu SHR=%zu (exp 832, 832)",
+          f2_iie_line.size(), f2_shr_line.size());
+    if (f2_iie_line.size() == 832 && f2_shr_line.size() == 832) {
+        // Both halves MUST have 96px Deep Red (DD0033) left border, 640px active picture (96..735), 96px right border!
+        CHECK(f2_iie_line[95] == 0xDD0033 && f2_iie_line[96] == 0x00DD00 &&
+              f2_iie_line[735] == 0x00DD00 && f2_iie_line[736] == 0xDD0033,
+              "Split-screen Apple II half border/picture edges misaligned: [95]=%06X [96]=%06X [735]=%06X [736]=%06X",
+              f2_iie_line[95], f2_iie_line[96], f2_iie_line[735], f2_iie_line[736]);
+        CHECK(f2_shr_line[95] == 0xDD0033 && f2_shr_line[96] == 0x2222FF &&
+              f2_shr_line[735] == 0x2222FF && f2_shr_line[736] == 0xDD0033,
+              "Split-screen SHR half border/picture edges misaligned: [95]=%06X [96]=%06X [735]=%06X [736]=%06X",
+              f2_shr_line[95], f2_shr_line[96], f2_shr_line[735], f2_shr_line[736]);
+    }
+    // Pure IIe return (frame 4): shr_frame must demote back to 0 (1:1 728px = 84+560+84)!
+    CHECK(dut->geo_shr_frame == 0 && f4_pure_iie_line.size() == 728,
+          "Pure IIe frame failed to demote shr_frame=0 (got %u, size=%zu)",
+          dut->geo_shr_frame, f4_pure_iie_line.size());
+    if (f4_pure_iie_line.size() == 728) {
+        CHECK(f4_pure_iie_line[83] == 0xDD0033 && f4_pure_iie_line[84] == 0x00DD00 &&
+              f4_pure_iie_line[643] == 0x00DD00 && f4_pure_iie_line[644] == 0xDD0033,
+              "Pure IIe 728px edges misaligned: [83]=%06X [84]=%06X [643]=%06X [644]=%06X",
+              f4_pure_iie_line[83], f4_pure_iie_line[84], f4_pure_iie_line[643], f4_pure_iie_line[644]);
+    }
+    std::printf("  PASS: video_geom 114.55 MHz per-scanline IIe/SHR split-screen auto-promotion & 96+640+96 alignment\n");
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     dut = new Vvgc_top;
@@ -502,6 +785,8 @@ int main(int argc, char** argv) {
     test_80col_floating_bus();
     test_langsel_and_flash();
     test_monocolor_and_monitors();
+    test_hires40_halfpix_rgb_ntsc_and_rev0();
+    test_video_geom_split_screen();
 
     delete dut;
     if (failures == 0) {

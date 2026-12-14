@@ -4,6 +4,9 @@ module vgc_top (
     input  wire        clk_vid,
     input  wire        ce_pix,
     input  wire        clk_cpu,
+    input  wire        clk_114,
+    input  wire        geo_ce_in,
+    input  wire        geo_stretch_en,
 
     // CPU-side Mega II slowram port (for testbench setup & NEWVIDEO[7:6] linearize verification)
     input  wire        cpu_ce,
@@ -39,7 +42,14 @@ module vgc_top (
     output wire        vbl_irq,
     output wire        mega2_vbl,
     output wire [7:0]  video_data,
-    output wire [7:0]  shr_bus_byte
+    output wire [7:0]  shr_bus_byte,
+    output wire        geo_ce_out,
+    output wire [23:0] geo_rgb_out,
+    output wire        geo_hs_out,
+    output wire        geo_vs_out,
+    output wire        geo_hb_out,
+    output wire        geo_vb_out,
+    output wire        geo_shr_frame
 );
 
     wire [10:0] vt_hpos;
@@ -130,6 +140,25 @@ module vgc_top (
         .LANGSEL(C02BVAL[3] ? C02BVAL[7:5] : 3'd0),
         .monitor_type(monitor_type),
         .shr_bus_byte(shr_bus_byte)
+    );
+
+    video_geom dut_geom (
+        .clk(clk_114),
+        .ce_in(geo_ce_in),
+        .rgb_in({R, G, B}),
+        .hs_in(~hs),
+        .vs_in(~vs),
+        .hb_in(hb),
+        .vb_in(vb),
+        .shr_in(NEWVIDEO[7]),
+        .stretch_en(geo_stretch_en),
+        .ce_out(geo_ce_out),
+        .rgb_out(geo_rgb_out),
+        .hs_out(geo_hs_out),
+        .vs_out(geo_vs_out),
+        .hb_out(geo_hb_out),
+        .vb_out(geo_vb_out),
+        .shr_frame(geo_shr_frame)
     );
 
 endmodule

@@ -806,10 +806,8 @@ module iigs
     reg  [7:0] cpu_last_bus;
     wire m2_bus_driven;
 
-    // Known gap: in 80-column text the real floating bus shows the MAIN
-    // byte of the current column (aux/main interleave is invisible at
-    // 1MHz), but our text80 sub-fetch pipeline does not expose it at the
-    // CPU sample point -- FLOATBUS mode 9 (TXT2+COL80) trips on this.
+    // Floating-bus default for unmapped $C000-$C070 soft switches (incl. $C021, $C032).
+    // 80-column modes present the MAIN RAM byte via vgc.v's fb_main_slot schedule.
     always_comb begin: io_read
         io_dout = !m2_bus_driven               ? cpu_last_bus :
                   (NEWVIDEO[7] && shr_pix_win) ? shr_bus_byte : video_data;
@@ -846,8 +844,9 @@ module iigs
           //  bit5: scanline pending
           //  bit2: 1-sec enable
           //  bit1: scanline enable
+          //  bit0: external IRQ enable (R/W latch; bit4 ext status always 0 on IIgs)
           12'h023: io_dout = {vgc_any_pending, VGCINT[6:5], 2'b00,
-                              VGCINT[2:1], 1'b0};
+                              VGCINT[2:0]};
           // ZipGS registers overlay $C058-$C05F once unlocked (see
           // rtl/zipgs_regs.sv). Locked reads keep the default behavior
           // (annunciator soft switches / floating bus).
@@ -857,13 +856,13 @@ module iigs
 
           12'h029: io_dout = NEWVIDEO & 8'hE1;   // bits 1-4 read 0 (physical ROM 01/03)
           12'h02a: io_dout = 'h0; // from gsplus
-          12'h02b: io_dout = C02BVAL; // from gsplus
+          12'h02b: io_dout = C02BVAL & 8'hF8;    // bits 2-0 reserved 0 on hardware
           12'h02c: io_dout = 'h0; // from gsplus
           12'h02d: io_dout = SLTROMSEL;          // stored masked with $F6 (bits 0,3 read 0)
           12'h02e: io_dout = V_M2[8:1];
           12'h02f: io_dout = {V_M2[0], H_CHAR};  // VA (V[0]) + Mega II horiz counter, per TN.IIGS.039
           12'h031: io_dout = DISK35;
-          12'h032: io_dout = VGCINT;
+          // 12'h032 (VGCINTCLEAR) is write-only on VGC; reads return mega2_float (default io_dout)
           12'h035: io_dout = shadow;
           12'h036: io_dout = CYAREG;
           12'h037: io_dout = 'h0; // from gsplus
@@ -1082,16 +1081,16 @@ module iigs
             12'h021: if (phi2) MONOCOLOR <= dout[7];
             12'h022: if (phi2) TEXTCOLOR <= dout;
 `ifdef DEBUG_IO
-            12'h023: if (phi2) begin $display("VGCINT 23 2 %x 1 %x",dout[2],dout[1]);VGCINT <= { VGCINT[7:3],dout[2:1],VGCINT[0]} ; end
+            12'h023: if (phi2) begin $display("VGCINT 23 2 %x 1 %x 0 %x",dout[2],dout[1],dout[0]); VGCINT <= { VGCINT[7:5], 2'b00, dout[2:0] }; end
 `else
-            12'h023: if (phi2) VGCINT <= { VGCINT[7:3],dout[2:1],VGCINT[0]} ;
+            12'h023: if (phi2) VGCINT <= { VGCINT[7:5], 2'b00, dout[2:0] };
 `endif
 `ifdef DEBUG_IO
-            12'h029: if (phi2) begin $display("**NEWVIDEO %x",dout);NEWVIDEO <= dout; end
+            12'h029: if (phi2) begin $display("**NEWVIDEO %x",dout); NEWVIDEO <= dout & 8'hE1; end
 `else
-            12'h029: if (phi2) NEWVIDEO <= dout;
+            12'h029: if (phi2) NEWVIDEO <= dout & 8'hE1;
 `endif
-            12'h02b: if (phi2) C02BVAL <= dout;
+            12'h02b: if (phi2) C02BVAL <= dout & 8'hF8;
 `ifdef DEBUG_IO
             12'h02d: if (phi2) begin SLTROMSEL <= dout & 8'hF6; $display("**SLTROMSEL <= %02x (slot7_external=%0d)", dout, dout[7]); end
 `else
@@ -1988,7 +1987,7 @@ wire [7:0] din =
   (ssc_enable & io_select[2]) ? ssc_card_dout :
   (fastram_ce | rom_ce) ?  top_din :
   slowram_ce ? slowram_dout :
-  slot_ce ? slot_dout :
+  slot_ce ? mega2_float :
   c800_float ? mega2_float :
   floating_bus;
 
