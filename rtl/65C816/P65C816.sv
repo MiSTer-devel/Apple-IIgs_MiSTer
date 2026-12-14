@@ -117,6 +117,14 @@ module P65C816
   logic  [7:0]   RTL_SPW0;
   // Snapshot of SP for write address decisions within a cycle
   logic [15:0]   SPW;
+  // Hardware ABORT_N snapshot & inhibit state
+  logic          AbortPending;
+  logic [15:0]   AbortPC;
+  logic [7:0]    AbortPBR;
+  logic [15:0]   AbortSP;
+  logic [7:0]    OldPCH;
+  wire           AbortInhibit = (~ABORT_N | AbortPending) & ~GotInterrupt;
+  wire           AbortCommit  = AbortInhibit & LAST_CYCLE;
 
   logic [15:0]   AluR;
   logic [15:0]   AluIntR;
@@ -214,6 +222,8 @@ module P65C816
          3'b111 :
             if (EF == 1'b0)
                NextState = STATE + 4'd1;
+            else if (IR == 8'h40)
+               NextState = 4'b0000;
             else
                NextState = STATE + 4'd2;
          default :
@@ -286,7 +296,7 @@ module P65C816
    mcode MCode(.CLK(CLK), .RST_N(RST_N), .EN(EN), .IR(NextIR), .STATE(NextState), .M(MC));
 
 
-   AddrGen AddrGen(.CLK(CLK), .RST_N(RST_N), .EN(EN), .LOAD_PC(MC.LOAD_PC), .PCDec(CO), .GotInterrupt(GotInterrupt), .ADDR_CTRL(MC.ADDR_CTRL), .IND_CTRL(MC.IND_CTRL), .D_IN(D_IN), .X(X), .Y(Y), .D(D), .S(SP), .T(T), .DR(DR), .DBR(DBR), .e6502(EF), .PC(PC), .AA(AA), .AB(AB), .DX(DX), .AALCarry(AALCarry), .JumpNoOfl(JumpNoOverflow));
+   AddrGen AddrGen(.CLK(CLK), .RST_N(RST_N), .EN(EN), .LOAD_PC(MC.LOAD_PC), .PCDec(CO), .GotInterrupt(GotInterrupt), .ADDR_CTRL(MC.ADDR_CTRL), .IND_CTRL(MC.IND_CTRL), .D_IN(D_IN), .X(X), .Y(Y), .D(D), .S(SP), .T(T), .DR(DR), .DBR(DBR), .e6502(EF), .AbortInhibit(AbortInhibit), .AbortLoadPC(AbortCommit), .AbortPC(AbortPC), .PC(PC), .OldPCH(OldPCH), .AA(AA), .AB(AB), .DX(DX), .AALCarry(AALCarry), .JumpNoOfl(JumpNoOverflow));
 
    assign w16 = (MC.ALU_CTRL.w16 == 1'b1) ? 1'b1 :
                 (IR == 8'hEB | IR == 8'hAB) ? 1'b0 :
@@ -336,7 +346,15 @@ module P65C816
          // P[0]=carry, P[8]=emulation BEFORE the swap. After XCE: new_E=old_C, new_C=old_E.
          // Force when: entering emulation (P[0]=1), OR leaving emulation (P[8]=1, SP was
          // constrained to 0x01xx). Only skip when both=0 (native with C=0, stays native).
-         if (IR == 8'hFB & (P[0] == 1'b1 | P[8] == 1'b1) & MC.LOAD_P == 3'b101)
+         if (AbortCommit && EN == 1'b1)
+         begin
+            SP <= (STATE == 4'd0) ? SP : AbortSP;
+         end
+         else if (AbortInhibit && EN == 1'b1)
+         begin
+            // Hold A, X, Y, SP unchanged for the remainder of an aborted instruction
+         end
+         else if (IR == 8'hFB & (P[0] == 1'b1 | P[8] == 1'b1) & MC.LOAD_P == 3'b101)
          begin
             X[15:8] <= 8'h00;
             Y[15:8] <= 8'h00;
@@ -404,10 +422,9 @@ module P65C816
                3'b000 :
                   ;
                3'b001 :
-                  if (EF == 1'b0)
-                     SP <= (SP + 16'd1);
+                  if (IR == 8'h40 && STATE == 4'd5 && EF == 1'b1)
+                     SP <= SP;
                   else
-                     // Emulation: maintain full 16-bit SP for arithmetic
                      SP <= (SP + 16'd1);
                3'b010 :
                   if (MC.BYTE_SEL[1] == 1'b0 & w16 == 1'b1)
@@ -462,7 +479,7 @@ module P65C816
          P <= 9'b100110100;
       else
       begin
-         if (EN == 1'b1)
+         if (EN == 1'b1 && !AbortInhibit)
             case (MC.LOAD_P)
                3'b000 :
                   P <= P;
@@ -577,41 +594,48 @@ module P65C816
       begin
          if (EN == 1'b1)
          begin
-            DR <= D_IN;
+            if (AbortCommit)
+            begin
+               PBR <= (STATE == 4'd0) ? PBR : AbortPBR;
+            end
+            else if (!AbortInhibit)
+            begin
+               DR <= D_IN;
 
-            case (MC.LOAD_T)
-               2'b01 :
-                  if (MC.BYTE_SEL[1] == 1'b1)
-                     T[15:8] <= D_IN;
-                  else
-                     T[7:0] <= D_IN;
-               2'b10 :
-                  T <= AluR;
-               default :
-                  ;
-            endcase
+               case (MC.LOAD_T)
+                  2'b01 :
+                     if (MC.BYTE_SEL[1] == 1'b1)
+                        T[15:8] <= D_IN;
+                     else
+                        T[7:0] <= D_IN;
+                  2'b10 :
+                     T <= AluR;
+                  default :
+                     ;
+               endcase
 
-            case (MC.LOAD_DKB)
-               2'b01 :
-                  if (IR == 8'h2B)  // PLD - Load D from stack
-                     D <= {D_IN, DR};  // High byte from D_IN, low byte from DR
-                  else
-                     D <= AluIntR;
-               2'b10 :
-                  if (IR == 8'h00 | IR == 8'h02)
-                     PBR <= {8{1'b0}};
-                  else if (IR == 8'h40 & EF == 1'b1)
-                     PBR <= PBR;  // RTI in emulation mode: don't change PBR
-                  else
-                     PBR <= D_IN;
-               2'b11 :
-                  if (IR == 8'h44 | IR == 8'h54 | IR == 8'hAB)  // MVN, MVP, PLB
-                     DBR <= D_IN;
-                  else
-                     DBR <= AluIntR[7:0];
-               default :
-                  ;
-            endcase
+               case (MC.LOAD_DKB)
+                  2'b01 :
+                     if (IR == 8'h2B)  // PLD - Load D from stack
+                        D <= {D_IN, DR};  // High byte from D_IN, low byte from DR
+                     else
+                        D <= AluIntR;
+                  2'b10 :
+                     if (IR == 8'h00 | IR == 8'h02)
+                        PBR <= {8{1'b0}};
+                     else if (IR == 8'h40 & EF == 1'b1)
+                        PBR <= PBR;  // RTI in emulation mode: don't change PBR
+                     else
+                        PBR <= D_IN;
+                  2'b11 :
+                     if (IR == 8'h44 | IR == 8'h54 | IR == 8'hAB)  // MVN, MVP, PLB
+                        DBR <= D_IN;
+                     else
+                        DBR <= AluIntR[7:0];
+                  default :
+                     ;
+               endcase
+            end
          end
       end
 
@@ -631,7 +655,7 @@ module P65C816
    // Do not gate writes on reset/interrupt state here; microcode controls sequencing.
    always @* begin
       WE = 1'b1;
-      if (MC.OUT_BUS != 3'b000 && !IsResetInterrupt)
+      if (MC.OUT_BUS != 3'b000 && !IsResetInterrupt && !AbortInhibit)
          WE = 1'b0;
    end
 
@@ -761,6 +785,11 @@ module P65C816
          IsResetInterrupt <= 1'b1;
          IsNMIInterrupt <= 1'b0;
          IsIRQInterrupt <= 1'b0;
+         IsABORTInterrupt <= 1'b0;
+         AbortPending <= 1'b0;
+         AbortPC <= 16'h0000;
+         AbortPBR <= 8'h00;
+         AbortSP <= 16'h0100;
          GotInterrupt <= 1'b1;
          NMI_ACTIVE <= 1'b0;
          IRQ_ACTIVE <= 1'b0;
@@ -775,34 +804,35 @@ module P65C816
             NMI_ACTIVE <= NMI_SYNC;
             IRQ_ACTIVE <= (~IRQ_N);
 
+            if (EN == 1'b1 && !GotInterrupt)
+            begin
+               if (STATE == 4'd0)
+               begin
+                  AbortPC  <= PC;
+                  AbortPBR <= PBR;
+                  AbortSP  <= SP;
+               end
+               if (!ABORT_N && !LAST_CYCLE)
+                  AbortPending <= 1'b1;
+            end
+
             if (LAST_CYCLE == 1'b1 & EN == 1'b1)
             begin
+               AbortPending <= 1'b0;
                if (GotInterrupt == 1'b0)
                begin
-                  GotInterrupt <= (IRQ_ACTIVE & (~P[2])) | NMI_ACTIVE;
-
-                  // Debug: Track interrupt decisions
-                  if ((IRQ_ACTIVE & (~P[2])) | NMI_ACTIVE) begin
-                     //$display("INTERRUPT_CHECK: %02x:%04x LAST_CYCLE, setting GotInterrupt=1 (IRQ_ACTIVE=%d P[2]=%d NMI_ACTIVE=%d) IR=%02x STATE=%d", PBR, PC, IRQ_ACTIVE, P[2], NMI_ACTIVE, IR, STATE);
-                  end
-                  else if (IRQ_ACTIVE & P[2]) begin
-                     //$display("INTERRUPT_BLOCKED: %02x:%04x LAST_CYCLE, I flag blocks IRQ (IRQ_ACTIVE=%d P[2]=%d) IR=%02x STATE=%d", PBR, PC, IRQ_ACTIVE, P[2], IR, STATE);
-                  end
-
-                  if (NMI_ACTIVE == 1'b1)
+                  GotInterrupt <= AbortInhibit | (IRQ_ACTIVE & (~P[2])) | NMI_ACTIVE;
+                  if (!AbortInhibit && NMI_ACTIVE == 1'b1)
                      NMI_ACTIVE <= 1'b0;
                end
                else begin
                   GotInterrupt <= 1'b0;
-`ifdef DEBUG_VERBOSE
-                  if (IsResetInterrupt)
-                     $display("CPU_RESET_INT: LAST_CYCLE clearing GotInterrupt and IsResetInterrupt, PC=%04x", PC);
-`endif
                end
 
                IsResetInterrupt <= 1'b0;
-               IsNMIInterrupt <= NMI_ACTIVE;
-               IsIRQInterrupt <= IRQ_ACTIVE & (~P[2]);
+               IsABORTInterrupt <= (GotInterrupt == 1'b0) & AbortInhibit;
+               IsNMIInterrupt   <= (GotInterrupt == 1'b0) & (~AbortInhibit) & NMI_ACTIVE;
+               IsIRQInterrupt   <= (GotInterrupt == 1'b0) & (~AbortInhibit) & (~NMI_ACTIVE) & IRQ_ACTIVE & (~P[2]);
             end
          end
       end
@@ -811,7 +841,6 @@ module P65C816
                            1'b0;
    assign IsCOPInterrupt = (IR == 8'h02) ? 1'b1 :
                            1'b0;
-   assign IsABORTInterrupt = 1'b0;
 
 
    always @(posedge CLK or negedge RST_N)
@@ -855,11 +884,14 @@ module P65C816
       // For RTL (6B) emulation stack read sequencing
       logic [8:0]      rtl_base9;
       logic [8:0]      rtl_addr9;
-      ADDR_INC = { 14'b0, MC.ADDR_INC[1:0] };
+      ADDR_INC = (MC.LOAD_T == 2'b10 && (MF == 1'b1 || EF == 1'b1)) ? 16'd0 : { 14'b0, MC.ADDR_INC[1:0] };
       sp_inc9 = 9'((SP + ADDR_INC) & 16'h01FF);
       case (MC.ADDR_BUS)
          4'b0000 :
-            ADDR_BUS = {PBR, PC};
+            if (EF == 1'b1 && STATE == 4'd3 && (IR[4:0] == 5'b10000 || IR == 8'h80))
+               ADDR_BUS = {PBR, OldPCH, PC[7:0]};
+            else
+               ADDR_BUS = {PBR, PC};
          4'b0001 :
             ADDR_BUS = (({DBR, 16'h0000}) + ({8'h00, (AA[15:0])}) + ({8'h00, ADDR_INC}));
          4'b0101 :

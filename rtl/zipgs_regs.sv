@@ -54,6 +54,8 @@ module zipgs_regs (
     // 1 ms clock on $C05A bit 7. When fast (normal operation) $C05A bit 7 is the
     // clean speed-nibble top bit that Control Panel cdevs read.
     input  wire       mtr_slow,
+    input  wire       delay_active, // 1 = temporary slowdown currently in effect ($C05B bit 3)
+    input  wire [3:0] cyareg_motor, // $C036[3:0] slot 7..4 Disk II motor-detect override on $C05C read
 
     // Host (OSD / CLI) speed control. Applied whenever the value changes
     // (and once out of reset), so a mid-session OSD change takes effect.
@@ -244,11 +246,11 @@ module zipgs_regs (
   // mtr_slow is currently unused (kept for reference).
   always_comb begin
     case (rd_addr)
-      3'h1:    rd_data = reg_c059;                              // $C059
-      3'h2:    rd_data = {ms_toggle, sp[2:0], 4'hF};            // $C05A (bit7 = 1ms clk)
-      3'h3:    rd_data = {ms_toggle, 1'b1, 1'b0, disabled, 4'h0}; // $C05B
-      3'h4:    rd_data = reg_c05c;                              // $C05C
-      default: rd_data = 8'h00;                                 // $C058/5D/5E/5F
+      3'h1:    rd_data = reg_c059;                                              // $C059
+      3'h2:    rd_data = {ms_toggle, sp[2:0], 4'hF};                            // $C05A (bit7 = 1ms clk)
+      3'h3:    rd_data = {ms_toggle, 1'b1, reg_c059[7], disabled, delay_active, 3'b000}; // $C05B
+      3'h4:    rd_data = {reg_c05c[7:4] | cyareg_motor, reg_c05c[3:0]};         // $C05C
+      default: rd_data = 8'h00;                                                 // $C058/5D/5E/5F
     endcase
   end
 

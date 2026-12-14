@@ -507,7 +507,12 @@ module iigs
   assign valid = hdd_dma | cpu_vpa | cpu_vda;
   wire   io_valid = IO & valid & ~hdd_dma;
   
-  // φ2 is a clock ENABLE, not a clock - always use CLK_14M as clock
+  wire                mmu_fastram_ce;
+  wire                mmu_slowram_ce;
+  wire                mmu_rom_ce;
+  assign fastram_ce = valid & mmu_fastram_ce;
+  assign slowram_ce = valid & mmu_slowram_ce;
+  assign rom_ce     = valid & mmu_rom_ce;
 
   wire slowram_we;
 
@@ -596,8 +601,8 @@ module iigs
     .EXTERNAL_IO(EXTERNAL_IO),
     .is_internal_io(is_internal_io),
     .is_internal(is_internal),
-    .fastram_ce(fastram_ce),
-    .slowram_ce(slowram_ce),
+    .fastram_ce(mmu_fastram_ce),
+    .slowram_ce(mmu_slowram_ce),
     .slowram_we(slowram_we),
     .rom1_ce(rom1_ce),
     .rom2_ce(rom2_ce),
@@ -1968,7 +1973,7 @@ vgc vgc(
 // show varying video/bus data here).
 wire c8_slot_bank = ((bank_bef == 8'h00 || bank_bef == 8'h01) && !shadow[6]) ||
                     bank_bef == 8'he0 || bank_bef == 8'he1;
-wire c800_float = ~we && c8_slot_bank && addr_bef >= 16'hc800 && addr_bef <= 16'hcfff && ~rom_ce;
+wire c800_float = ~we && c8_slot_bank && addr_bef >= 16'hc800 && addr_bef <= 16'hcfff && ~mmu_rom_ce;
 wire [7:0] mega2_float = !m2_bus_driven ? cpu_last_bus :
                          (NEWVIDEO[7] && shr_pix_win) ? shr_bus_byte : video_data;
 
@@ -2008,9 +2013,10 @@ wire [7:0] din =
       ? (shr_pix_win | shr_pre_win)
       : ((H >= 10'd84) && (H < 10'd644) && (V >= 9'd256) && (V < 9'd448));
 
-  // Last byte the CPU transferred on its data bus (operand fetches included):
+  // Last byte the CPU transferred on its data bus (operand fetches included,
+  // valid VPA|VDA cycles only — internal cycles do not transfer bus data):
   // the value a floating-bus read sees when the Mega II is not driving.
-  always @(posedge CLK_14M) if (phi2) cpu_last_bus <= we ? dout : cpu_din;
+  always @(posedge CLK_14M) if (phi2 && valid) cpu_last_bus <= we ? dout : cpu_din;
 
   always @(posedge CLK_14M) begin
     if (reset)
@@ -2018,7 +2024,7 @@ wire [7:0] din =
     else if (phi2 && valid && ~hdd_dma && c8_slot_bank) begin
       if (addr_bef == 16'hcfff)
         INTC8ROM <= 1'b0;
-      else if (addr_bef[15:8] == 8'hc3 && ~SLOTC3ROM)
+      else if (addr_bef[15:8] == 8'hc3 && (INTCXROM || ~SLOTC3ROM))
         INTC8ROM <= 1'b1;
     end
   end
@@ -2963,8 +2969,8 @@ wire ready_out;
   wire sw2   = joystick_0[6] | joystick_1[4];               // P1 Fire 3 / P2 Fire 1
   wire sw3_n = ~(joystick_0[7] | joystick_1[5]);            // P1 Fire 4 / P2 Fire 2 (inverted)
 
-// ROM access signal: refresh penalty is hidden during ROM reads
-assign rom_ce = rom1_ce | rom2_ce | romc_ce | romd_ce | slot_internalrom_ce;
+// Raw MMU ROM decode (valid-gated rom_ce is assigned above)
+assign mmu_rom_ce = rom1_ce | rom2_ce | romc_ce | romd_ce | slot_internalrom_ce;
 
 // ---------------------------------------------------------------------------
 // ZipGS accelerator registers ($C058-$C05F overlay, KEGS semantics) + host
@@ -3003,6 +3009,8 @@ zipgs_regs zipgs (
     .rd_addr(addr_bef[2:0]),
     .rd_data(zip_rdata),
     .mtr_slow(~CYAREG[7]),
+    .delay_active(io_slow_holdoff | (iwm_holdoff != 15'd0) | irq_slowdown),
+    .cyareg_motor(CYAREG[3:0]),
     .host_speed(twgs_present ? 3'd0 : host_speed),
     .host_spkr_en(osd_spkr_delay),
     .host_pdl_en(osd_pdl_delay),
@@ -3258,6 +3266,10 @@ end
 // So each access arms a retriggerable native-speed window (same mechanism as
 // iwm_holdoff). Without this the boot beep is ~8x too high and paddles peg when
 // accelerated. Unconditional: it only affects fast_thresh while accelerating.
+wire [7:0] eff_zip_slot_mask = zip_slot_delay | {CYAREG[3:0], 4'h0};
+wire acc_slot  = !twgs_present && zip_regs_en && phi2 && valid && ~hdd_dma &&
+                 (IO | EXTERNAL_IO) && addr_bef[7] && (addr_bef[6:4] != 3'd0) &&
+                 eff_zip_slot_mask[addr_bef[6:4]];
 wire acc_spkr  = phi2 && io_valid && (addr_bef[7:0] == 8'h30);   // $C030 speaker toggle
 wire acc_ptrig = phi2 && io_valid && (addr_bef[7:0] == 8'h70);   // $C070 paddle trigger (NOT $C071-$C07F IRQ ROM!)
 wire acc_pdl   = phi2 && io_valid && (addr_bef[7:2] == 6'h19);   // $C064-$C067 paddle read
@@ -3265,20 +3277,28 @@ wire acc_ctr   = phi2 && io_valid && (addr_bef[7:1] == 7'h17);   // $C02E/$C02F 
 reg [15:0] beep_holdoff;
 reg [15:0] pdl_holdoff;
 reg [15:0] counter_holdoff;
+reg [19:0] slot_holdoff;
 always @(posedge CLK_14M) begin
-  if (reset)                      beep_holdoff <= 16'd0;
+  // Writing any $C058-$C05F on ZipGS cancels any temporary delay currently in progress
+  // (Zip Technology Oct 1990 register spec & MAME PR #15387 physical ZipGSX verification).
+  if (reset || zip_wr_stb)        beep_holdoff <= 16'd0;
   else if (acc_spkr)              beep_holdoff <= 16'd28636;   // 2 ms @ 14.318 MHz
   else if (beep_holdoff != 16'd0) beep_holdoff <= beep_holdoff - 16'd1;
 
-  if (reset)                      pdl_holdoff <= 16'd0;
+  if (reset || zip_wr_stb)        pdl_holdoff <= 16'd0;
   else if (acc_ptrig | acc_pdl)   pdl_holdoff <= 16'd57272;    // 4 ms (full paddle scan)
   else if (pdl_holdoff != 16'd0)  pdl_holdoff <= pdl_holdoff - 16'd1;
 
   // ZipGS "Counter Delay" (SW1/4): 1 MHz around video-counter reads so the IIgs
   // self-test 05 passes and beam-raced counter loops stay correctly timed.
-  if (reset)                         counter_holdoff <= 16'd0;
+  if (reset || zip_wr_stb)           counter_holdoff <= 16'd0;
   else if (acc_ctr)                  counter_holdoff <= 16'd14318; // 1 ms, retriggered by the poll loop
   else if (counter_holdoff != 16'd0) counter_holdoff <= counter_holdoff - 16'd1;
+
+  // ZipGS per-slot DEVSEL ($C080+$10*slot) ~52 ms delay ($C05C[7:1] | $C036[3:0] motor bits)
+  if (reset || zip_wr_stb)        slot_holdoff <= 20'd0;
+  else if (acc_slot)              slot_holdoff <= 20'd744545;  // 52.0 ms @ 14.318 MHz
+  else if (slot_holdoff != 20'd0) slot_holdoff <= slot_holdoff - 20'd1;
 end
 // Per-window enables: the ZipGS register bits are the single source of truth
 // (the OSD toggles edge-apply into them via zipgs_regs host_* -- either UI can
@@ -3290,7 +3310,8 @@ wire eff_pdl_en  = twgs_present | zip_pdl_delay_en;
 wire eff_ctr_en  = twgs_present | zip_ctr_delay_en;
 wire io_slow_holdoff = (eff_spkr_en && beep_holdoff    != 16'd0) ||
                        (eff_pdl_en  && pdl_holdoff     != 16'd0) ||
-                       (eff_ctr_en  && counter_holdoff != 16'd0);
+                       (eff_ctr_en  && counter_holdoff != 16'd0) ||
+                       (!twgs_present && slot_holdoff  != 20'd0);
 
 // One accelerator front-end at a time (a real machine holds one card): the
 // TWGS drives the engine when selected, otherwise the ZipGS state does --
@@ -3364,7 +3385,7 @@ clock_divider clk_div_inst (
     .IO(IO),
     .we(we),
     .valid(valid),
-    .is_rom_access(rom_ce),
+    .is_rom_access(~fastram_ce),
     .rom_select(rom_select),
     .reset(reset),
     .stretch(1'b0),  // legacy unused stretch input (superseded by ph0_*_vid below)

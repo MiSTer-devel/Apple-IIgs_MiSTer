@@ -25,6 +25,7 @@ struct CpuClkHarness {
         dut.cpu_rdy = 1;
         dut.cpu_irq_n = 1;
         dut.cpu_nmi_n = 1;
+        dut.cpu_abort_n = 1;
         dut.cpu_din = 0;
         dut.cd_cyareg = 0x80;
         dut.cd_bank = 0x00;
@@ -43,6 +44,7 @@ struct CpuClkHarness {
         dut.zip_wr_addr = 0;
         dut.zip_wr_data = 0;
         dut.zip_rd_addr = 0;
+        dut.zip_delay_active = 0;
         dut.zip_host_speed = 0;
     }
 
@@ -243,6 +245,196 @@ int main(int argc, char** argv) {
     zip_write(3, 0x00);
     CHECK(h.dut.zip_accel_en == 1 && h.dut.zip_speed_code == 3,
           "ZipGS $C05B enable stayed at speed_code=%d instead of 3 (7.16 MHz)!", h.dut.zip_speed_code);
+
+    // Verify ZipGS $C05B[3] delay_active & $C05C[7:4] CYAREG[3:0] motor override readback
+    h.dut.zip_delay_active = 1;
+    h.dut.zip_rd_addr = 3; // $C05B
+    h.dut.eval();
+    CHECK((h.dut.zip_rd_data & 0x08) == 0x08, "ZipGS $C05B bit 3 must report delay_active=1!");
+    h.dut.zip_delay_active = 0;
+    h.dut.eval();
+    CHECK((h.dut.zip_rd_data & 0x08) == 0x00, "ZipGS $C05B bit 3 must report delay_active=0!");
+    zip_write(4, 0x03); // $C05C = Slot 1 + Speaker
+    h.dut.cd_cyareg = 0x84; // CYAREG[2] = Slot 6 motor detect enabled -> bit 6 of $C05C
+    h.dut.zip_rd_addr = 4; // $C05C
+    h.dut.eval();
+    CHECK(h.dut.zip_rd_data == 0x43, "ZipGS $C05C read expected 0x43 (with CYAREG[2]), got 0x%02X", h.dut.zip_rd_data);
+
+    // -------------------------------------------------------------------------
+    // Test 4: FPI Exact 50-Tick (9-PH2-Cycle) Fast-RAM Refresh, Zero fast_stretch,
+    //         Hidden Refresh on ROM & Internal (valid=0) Cycles, and External-Slot Motor Detect
+    // -------------------------------------------------------------------------
+    h.dut.reset = 1; h.step_raw(); h.step_raw(); h.dut.reset = 0;
+    h.dut.cd_cyareg = 0x80; h.dut.cd_bank = 0x00; h.dut.cd_addr = 0x2000;
+    h.dut.cd_shadow = 0x08; h.dut.cd_we = 0; h.dut.cd_valid = 1; h.dut.cd_rom = 0;
+    h.dut.cd_slot = 0; h.dut.cd_fast_thresh = 4; h.dut.cd_rom_sel = 0;
+
+    // Warm up until the first 10-tick Fast-RAM refresh cycle fires so phase is anchored
+    int warm_found = 0;
+    for (int i = 0; i < 20; i++) {
+        int t = measure_cycle_ticks();
+        if (t == 10) { warm_found = 1; break; }
+    }
+    CHECK(warm_found == 1, "Failed to observe initial 10-tick Fast-RAM refresh cycle");
+
+    // Measure 90 consecutive Fast-RAM cycles (spanning >1000 ticks, crossing a full 912-tick scanline!):
+    // MUST be strictly 8x 5-tick + 1x 10-tick = 50 ticks every 9 cycles (total 10 * 50 = 500 ticks),
+    // with ZERO 7-tick or 12-tick fast_stretch anomalies!
+    int total_ticks_90 = 0;
+    bool cadence_ok = true;
+    for (int c = 1; c <= 90; c++) {
+        int t = measure_cycle_ticks();
+        total_ticks_90 += t;
+        int expected = (c % 9 == 0) ? 10 : 5;
+        if (t != expected) {
+            cadence_ok = false;
+            CHECK(false, "Fast-RAM cycle %d expected %d ticks, got %d", c, expected, t);
+            break;
+        }
+    }
+    CHECK(cadence_ok && total_ticks_90 == 500,
+          "90 Fast-RAM cycles expected 500 ticks (exact 50-tick/9-cycle FPI cadence), got %d", total_ticks_90);
+
+    // Hidden refresh on ROM (cd_rom=1) AND internal CPU cycles (cd_valid=0, cd_rom=0):
+    // 40 consecutive cycles (200 ticks = 4 refresh intervals) MUST all take 5 ticks (zero 10-tick stalls)!
+    for (int c = 0; c < 40; c++) {
+        h.dut.cd_rom   = (c & 1) ? 1 : 0;
+        h.dut.cd_valid = (c & 1) ? 1 : 0; // even cycles: cd_valid=0, cd_rom=0 (internal cycle over RAM bank!)
+        int t = measure_cycle_ticks();
+        if (t != 5) {
+            CHECK(false, "Hidden refresh failed on cycle %d (rom=%d valid=%d): took %d ticks",
+                  c, h.dut.cd_rom, h.dut.cd_valid, t);
+            break;
+        }
+    }
+    h.dut.cd_rom = 0; h.dut.cd_valid = 1;
+
+    // External-slot ("Your Card", cd_io=0) Disk II motor-on detect ($C0E9 on, $C0E8 off with CYAREG[2]=1)
+    h.dut.cd_cyareg = 0x84; h.dut.cd_io = 0; h.dut.cd_bank = 0x00; h.dut.cd_addr = 0xC0E9;
+    measure_cycle_ticks();
+    h.dut.cd_addr = 0x2000;
+    int t_motor_slow = measure_cycle_ticks();
+    CHECK(h.dut.cd_slow == 1 && t_motor_slow >= 14,
+          "External-slot $C0E9 (IO=0) failed to trigger FPI 1 MHz motor slowdown (slow=%d ticks=%d)",
+          h.dut.cd_slow, t_motor_slow);
+    h.dut.cd_addr = 0xC0E8;
+    measure_cycle_ticks();
+    h.dut.cd_addr = 0x2000;
+    measure_cycle_ticks(); // transition cycle
+    CHECK(h.dut.cd_slow == 0 && measure_cycle_ticks() == 5, "External-slot $C0E8 failed to restore 2.8 MHz");
+
+    // -------------------------------------------------------------------------
+    // Test 5: 65C816 Exact Cycle-Level Bus Behavior (WDC W65C816S Table 5-7)
+    //   - RTI ($40) in E=1 (6 cycles: 11, 00, 00, 10, 10, 10) & E=0 (7 cycles: 11, 00, 00, 10, 10, 10, 10)
+    //   - 8-bit vs 16-bit RMW internal modify cycle address ($2345 vs $2346)
+    //   - E=1 page-crossing taken branch cycle-4 unadjusted PCH ({OldPCH, NewPCL})
+    //   - Hardware ABORT_N inhibiting write/reg commit and vectoring to $FFF8/$FFE8 with opcode PC
+    // -------------------------------------------------------------------------
+    h.dut.cpu_ce = 1; h.dut.cpu_rdy = 1; h.dut.cpu_irq_n = 1; h.dut.cpu_nmi_n = 1; h.dut.cpu_abort_n = 1;
+
+    // 5A. Emulation-mode (E=1) RTI cycle-by-cycle check
+    std::memset(&h.ram[0], 0, sizeof(h.ram));
+    h.ram[0x00FFFC] = 0x00; h.ram[0x00FFFD] = 0x90;
+    // At $9000: LDX #$FC; TXS; RTI (stack $01FD=P($35), $01FE=PCL($34), $01FF=PCH($12), $0100=canary $77)
+    h.ram[0x01FD] = 0x35; h.ram[0x01FE] = 0x34; h.ram[0x01FF] = 0x12; h.ram[0x0100] = 0x77;
+    pc = 0x9000;
+    emit(0xA2); emit(0xFC); // LDX #$FC
+    emit(0x9A);             // TXS
+    emit(0x40);             // RTI @ $9003 -> should land at $00:1234!
+    h.ram[0x1234] = 0xEA;   // NOP @ $1234
+    h.reset_all();
+    while (!((h.dut.cpu_vpa && h.dut.cpu_vda) && (h.dut.cpu_addr & 0xFFFFFF) == 0x009003)) h.step_cpu();
+    // Now on Cycle 1 of E=1 RTI ($9003): record 6 cycles + Cycle 1 of next instruction ($1234)
+    const uint8_t exp_rti_e1_va[6] = {3, 0, 0, 2, 2, 2};
+    for (int c = 0; c < 6; c++) {
+        uint8_t va = (h.dut.cpu_vda << 1) | h.dut.cpu_vpa;
+        CHECK(va == exp_rti_e1_va[c], "E=1 RTI cycle %d expected VDA:VPA=%d, got %d (addr=0x%06X)",
+              c + 1, exp_rti_e1_va[c], va, h.dut.cpu_addr);
+        h.step_cpu();
+    }
+    CHECK(h.dut.cpu_vda == 1 && h.dut.cpu_vpa == 1 && h.dut.cpu_addr == 0x001234,
+          "E=1 RTI did not complete in 6 cycles to $00:1234 (addr=0x%06X va=%d%d)",
+          h.dut.cpu_addr, h.dut.cpu_vda, h.dut.cpu_vpa);
+
+    // 5B. Native-mode (E=0) RTI cycle-by-cycle check (7 cycles, returning to $02:5678!)
+    std::memset(&h.ram[0], 0, sizeof(h.ram));
+    h.ram[0x00FFFC] = 0x00; h.ram[0x00FFFD] = 0x91;
+    // Stack $01FC=P($30), $01FD=PCL($78), $01FE=PCH($56), $01FF=PBR($02)
+    h.ram[0x01FC] = 0x30; h.ram[0x01FD] = 0x78; h.ram[0x01FE] = 0x56; h.ram[0x01FF] = 0x02;
+    pc = 0x9100;
+    emit(0xA2); emit(0xFB); // LDX #$FB (in E=1, TXS sets SP=$01FB!)
+    emit(0x9A);             // TXS -> SP=$01FB
+    emit(0x18);             // CLC
+    emit(0xFB);             // XCE (E=0, SP remains $01FB)
+    emit(0x40);             // RTI @ $9105 -> should land at $02:5678 in 7 cycles!
+    h.ram[0x025678] = 0xEA;
+    h.reset_all();
+    while (!((h.dut.cpu_vpa && h.dut.cpu_vda) && h.dut.cpu_addr == 0x009105)) h.step_cpu();
+    const uint8_t exp_rti_e0_va[7] = {3, 0, 0, 2, 2, 2, 2};
+    for (int c = 0; c < 7; c++) {
+        uint8_t va = (h.dut.cpu_vda << 1) | h.dut.cpu_vpa;
+        CHECK(va == exp_rti_e0_va[c], "E=0 RTI cycle %d expected VDA:VPA=%d, got %d (addr=0x%06X)",
+              c + 1, exp_rti_e0_va[c], va, h.dut.cpu_addr);
+        h.step_cpu();
+    }
+    CHECK(h.dut.cpu_vda == 1 && h.dut.cpu_vpa == 1 && h.dut.cpu_addr == 0x025678,
+          "E=0 RTI did not complete in 7 cycles to $02:5678 (addr=0x%06X va=%d%d)",
+          h.dut.cpu_addr, h.dut.cpu_vda, h.dut.cpu_vpa);
+
+    // 5C. 8-bit RMW internal modify cycle address ($2345, NOT $2346) & E=1 page-crossing branch cycle-4 OldPCH
+    std::memset(&h.ram[0], 0, sizeof(h.ram));
+    h.ram[0x00FFFC] = 0xF8; h.ram[0x00FFFD] = 0x80; // start at $80F8
+    h.ram[0x2345] = 0x41;
+    pc = 0x80F8;
+    emit(0xEE); emit(0x45); emit(0x23); // $80F8: INC $2345 (6 cycles in 8-bit: C1 op, C2 aal, C3 aah, C4 rd $2345, C5 IO $2345, C6 wr $2345)
+    emit(0x80); emit(0x14);             // $80FB: BRA +$14 -> PC+2=$80FD, target=$8111 (crosses $80->$81 in E=1 -> 4 cycles; C4 addr=$8011!)
+    h.ram[0x8111] = 0xEA;
+    h.reset_all();
+    while (!((h.dut.cpu_vpa && h.dut.cpu_vda) && h.dut.cpu_addr == 0x0080F8)) h.step_cpu();
+    h.step_cpu(); // C2: AAL
+    h.step_cpu(); // C3: AAH
+    h.step_cpu(); // C4: Read $2345
+    CHECK(h.dut.cpu_vda == 1 && h.dut.cpu_addr == 0x002345, "INC $2345 C4 read addr mismatch: 0x%06X", h.dut.cpu_addr);
+    h.step_cpu(); // C5: Internal modify cycle (VDA=0, VPA=0) -> MUST hold $002345, NOT $002346!
+    CHECK(h.dut.cpu_vda == 0 && h.dut.cpu_vpa == 0 && h.dut.cpu_addr == 0x002345,
+          "8-bit INC $2345 internal cycle C5 drove 0x%06X instead of 0x002345!", h.dut.cpu_addr);
+    h.step_cpu(); // C6: Write $2345
+    h.step_cpu(); // BRA C1 ($80FB)
+    CHECK(h.ram[0x2345] == 0x42 && h.dut.cpu_addr == 0x0080FB, "INC $2345 write/next PC failed");
+    h.step_cpu(); // BRA C2 ($80FC, offset)
+    h.step_cpu(); // BRA C3 ($80FD, internal)
+    h.step_cpu(); // BRA C4 (E=1 page-cross internal: MUST drive unadjusted PCH $80 with new PCL $11 = $008011!)
+    CHECK(h.dut.cpu_vda == 0 && h.dut.cpu_vpa == 0 && h.dut.cpu_addr == 0x008011,
+          "E=1 page-cross BRA C4 drove 0x%06X instead of unadjusted 0x008011!", h.dut.cpu_addr);
+    h.step_cpu(); // Next C1 ($8111)
+    CHECK(h.dut.cpu_vda == 1 && h.dut.cpu_vpa == 1 && h.dut.cpu_addr == 0x008111,
+          "E=1 page-cross BRA did not land on 0x008111 (got 0x%06X)", h.dut.cpu_addr);
+
+    // 5D. Hardware ABORT_N mid-instruction test (aborts STA $4500: memory untouched, pushes $9202, vectors to $FFF8!)
+    std::memset(&h.ram[0], 0, sizeof(h.ram));
+    h.ram[0x00FFFC] = 0x00; h.ram[0x00FFFD] = 0x92;
+    h.ram[0x00FFF8] = 0x80; h.ram[0x00FFF9] = 0x92; // E=1 ABORT vector -> $9280
+    h.ram[0x4500] = 0xAA; // sentinel — must NOT be overwritten by aborted STA $4500!
+    pc = 0x9200;
+    emit(0xA9); emit(0x55);             // $9200: LDA #$55
+    emit(0x8D); emit(0x00); emit(0x45); // $9202: STA $4500 (will be ABORTed!)
+    h.ram[0x9280] = 0x68;               // $9280: PLA (P)
+    h.ram[0x9281] = 0x68;               // $9281: PLA (PCL -> should be $02!)
+    h.ram[0x9282] = 0x8D;  h.ram[0x9283] = 0x10; h.ram[0x9284] = 0x45; // STA $4510
+    h.ram[0x9285] = 0x68;               // $9285: PLA (PCH -> should be $92!)
+    h.ram[0x9286] = 0x8D;  h.ram[0x9287] = 0x11; h.ram[0x9288] = 0x45; // STA $4511
+    h.ram[0x9289] = 0x4C;  h.ram[0x928A] = 0x89; h.ram[0x928B] = 0x92; // JMP self
+    h.reset_all();
+    while (!((h.dut.cpu_vpa && h.dut.cpu_vda) && h.dut.cpu_addr == 0x009202)) h.step_cpu();
+    // Step into cycle 2 of STA $4500 and pulse ABORT_N low!
+    h.step_cpu();
+    h.dut.cpu_abort_n = 0;
+    h.step_cpu();
+    h.dut.cpu_abort_n = 1;
+    for (int i = 0; i < 40; i++) h.step_cpu();
+    CHECK(h.ram[0x4500] == 0xAA, "ABORTed STA $4500 modified memory (got 0x%02X)!", h.ram[0x4500]);
+    CHECK(h.ram[0x4510] == 0x02 && h.ram[0x4511] == 0x92,
+          "ABORT pushed PC 0x%02X%02X instead of aborted opcode 0x9202!", h.ram[0x4511], h.ram[0x4510]);
 
     delete hp;
     if (g_failures == 0) {
