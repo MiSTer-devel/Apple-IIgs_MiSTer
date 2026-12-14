@@ -49,18 +49,17 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
 
 The core emulates the standard Apple IIgs disk subsystem, supporting three distinct types of disk interfaces across the core's expansion slots:
 
-### 1. Apple IIe-Style ProDOS Hard Disks (Slot 7)
-* **OSD Mapping**: `S0` (HDD Unit 0 / Drive 1) and `S1` (HDD Unit 1 / Drive 2).
-* **Purpose**: High-capacity mass storage for running large operating systems like GS/OS and game collections (e.g., Total Replay).
+### 1. ProDOS & Extended SmartPort Hard Disks (Slot 7)
+* **OSD Mapping**: `S0` (Unit 1) and `S1` (Unit 2) on the main menu, plus **System → Hard Disk 3** (`P2S5`, Unit 3) and **System → Hard Disk 4** (`P2S6`, Unit 4).
+* **Purpose**: High-capacity mass storage for GS/OS, multi-volume setups, and large game collections (e.g., Total Replay).
 * **Supported File Formats**:
   * **`.hdv`**: Raw ProDOS hard drive images.
   * **`.po`**: ProDOS-ordered disk images.
-  * **`.2mg`**: 2IMG disk images containing ProDOS filesystem data.
+  * **`.2mg`**: 2IMG disk images (including >32 MB SmartPort/HFS/ProDOS volumes and locked/read-only `.2mg` files).
 * **Key Features**:
-  * Emulates a legacy Apple IIe-style ProDOS/AppleWin block device interface card.
-  * Auto-boots on startup through the system's expansion slot boot ROM scan sequence ($C700–$C7FF).
-  * Does not require a reset after mounting to boot.
-  * Supports full read and write operations, executing commands (Read/Write/Status) via registers `$C0F0–$C0F8` and performing DMA block transfers directly to system memory.
+  * Implements both the classic ProDOS block entrypoint (`$C70A`) and the Apple IIgs **SmartPort / Extended SmartPort** protocol (`$C70D`), supporting up to **4 mounted volumes**, **32-bit block addressing** (>32 MB volumes), and **24-bit cross-bank DMA** across all RAM banks.
+  * Auto-boots on startup through the system's expansion slot boot ROM scan sequence (`$C700–$C7FF`), and hides the card signature cleanly when no hard disk is mounted.
+  * Does not require a reset after mounting to boot, and enforces write protection for read-only or `.2mg`-locked images.
 
 ### 2. 3.5" Floppy Drives (Slot 5)
 * **OSD Mapping**: `S2` (3.5" Floppy Drive 1).

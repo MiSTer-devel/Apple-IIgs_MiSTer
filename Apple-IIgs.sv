@@ -109,6 +109,9 @@ localparam CONF_STR = {
 	"P2O[11],ROM Version,ROM1,ROM3;",
 	"P2O[10],Force Self Test,OFF,ON;",
 	"P2-;",
+	"P2S5,HDVPO 2MG,Hard Disk 3;",
+	"P2S6,HDVPO 2MG,Hard Disk 4;",
+	"P2-;",
 	"P2SC4,RAM,PRAM NVRAM;",
 	"P2R[21],Save NVRAM;",
 	"P2R[22],Load NVRAM;",
@@ -135,19 +138,21 @@ wire forced_scandoubler;
 wire  [1:0] buttons;
 wire [127:0] status;
 
-wire [31:0] sd_lba[5];
-reg   [3:0] sd_rd;         // slots 0-3 (disks); slot 4 = bk_sd_rd below
-reg   [3:0] sd_wr;
-wire  [4:0] sd_ack;
+wire [31:0] sd_lba[7];
+reg   [6:0] sd_rd;         // slots 0-3,5-6 (disks); slot 4 = bk_sd_rd below
+reg   [6:0] sd_wr;
+wire  [6:0] sd_ack;
 wire [13:0] sd_buff_addr;   // [13:9] = block index within a multi-block request
-wire  [5:0] sd_blk_cnt[5];
+wire  [5:0] sd_blk_cnt[7];
 assign sd_blk_cnt[0] = 6'd0;
 assign sd_blk_cnt[1] = 6'd0;
 assign sd_blk_cnt[4] = 6'd0;
+assign sd_blk_cnt[5] = 6'd0;
+assign sd_blk_cnt[6] = 6'd0;
 wire  [7:0] sd_buff_dout;
-wire  [7:0] sd_buff_din[5];
+wire  [7:0] sd_buff_din[7];
 wire        sd_buff_wr;
-wire  [4:0] img_mounted;
+wire  [6:0] img_mounted;
 wire        img_readonly;
 wire [63:0] img_size;    
 
@@ -169,7 +174,7 @@ wire [7:0] ioctl_dout;
 wire [15:0] ioctl_index;
 reg ioctl_wait = 0;
 
-hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
+hps_io #(.CONF_STR(CONF_STR),.VDNUM(7)) hps_io
 (
 	.clk_sys(clk_sys),
 	.HPS_BUS(HPS_BUS),
@@ -180,8 +185,8 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 
 	.sd_lba(sd_lba),
 	.sd_blk_cnt(sd_blk_cnt),
-	.sd_rd({bk_sd_rd, sd_rd}),
-	.sd_wr({bk_sd_wr, sd_wr}),
+	.sd_rd({sd_rd[6:5], bk_sd_rd, sd_rd[3:0]}),
+	.sd_wr({sd_wr[6:5], bk_sd_wr, sd_wr[3:0]}),
 	.sd_ack(sd_ack),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
@@ -440,18 +445,18 @@ iigs iigs (
 	.SHRG(iigs_shrg),
 	.AUDIO_L(AUDIO_L),
 	.AUDIO_R(AUDIO_R),
-	/* hard drive (supports 2 units - ProDOS limit) */
+	/* hard drive (supports 4 SmartPort / Extended SmartPort units, 32-bit LBA) */
 	.HDD_SECTOR(hdd_sector),
-	.HDD_READ({sd_rd[1:0]}),
-	.HDD_WRITE(sd_wr[1:0]),
-	.HDD_MOUNTED(img_mounted[1:0]),
+	.HDD_READ({sd_rd[6:5], sd_rd[1:0]}),
+	.HDD_WRITE({sd_wr[6:5], sd_wr[1:0]}),
+	.HDD_MOUNTED({img_mounted[6:5], img_mounted[1:0]}),
 	.img_readonly(img_readonly),
 	.img_size(img_size),
 	.HDD_RAM_ADDR(sd_buff_addr[8:0]),
 	.HDD_RAM_DI(sd_buff_dout),
 	.HDD_RAM_DO(hdd_ram_do),
-	.HDD_RAM_WE(sd_buff_wr & (|sd_ack[1:0])),
-	.HDD_ACK(sd_ack[1:0]),
+	.HDD_RAM_WE(sd_buff_wr & (|{sd_ack[6:5], sd_ack[1:0]})),
+	.HDD_ACK({sd_ack[6:5], sd_ack[1:0]}),
 	//-- WOZ bit interfaces for flux-based IWM
 	// 3.5" drive 1
 	.WOZ_TRACK3(WOZ_TRACK3),
@@ -1026,12 +1031,12 @@ video_mixer #(.LINE_LENGTH(832), .GAMMA(1)) video_mixer
 
 
 
-// HARD DRIVE PARTS (supports 2 units - ProDOS limit)
-wire [15:0] hdd_sector;
+// HARD DRIVE PARTS (supports 4 SmartPort / Extended SmartPort units, 32-bit LBA)
+wire [31:0] hdd_sector;
 
-// Both HDD units share the same sector (routed to their block device indices)
-assign sd_lba[0] = {16'b0, hdd_sector};  // Unit 0
-assign sd_lba[1] = {16'b0, hdd_sector};  // Unit 1
+// All 4 HDD units share the 32-bit sector bus (routed to their block device indices)
+assign sd_lba[0] = hdd_sector;  // Unit 0 (S0)
+assign sd_lba[1] = hdd_sector;  // Unit 1 (S1)
 assign sd_lba[2] = woz_sd_lba;
 assign sd_lba[3] = woz_sd_525_lba;
 // Per-ROM image: ROM1 and ROM3 use different PRAM layouts/checksums, so each
@@ -1039,6 +1044,8 @@ assign sd_lba[3] = woz_sd_525_lba;
 // 512-byte blocks — block 0 = ROM3, block 1 = ROM1 — selected by the live ROM
 // switch, so each ROM only ever sees its own image.
 assign sd_lba[4] = {31'd0, rom_select};  // rom_select: 0=ROM3, 1=ROM1
+assign sd_lba[5] = hdd_sector;  // Unit 2 (P2S5)
+assign sd_lba[6] = hdd_sector;  // Unit 3 (P2S6)
 
 // ---- PRAM / TWGS NVRAM save-restore (slot 4) ----------------------------
 // X68000-style: mountable SD file (SC4: remounted automatically at core
@@ -1094,10 +1101,12 @@ always @(posedge clk_sys) begin
 	end
 end
 
-// HDD RAM output - shared buffer routed to both HDD unit indices
+// HDD RAM output - shared buffer routed to all 4 HDD unit indices
 wire [7:0] hdd_ram_do;
 assign sd_buff_din[0] = hdd_ram_do;  // Unit 0
 assign sd_buff_din[1] = hdd_ram_do;  // Unit 1
+assign sd_buff_din[5] = hdd_ram_do;  // Unit 2
+assign sd_buff_din[6] = hdd_ram_do;  // Unit 3
 
 // Route sd_rd/sd_wr to the correct index based on active unit
 always @(*) begin
