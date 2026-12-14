@@ -40,7 +40,7 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
   - Apple Desktop Bus (ADB) controller simulation supporting keyboard and mouse.
   - Caps Lock LED feedback to physical/host keyboard LEDs.
   - Flexible game port joystick/gamepad controller mapping (Fire 1, 2, 3 and A|P, B, Y layouts) via OSD.
-  - Built-in IIgs Modem & Printer serial ports (up to 115,200 baud) with an emulated USRobotics Courier HST Telnet modem.
+  - Built-in IIgs Modem & Printer serial ports (up to 115,200 baud), an optional Slot 2 Apple Super Serial Card (SSC), and an emulated USRobotics Courier HST Telnet modem.
 - **System Configuration**:
   - Dynamically selectable ROM versions (ROM Version 1 vs. ROM Version 3) via the OSD menu, triggering a clean automatic cold reset on change.
   - Warm Reset (F11 / Ctrl+Reset) and Cold Reset (Ctrl+OpenApple+Reset) support.
@@ -94,7 +94,9 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
 
 Serial port selection and virtual modem options live under **OSD → Serial & Modem**:
 
-- **Serial Port**: **IIgs Modem (S2)** or **IIgs Printer S1** — the IIgs's built-in serial ports (300–115,200 baud).
+- **Serial Port**:
+  - **IIgs Modem (S2)** / **IIgs Printer S1** — the IIgs's built-in serial ports (300–115,200 baud).
+  - **Super Serial S2** — an Apple Super Serial Card (SSC) in Slot 2, with **SSC Speed** set to either **57.6K Turbo** or **Stock (19.2K)**. Useful for 8-bit Apple II terminal and BBS software (GBBS Pro, ASCII Express, older ProTERM setups) that expects a Slot 2 Super Serial Card rather than the built-in IIgs port, or when you want simultaneous hardware RTS/CTS flow control and DTR hangup/busy-out (the built-in IIgs port shares a single handshake pin for both).
 - **Modem**:
   - **USR Courier HST** — connects the selected serial port to an emulated USRobotics Courier HST Telnet modem through MiSTer's `MidiLink` service.
   - **Direct UART** — routes the selected serial port straight to MiSTer's `/dev/ttyS1` UART (for printing, null-modem cables, or an external hardware modem).
@@ -103,7 +105,7 @@ Serial port selection and virtual modem options live under **OSD → Serial & Mo
 ### Calling a Telnet BBS on MiSTer
 1. In MiSTer's system menu (press **F12**, then right arrow to the Linux/system side), set **UART Mode** to **Modem**.
 2. In the Apple IIgs core menu, open **Serial & Modem** and leave **Modem** set to **USR Courier HST**.
-3. In your terminal program (for example, ProTERM 3.1 with *Apple IIgs Modem Port (57.6K)* and modem *USRobotics Courier HST*), dial with `ATDT host:port`.
+3. In your terminal program (for example, ProTERM 3.1 with *Apple IIgs Modem Port (57.6K)* or *Apple Super Serial Card — Slot 2*, and modem *USRobotics Courier HST*), dial with `ATDT host:port`.
    - For older Apple II dialers that don't allow `:`, you can also use `*` or `-` (e.g. `bbs.example.com*23`, `192*168*1*10*6502`, or `010-000-002-015-2323`), or 1–3 digit `MidiLink.DIR` speed-dial numbers (`ATDT 1`).
 
 ## Keyboard Mappings

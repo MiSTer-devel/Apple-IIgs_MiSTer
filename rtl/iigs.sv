@@ -238,6 +238,8 @@ module iigs
     output        UART_DTR,
     input         UART_DSR,
     input         serial_port_printer,
+    input         ssc_enable,
+    input         ssc_turbo,
     input         modem_enable,
     input         modem_listen_enable,
     input         modem_auto_answer,
@@ -1926,6 +1928,7 @@ wire [7:0] floating_bus = ((bank_bef >= RAMSIZE && bank_bef < 8'hE0) ||
 
 wire [7:0] din =
   (io_select[7] == 1'b1 | device_select[7] == 1'b1 | (hdd_dma & hdd_dma_we)) ? HDD_DO :
+  (ssc_enable & io_select[2]) ? ssc_card_dout :
   (fastram_ce | rom_ce) ?  top_din :
   slowram_ce ? slowram_dout :
   slot_ce ? slot_dout :
@@ -1934,8 +1937,9 @@ wire [7:0] din =
 
   wire [7:0] HDD_DO;
 
-  // CPU data input mux: prioritize ADB reads (combinational), then IWM, then general I/O
-  wire [7:0] cpu_din = uth_sel ? uth_dout :
+  // CPU data input mux: prioritize slot card I/O overlays, ADB, IWM, then general I/O
+  wire [7:0] cpu_din = uth_sel    ? uth_dout :
+                       ssc_io_sel ? ssc_card_dout :
                        IO ? ((adb_read ? adb_dout : (iwm_strobe ? iwm_dout : io_dout)))
                           : (twgs_sel ? twgs_dout : din);   // TWGS bank $BC overlay (off -> din)
 
@@ -2336,7 +2340,8 @@ wire ready_out;
                              (irq_pending[3] & INTEN[3]) |  // bit 3: VBL (gated by enable)
                              |(irq_pending[2:1])        |  // bits 2-1: VGC interrupts (bit 0 is aggregator)
                              snd_irq                    |  // sound/DOC interrupt (not in C046 INTFLAG)
-                             adb_kbd_srq_irq;              // ADB keyboard SRQ (autopoll-off; cleared by TALK-R0 drain)
+                             adb_kbd_srq_irq            |  // ADB keyboard SRQ (autopoll-off; cleared by TALK-R0 drain)
+                             ssc_card_irq;                 // Slot 2 Super Serial Card 6551 ACIA /IRQ
 
 
   always @(posedge CLK_14M)
@@ -2634,7 +2639,7 @@ wire ready_out;
   // (external loopback cable) for diagnostic testing.
   // =========================================================================
   // =========================================================================
-  // Serial Port Routing + USRobotics Courier HST Virtual Telnet Modem
+  // Serial Port Routing + Slot 2 Super Serial Card + USR HST Virtual Modem
   // =========================================================================
   wire        scc_txd_a, scc_txd_b;
   wire        scc_rts_a, scc_rts_b;
@@ -2642,11 +2647,29 @@ wire ready_out;
   wire [23:0] scc_div_a, scc_div_b;
   wire [30:0] scc_setup_a, scc_setup_b;
 
-  wire        act_scc_txd   = serial_port_printer ? scc_txd_a   : scc_txd_b;
-  wire        act_scc_rts_n = serial_port_printer ? scc_rts_a   : scc_rts_b;
-  wire        act_scc_dtr_n = serial_port_printer ? scc_dtr_a   : scc_dtr_b;
-  wire [23:0] act_scc_div   = serial_port_printer ? scc_div_a   : scc_div_b;
-  wire [30:0] act_scc_setup = serial_port_printer ? scc_setup_a : scc_setup_b;
+  // Optional Slot 2 Apple Super Serial Card (6551 ACIA at $C0A8-$C0AF, DIP SW at $C0A1/$C0A2,
+  // Pascal 1.1 / BASIC PR#2 ROM at $C200-$C2FF when SLTROMSEL[2]=1 & ~INTCXROM).
+  // $C0A0-$C0AF answers whenever ssc_enable=1 (even if Control Panel Slot 2 is still on
+  // Modem Port, just like Uthernet II in Slots 3/4), so 8-bit & IIgs SSC drivers work immediately.
+  wire        ssc_io_sel  = ssc_enable & (IO | EXTERNAL_IO) & valid & ~hdd_dma & (addr_bef[7:4] == 4'hA);
+  wire        ssc_rom_sel = ssc_enable & io_select[2];
+  wire [7:0]  ssc_card_dout;
+  wire        ssc_card_irq;
+  wire        ssc_card_txd;
+  wire        ssc_card_rts_n;
+  wire        ssc_card_fifo_rts_n;
+  wire        ssc_card_sw_rts_n;
+  wire        ssc_card_dtr_n;
+  wire [23:0] ssc_card_div;
+  wire [30:0] ssc_card_setup;
+
+  wire        act_scc_txd      = ssc_enable ? ssc_card_txd        : (serial_port_printer ? scc_txd_a   : scc_txd_b);
+  wire        act_scc_rts_n    = ssc_enable ? ssc_card_fifo_rts_n : (serial_port_printer ? scc_rts_a   : scc_rts_b);
+  wire        act_scc_sw_rts_n = ssc_enable ? ssc_card_sw_rts_n   : 1'b0;
+  wire        act_uart_rts_n   = ssc_enable ? ssc_card_rts_n      : (serial_port_printer ? scc_rts_a   : scc_rts_b);
+  wire        act_scc_dtr_n    = ssc_enable ? ssc_card_dtr_n      : (serial_port_printer ? scc_dtr_a   : scc_dtr_b);
+  wire [23:0] act_scc_div      = ssc_enable ? ssc_card_div        : (serial_port_printer ? scc_div_a   : scc_div_b);
+  wire [30:0] act_scc_setup    = ssc_enable ? ssc_card_setup      : (serial_port_printer ? scc_setup_a : scc_setup_b);
 
   // UART_CTS/UART_DSR come from the HPS UART asynchronously: synchronize them
   // before they reach the SCC status latches, interrupt logic, and modem TX gate.
@@ -2671,6 +2694,7 @@ wire ready_out;
       .scc_txd        (act_scc_txd),
       .scc_rxd        (mdm_scc_rxd),
       .scc_rts_n      (act_scc_rts_n),
+      .scc_sw_rts_n   (act_scc_sw_rts_n),
       .scc_dtr_n      (act_scc_dtr_n),
       .scc_cts_n      (mdm_scc_cts_n),
       .scc_dcd        (mdm_scc_dcd),
@@ -2686,7 +2710,7 @@ wire ready_out;
   );
 
   assign UART_TXD = use_vmodem ? mdm_hps_txd   : act_scc_txd;
-  assign UART_RTS = use_vmodem ? mdm_hps_rts_n : act_scc_rts_n;
+  assign UART_RTS = use_vmodem ? mdm_hps_rts_n : act_uart_rts_n;
   assign UART_DTR = use_vmodem ? mdm_hps_dtr_n : act_scc_dtr_n;
 
   // In Direct UART mode: when MiSTer UART Mode is None (0), keep CTS=0/DCD=1
@@ -2697,6 +2721,35 @@ wire ready_out;
   wire act_rxd_in   = use_vmodem ? mdm_scc_rxd   : UART_RXD;
   wire act_cts_n_in = use_vmodem ? mdm_scc_cts_n : raw_cts_n;
   wire act_dcd_in   = use_vmodem ? mdm_scc_dcd   : raw_dcd;
+
+  super_serial_card ssc_slot2_inst (
+      .clk        (CLK_14M),
+      .reset      (reset),
+      .enable     (ssc_enable),
+      .turbo_57k6 (ssc_turbo),
+      .io_sel     (ssc_io_sel),
+      .rom_sel    (ssc_rom_sel),
+      .addr       (addr_bef[7:0]),
+      .we         (we),
+      .din        (dout),
+      .dout       (ssc_card_dout),
+      .cycle_end  (phi2 & ~hdd_dma & ~mem_stall & ~uth_stall),
+      .irq        (ssc_card_irq),
+      .txd        (ssc_card_txd),
+      .rxd        (ssc_enable ? act_rxd_in   : 1'b1),
+      .rts_n      (ssc_card_rts_n),
+      .fifo_rts_n (ssc_card_fifo_rts_n),
+      .sw_rts_n   (ssc_card_sw_rts_n),
+      .dtr_n      (ssc_card_dtr_n),
+      .cts_n      (ssc_enable ? act_cts_n_in : 1'b0),
+      .dcd        (ssc_enable ? act_dcd_in   : 1'b1),
+      .dsr_n      (1'b0),
+      .baud_div   (ssc_card_div),
+      .uart_setup (ssc_card_setup)
+  );
+
+  wire z8530_ch_a_active = ~ssc_enable &  serial_port_printer;
+  wire z8530_ch_b_active = ~ssc_enable & ~serial_port_printer;
 
   scc_iigs_wrapper scc_inst(
             .clk_14m(CLK_14M),
@@ -2712,18 +2765,18 @@ wire ready_out;
             .irq_n(scc_irq_n),
             // Channel A = Printer port (Slot 1)
             .txd_a(scc_txd_a),
-            .rxd_a(serial_loopback ? scc_txd_b : (serial_port_printer ? act_rxd_in   : 1'b1)),
+            .rxd_a(serial_loopback ? scc_txd_b : (z8530_ch_a_active ? act_rxd_in   : 1'b1)),
             .rts_a(scc_rts_a),
             .dtr_a(scc_dtr_a),
-            .cts_a(serial_loopback ? scc_rts_b : (serial_port_printer ? act_cts_n_in : 1'b0)),
-            .dcd_a(serial_loopback ? 1'b1      : (serial_port_printer ? act_dcd_in   : 1'b1)),
+            .cts_a(serial_loopback ? scc_rts_b : (z8530_ch_a_active ? act_cts_n_in : 1'b0)),
+            .dcd_a(serial_loopback ? 1'b1      : (z8530_ch_a_active ? act_dcd_in   : 1'b1)),
             // Channel B = Modem port (Slot 2)
             .txd_b(scc_txd_b),
-            .rxd_b(serial_loopback ? scc_txd_a : (serial_port_printer ? 1'b1 : act_rxd_in)),
+            .rxd_b(serial_loopback ? scc_txd_a : (z8530_ch_b_active ? act_rxd_in   : 1'b1)),
             .rts_b(scc_rts_b),
             .dtr_b(scc_dtr_b),
-            .cts_b(serial_loopback ? scc_rts_a : (serial_port_printer ? 1'b0 : act_cts_n_in)),
-            .dcd_b(serial_loopback ? 1'b1      : (serial_port_printer ? 1'b1 : act_dcd_in)),
+            .cts_b(serial_loopback ? scc_rts_a : (z8530_ch_b_active ? act_cts_n_in : 1'b0)),
+            .dcd_b(serial_loopback ? 1'b1      : (z8530_ch_b_active ? act_dcd_in   : 1'b1)),
             .dsr_a(1'b0),
             .baud_divid_a(scc_div_a),
             .baud_divid_b(scc_div_b),
