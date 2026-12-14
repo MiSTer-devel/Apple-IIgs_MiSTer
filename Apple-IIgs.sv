@@ -93,7 +93,6 @@ localparam CONF_STR = {
 	"S3,WOZDSKDO PO NIB2MG,WOZ 5.25;",
 	"-;",
 	"O[14:12],CPU Speed,2.8 MHz (Std),3.6 MHz,4.8 MHz,7.2 MHz,14.3 MHz;",
-	"O[26],Serial Port,Modem (Slot 2),Printer (Slot 1);",
 	"P1,Accelerator;",
 	"P1-;",
 	"P1O[16:15],Card,ZipGS,TransWarp GS,None (OSD speed only);",
@@ -121,6 +120,11 @@ localparam CONF_STR = {
 	"P3O[32:31],Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
 	"P3O[33],Vertical crop,Off,216p(5x);",
 	"P3O[36:34],Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	"P4,Serial & Modem;",
+	"P4-;",
+	"P4O[26],Serial Port,IIgs Modem (S2),IIgs Printer S1;",
+	"P4O[37],Modem,USR Courier HST,Direct UART;",
+	"h1P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
 	"-;",
 
 	"R0,Warm Reset;",
@@ -197,7 +201,8 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.status(status),
 	// bit0: 1 = TransWarp GS selected -> the delay/CPS toggles hide (a real
 	// TWGS's slowdowns are automatic and always on; the RTL forces them).
-	.status_menumask({15'd0, accel_card == 2'd1}),
+	// bit1: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
+	.status_menumask({14'd0, ~status[37], accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -224,11 +229,22 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.ioctl_index(ioctl_index),
 	.ioctl_wait(ioctl_wait),
 
-	.uart_mode(hps_uart_mode)
+	.uart_mode(hps_uart_mode),
+	.uart_speed(hps_uart_speed)
 
 );
 
-wire [7:0] hps_uart_mode;
+wire  [7:0] hps_uart_mode;
+wire [31:0] hps_uart_speed;
+// Serial & Modem OSD page (P4):
+//   status[26]    Serial Port:    0 = IIgs Modem (S2), 1 = IIgs Printer S1
+//   status[37]    Modem:          0 = USR Courier HST (yields only to Linux Console=2 / MIDI=3), 1 = Direct UART
+//   status[39:38] Incoming Calls: 0 = Ring / ATA, 1 = Auto-Answer, 2 = Off
+// Note: MiSTer Main user_io.cpp maps UART Mode 'Modem' (SetUARTMode(4)) to spi code 1 (same as PPP),
+// while Console = 2 and MIDI = 3. Keep USR HST enabled whenever mode != 2 and mode != 3.
+wire modem_enable        = ~status[37] && (hps_uart_mode != 8'd2 && hps_uart_mode != 8'd3);
+wire modem_listen_enable = (status[39:38] != 2'd2);
+wire modem_auto_answer   = (status[39:38] == 2'd1);
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
@@ -547,7 +563,11 @@ iigs iigs (
 	.UART_DTR(UART_DTR),
 	.UART_DSR(UART_DSR),
 	.serial_port_printer(serial_port_printer),
+	.modem_enable(modem_enable),
+	.modem_listen_enable(modem_listen_enable),
+	.modem_auto_answer(modem_auto_answer),
 	.hps_uart_mode(hps_uart_mode),
+	.hps_uart_speed(hps_uart_speed),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),

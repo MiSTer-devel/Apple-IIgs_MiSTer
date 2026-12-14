@@ -238,7 +238,11 @@ module iigs
     output        UART_DTR,
     input         UART_DSR,
     input         serial_port_printer,
+    input         modem_enable,
+    input         modem_listen_enable,
+    input         modem_auto_answer,
     input  [7:0]  hps_uart_mode,
+    input  [31:0] hps_uart_speed,
 
     // Sim-only: cross-wire SCC channel A<->B (TXD<->RXD) to emulate an
     // external serial loopback cable (for the diagnostic External Serial test).
@@ -2629,28 +2633,70 @@ wire ready_out;
   // In --serial-loopback mode, Channel A and Channel B TXD/RXD and RTS/CTS are cross-wired
   // (external loopback cable) for diagnostic testing.
   // =========================================================================
+  // =========================================================================
+  // Serial Port Routing + USRobotics Courier HST Virtual Telnet Modem
+  // =========================================================================
   wire        scc_txd_a, scc_txd_b;
   wire        scc_rts_a, scc_rts_b;
   wire        scc_dtr_a, scc_dtr_b;
   wire [23:0] scc_div_a, scc_div_b;
   wire [30:0] scc_setup_a, scc_setup_b;
 
-  assign UART_TXD = serial_port_printer ? scc_txd_a : scc_txd_b;
-  assign UART_RTS = serial_port_printer ? scc_rts_a : scc_rts_b;
-  assign UART_DTR = serial_port_printer ? scc_dtr_a : scc_dtr_b;
+  wire        act_scc_txd   = serial_port_printer ? scc_txd_a   : scc_txd_b;
+  wire        act_scc_rts_n = serial_port_printer ? scc_rts_a   : scc_rts_b;
+  wire        act_scc_dtr_n = serial_port_printer ? scc_dtr_a   : scc_dtr_b;
+  wire [23:0] act_scc_div   = serial_port_printer ? scc_div_a   : scc_div_b;
+  wire [30:0] act_scc_setup = serial_port_printer ? scc_setup_a : scc_setup_b;
 
-  // When MiSTer UART Mode is None (0), keep CTS=0/DCD=1 so unconnected ports
-  // never stall ROM/GS/OS serial drivers.
   // UART_CTS/UART_DSR come from the HPS UART asynchronously: synchronize them
-  // before they reach the SCC status latches and interrupt logic.
+  // before they reach the SCC status latches, interrupt logic, and modem TX gate.
   reg [1:0] uart_cts_sync = 2'b00;
   reg [1:0] uart_dsr_sync = 2'b00;
   always @(posedge CLK_14M) begin
     uart_cts_sync <= {uart_cts_sync[0], UART_CTS};
     uart_dsr_sync <= {uart_dsr_sync[0], UART_DSR};
   end
+
+  wire use_vmodem = modem_enable & ~serial_loopback;
+
+  wire mdm_scc_rxd, mdm_scc_cts_n, mdm_scc_dcd;
+  wire mdm_hps_txd, mdm_hps_rts_n, mdm_hps_dtr_n;
+
+  hayes_modem hayes_modem_inst (
+      .clk            (CLK_14M),
+      .reset          (reset),
+      .enable         (use_vmodem),
+      .listen_enable  (modem_listen_enable),
+      .force_auto_ans (modem_auto_answer),
+      .scc_txd        (act_scc_txd),
+      .scc_rxd        (mdm_scc_rxd),
+      .scc_rts_n      (act_scc_rts_n),
+      .scc_dtr_n      (act_scc_dtr_n),
+      .scc_cts_n      (mdm_scc_cts_n),
+      .scc_dcd        (mdm_scc_dcd),
+      .scc_baud_div   (act_scc_div),
+      .scc_uart_setup (act_scc_setup),
+      .hps_txd        (mdm_hps_txd),
+      .hps_rxd        (UART_RXD),
+      .hps_rts_n      (mdm_hps_rts_n),
+      .hps_cts_n      (uart_cts_sync[1]),
+      .hps_dtr_n      (mdm_hps_dtr_n),
+      .hps_dsr_n      (UART_DSR),
+      .hps_uart_speed (hps_uart_speed)
+  );
+
+  assign UART_TXD = use_vmodem ? mdm_hps_txd   : act_scc_txd;
+  assign UART_RTS = use_vmodem ? mdm_hps_rts_n : act_scc_rts_n;
+  assign UART_DTR = use_vmodem ? mdm_hps_dtr_n : act_scc_dtr_n;
+
+  // In Direct UART mode: when MiSTer UART Mode is None (0), keep CTS=0/DCD=1
+  // so unconnected ports never stall ROM/GS/OS serial drivers.
   wire raw_cts_n = (hps_uart_mode == 8'd0) ? 1'b0 : uart_cts_sync[1];
   wire raw_dcd   = (hps_uart_mode == 8'd0) ? 1'b1 : ~uart_dsr_sync[1];
+
+  wire act_rxd_in   = use_vmodem ? mdm_scc_rxd   : UART_RXD;
+  wire act_cts_n_in = use_vmodem ? mdm_scc_cts_n : raw_cts_n;
+  wire act_dcd_in   = use_vmodem ? mdm_scc_dcd   : raw_dcd;
 
   scc_iigs_wrapper scc_inst(
             .clk_14m(CLK_14M),
@@ -2666,18 +2712,18 @@ wire ready_out;
             .irq_n(scc_irq_n),
             // Channel A = Printer port (Slot 1)
             .txd_a(scc_txd_a),
-            .rxd_a(serial_loopback ? scc_txd_b : (serial_port_printer ? UART_RXD  : 1'b1)),
+            .rxd_a(serial_loopback ? scc_txd_b : (serial_port_printer ? act_rxd_in   : 1'b1)),
             .rts_a(scc_rts_a),
             .dtr_a(scc_dtr_a),
-            .cts_a(serial_loopback ? scc_rts_b : (serial_port_printer ? raw_cts_n : 1'b0)),
-            .dcd_a(serial_loopback ? 1'b1      : (serial_port_printer ? raw_dcd   : 1'b1)),
+            .cts_a(serial_loopback ? scc_rts_b : (serial_port_printer ? act_cts_n_in : 1'b0)),
+            .dcd_a(serial_loopback ? 1'b1      : (serial_port_printer ? act_dcd_in   : 1'b1)),
             // Channel B = Modem port (Slot 2)
             .txd_b(scc_txd_b),
-            .rxd_b(serial_loopback ? scc_txd_a : (serial_port_printer ? 1'b1 : UART_RXD)),
+            .rxd_b(serial_loopback ? scc_txd_a : (serial_port_printer ? 1'b1 : act_rxd_in)),
             .rts_b(scc_rts_b),
             .dtr_b(scc_dtr_b),
-            .cts_b(serial_loopback ? scc_rts_a : (serial_port_printer ? 1'b0 : raw_cts_n)),
-            .dcd_b(serial_loopback ? 1'b1      : (serial_port_printer ? 1'b1 : raw_dcd)),
+            .cts_b(serial_loopback ? scc_rts_a : (serial_port_printer ? 1'b0 : act_cts_n_in)),
+            .dcd_b(serial_loopback ? 1'b1      : (serial_port_printer ? 1'b1 : act_dcd_in)),
             .dsr_a(1'b0),
             .baud_divid_a(scc_div_a),
             .baud_divid_b(scc_div_b),

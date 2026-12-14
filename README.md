@@ -40,7 +40,7 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
   - Apple Desktop Bus (ADB) controller simulation supporting keyboard and mouse.
   - Caps Lock LED feedback to physical/host keyboard LEDs.
   - Flexible game port joystick/gamepad controller mapping (Fire 1, 2, 3 and A|P, B, Y layouts) via OSD.
-  - RS-232/UART serial communication ports.
+  - Built-in IIgs Modem & Printer serial ports (up to 115,200 baud) with an emulated USRobotics Courier HST Telnet modem.
 - **System Configuration**:
   - Dynamically selectable ROM versions (ROM Version 1 vs. ROM Version 3) via the OSD menu, triggering a clean automatic cold reset on change.
   - Warm Reset (F11 / Ctrl+Reset) and Cold Reset (Ctrl+OpenApple+Reset) support.
@@ -89,6 +89,22 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
   * Emulates head positioning, stepper motor phase transitions, and track writes using block RAM (BRAM).
   * Hardware-level support for half-tracks (`track_id = qtrack - 2` logic) and weak bits to ensure compatibility with classic protected software (such as *Lode Runner*).
   * Saves modified track data back to the SD card on track seek or disk unmount.
+
+## Serial & Modem
+
+Serial port selection and virtual modem options live under **OSD → Serial & Modem**:
+
+- **Serial Port**: **IIgs Modem (S2)** or **IIgs Printer S1** — the IIgs's built-in serial ports (300–115,200 baud).
+- **Modem**:
+  - **USR Courier HST** — connects the selected serial port to an emulated USRobotics Courier HST Telnet modem through MiSTer's `MidiLink` service.
+  - **Direct UART** — routes the selected serial port straight to MiSTer's `/dev/ttyS1` UART (for printing, null-modem cables, or an external hardware modem).
+- **Incoming Calls**: **Ring / ATA**, **Auto-Answer**, or **Off** when using the virtual modem.
+
+### Calling a Telnet BBS on MiSTer
+1. In MiSTer's system menu (press **F12**, then right arrow to the Linux/system side), set **UART Mode** to **Modem**.
+2. In the Apple IIgs core menu, open **Serial & Modem** and leave **Modem** set to **USR Courier HST**.
+3. In your terminal program (for example, ProTERM 3.1 with *Apple IIgs Modem Port (57.6K)* and modem *USRobotics Courier HST*), dial with `ATDT host:port`.
+   - For older Apple II dialers that don't allow `:`, you can also use `*` or `-` (e.g. `bbs.example.com*23`, `192*168*1*10*6502`, or `010-000-002-015-2323`), or 1–3 digit `MidiLink.DIR` speed-dial numbers (`ATDT 1`).
 
 ## Keyboard Mappings
 
