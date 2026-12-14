@@ -1,9 +1,10 @@
 //============================================================================
-//  ProDOS HDD interface
+//  Slot 7 ProDOS + SmartPort + Extended SmartPort HDD Controller
 //
-//  Modelled on the AppleWin hard-disk controller (see AppleWin's
-//  source/Harddisk.cpp for the register semantics). The boot ROM in
-//  rtl/roms/hdd.a65 carries its own AppleWin attribution.
+//  Modelled on the AppleWin ProDOS hard-disk controller (source/Harddisk.cpp)
+//  extended with a hardware SmartPort / Extended SmartPort DMA command engine
+//  for Apple IIgs (4 units, 32-bit LBA >32 MB, 24-bit DMA buffer addressing,
+//  and full SmartPort STATUS / DIB generation).
 //
 //  Copyright (c) Steven A. Wilson
 //  Copyright (c) the AppleWin project -- original controller interface
@@ -21,457 +22,737 @@
 //  You should have received a copy of the GNU General Public License along
 //  with this program. If not, see <https://www.gnu.org/licenses/>.
 //============================================================================
-// Registers (per AppleWin source/Harddisk.cpp)
-// C0F0         (r)   EXECUTE AND RETURN STATUS
-// C0F1         (r)   STATUS (or ERROR)
-// C0F2         (r/w) COMMAND
-// C0F3         (r/w) UNIT NUMBER
-// C0F4         (r/w) LOW BYTE OF MEMORY BUFFER
-// C0F5         (r/w) HIGH BYTE OF MEMORY BUFFER
-// C0F6         (r/w) LOW BYTE OF BLOCK NUMBER
-// C0F7         (r/w) HIGH BYTE OF BLOCK NUMBER
-// C088         (r)   NEXT BYTE (legacy port; no longer supported with DMA)
-// C089         (r)   LOW BYTE OF DISK IMAGE SIZE IN BLOCKS
-// C08A         (r)   HIGH BYTE OF DISK IMAGE SIZE IN BLOCKS
+// Registers ($C0F0-$C0FF):
+// C0F0 (r)   ProDOS EXECUTE AND RETURN ERROR CODE ($00=OK, $27=IO, $28=NODEV, $2B=WP)
+// C0F1 (r)   STATUS (b7=busy, b0=error; writes ignored)
+// C0F2 (r/w) COMMAND (writing also clears block[31:16] for 16-bit callers)
+// C0F3 (r/w) UNIT NUMBER (ProDOS: b7=unit 0/1, or b2=1 -> b[1:0]=unit 0..3; SmartPort: caller PBR)
+// C0F4 (r/w) BUFFER / JSR RETURN ADDR LOW
+// C0F5 (r/w) BUFFER / JSR RETURN ADDR HIGH
+// C0F6 (r/w) BLOCK[7:0]
+// C0F7 (r/w) BLOCK[15:8]
+// C0F9 (r)   PRODOS DISK SIZE LOW  (saturated to $FFFF when blocks > 65535)
+// C0FA (r)   PRODOS DISK SIZE HIGH (saturated to $FFFF when blocks > 65535)
+// C0FB (r/w) (r) SmartPort updated return addr low  / (w) BLOCK[23:16]
+// C0FC (r/w) (r) SmartPort updated return addr high / (w) BLOCK[31:24]
+// C0FD (r)   SmartPort returned X (byte count low)
+// C0FE (r)   SmartPort returned Y (byte count high)
+// C0FF (r/w) (w) SmartPort EXECUTE DMA / (r) SmartPort error code ($00=OK)
 //-----------------------------------------------------------------------------
 
 module hdd(
-    CLK_14M,
-    phi0,
-    IO_SELECT,
-    DEVICE_SELECT,
-    RESET,
-    A,
-    RD,
-    D_IN,
-    D_OUT,
-    DMA,
-    DMA_ADDR,
-    DMA_WE,
-    sector,
-    sd_rd,
-    sd_wr,
-    img_mounted,
-    img_readonly,
-    img_size,
-    hps_ram_addr,
-    ram_di,
-    ram_do,
-    ram_we,
-    sd_ack
+    input             CLK_14M,
+    input             phi0,
+    input             IO_SELECT,      // $C700-$C7FF slot ROM
+    input             DEVICE_SELECT,  // $C0F0-$C0FF I/O registers
+    input             RESET,
+    input      [15:0] A,
+    input             RD,             // 1 = CPU read, 0 = CPU write
+    input      [7:0]  D_IN,           // From CPU / RAM read bus during DMA
+    output reg [7:0]  D_OUT,          // To CPU / RAM write bus during DMA
+    output reg        DMA,
+    output reg [15:0] DMA_ADDR,
+    output reg [7:0]  DMA_BANK,
+    output reg        DMA_BANK_EN,
+    output reg        DMA_WE,
+    output     [31:0] sector,         // 32-bit LBA sector number
+    output reg [3:0]  sd_rd,
+    output reg [3:0]  sd_wr,
+    input      [3:0]  img_mounted,
+    input             img_readonly,
+    input      [63:0] img_size,
+    input      [8:0]  hps_ram_addr,
+    input      [7:0]  ram_di,
+    output reg [7:0]  ram_do,
+    input             ram_we,
+    input      [3:0]  sd_ack
 );
-    input            CLK_14M;
-    input            phi0;
-    input            IO_SELECT;		// e.g., C600 - C6FF ROM
-    input            DEVICE_SELECT;		// e.g., C0E0 - C0EF I/O locations
-    input            RESET;
-    input [15:0]     A;
-    input            RD;		// 6502 RD/WR
-    input [7:0]      D_IN;		// From 6502
-    output reg [7:0] D_OUT;		// To 6502
-    output reg       DMA;
-    output [15:0]    DMA_ADDR;
-    output reg       DMA_WE;
-    output [15:0]    sector;		// Sector number to read/write
-    output reg [1:0] sd_rd;
-    output reg [1:0] sd_wr;
-    input [1:0]      img_mounted;
-    input            img_readonly;
-    input [63:0]     img_size;
-    input [8:0]      hps_ram_addr;	// Address for sector buffer
-    input [7:0]      ram_di;		// Data to sector buffer
-    output reg [7:0] ram_do;		// Data from sector buffer
-    input            ram_we;		// Sector buffer write enable
-    input [1:0]      sd_ack;
 
-    wire [7:0]       sector_dout;
-    wire [7:0]       rom_dout;
+    wire [7:0] sector_dout;
+    wire [7:0] rom_dout;
+    wire [7:0] sector_dma_q;
 
-    // Interface registers
-    reg [7:0]        reg_status;
-    reg [7:0]        reg_command;
-    reg [7:0]        reg_unit;
-    reg [7:0]        reg_mem_l;
-    reg [7:0]        reg_mem_h;
-    reg [7:0]        reg_block_l;
-    reg [7:0]        reg_block_h;
-   
-    reg PHASE_ZERO_r; 
-    // Internal sector buffer offset counter; incremented by
-    // access to C0F8 and reset when a command is written to
-    // C0F2.
-    reg [8:0]        a2_ram_addr;
-    reg              select_d;
+    // ProDOS & SmartPort error/command constants
+    localparam PRODOS_COMMAND_STATUS  = 8'h00;
+    localparam PRODOS_COMMAND_READ    = 8'h01;
+    localparam PRODOS_COMMAND_WRITE   = 8'h02;
+    localparam PRODOS_COMMAND_FORMAT  = 8'h03;
 
-    // Sector buffer: true dual-port RAM (512x8)
-    wire [7:0]       sector_dma_q;   // DMA (Port A) read data
-    // Stage Port-B q to hide BRAM latency and align NEXT BYTE stream
-    reg              a2_ram_we;    // A2-side write to sector buffer
-    // ProDOS constants
-    localparam       PRODOS_COMMAND_STATUS = 8'h00;
-    localparam       PRODOS_COMMAND_READ = 8'h01;
-    localparam       PRODOS_COMMAND_WRITE = 8'h02;
-    localparam       PRODOS_COMMAND_FORMAT = 8'h03;
-    localparam       PRODOS_STATUS_NO_DEVICE = 8'h28;
-    localparam       PRODOS_STATUS_PROTECT = 8'h2B;
-    
-    assign sector = {reg_block_h, reg_block_l};
+    localparam ERR_OK                 = 8'h00;
+    localparam ERR_BADCMD             = 8'h01;
+    localparam ERR_BADPCNT            = 8'h04;
+    localparam ERR_BADUNIT            = 8'h11;
+    localparam ERR_BADCTL             = 8'h21;
+    localparam PRODOS_STATUS_IO_ERR   = 8'h27;
+    localparam PRODOS_STATUS_NO_DEVICE= 8'h28;
+    localparam PRODOS_STATUS_PROTECT  = 8'h2B;
+    localparam ERR_BADBLOCK           = 8'h2D;
+    localparam ERR_OFFLINE            = 8'h2F;
 
-    // Unit selection from reg_unit (ProDOS format: bit 7=drive select)
-    // For slot 7: $70=unit0 (bit7=0), $F0=unit1 (bit7=1)
-    wire hdd_unit = reg_unit[7];
+    // Interface registers (names kept for sim_main.cpp forensics)
+    reg [7:0]  reg_status;
+    reg [7:0]  reg_command;
+    reg [7:0]  reg_unit;
+    reg [7:0]  reg_mem_l;
+    reg [7:0]  reg_mem_h;
+    reg [7:0]  reg_block_l;
+    reg [7:0]  reg_block_h;
+    reg [7:0]  reg_block_2;
+    reg [7:0]  reg_block_3;
 
-    // DMA state machine
-    // "RD" and "WR" here are in the sense of disk read/write.
-    // For disk read, the HPS DMA happens first, then the A2 DMA.
-    // For disk write, the A2 DMA happens first, then the HPS DMA.
-    localparam ST_IDLE   = 3'd0; // No DMA transfer in progress
-    localparam ST_RD_ACK = 3'd1; // Wait for HPS DMA to start
-    localparam ST_RD_HPS = 3'd2; // HPS reading from SD
-    localparam ST_RD_A2  = 3'd3; // Writing A2 RAM
-    localparam ST_WR_PRE = 3'd4; // Synchronize to bus
-    localparam ST_WR_A2  = 3'd5; // Reading A2 RAM
-    localparam ST_WR_ACK = 3'd6; // Wait for HPS DMA to start
-    localparam ST_WR_HPS = 3'd7; // HPS writing to SD
+    assign sector = {reg_block_3, reg_block_2, reg_block_h, reg_block_l};
 
-    reg [2:0]  dma_state;
-    reg        dma_req;
-    reg        dma_req_rd; // Read requested by CPU
-    reg        dma_req_wr; // Write requested by CPU
+    // Per-unit mount state, write-protect flag, and full 32-bit block count
+    reg [3:0]  hdd_mounted = 4'b0000;
+    reg [3:0]  hdd_protect = 4'b0000;
+    reg [31:0] hdd_blocks[0:3];
 
-    assign DMA_ADDR = {reg_mem_h, reg_mem_l} + {7'b0, a2_ram_addr};
-
-    always @(posedge CLK_14M) begin: dma_proc
-        case (dma_state)
-          ST_IDLE: begin
-              if (dma_req_rd) begin
-                  dma_state <= ST_RD_ACK;
-                  DMA <= 1'b1;
-                  DMA_WE <= 1'b0;
-                  sd_rd[hdd_unit] <= 1'b1;
-              end
-              else if (dma_req_wr) begin
-                  dma_state <=  ST_WR_PRE;
-                  DMA <= 1'b1;
-                  DMA_WE <= 1'b0;
-                  a2_ram_we <= 1'b1;
-              end
-          end // case: ST_IDLE
-          ST_RD_ACK: begin
-              if (sd_ack[hdd_unit]) begin
-                  dma_state <= ST_RD_HPS;
-                  sd_rd[hdd_unit] <= 1'b0;
-              end
-          end
-          ST_RD_HPS: begin
-              if (!sd_ack[hdd_unit] & phi0) begin
-                  a2_ram_addr <= 9'd0;
-                  dma_state <= ST_RD_A2;
-                  DMA_WE <= 1'b1;
-              end
-          end
-          ST_RD_A2: begin
-              if (phi0) begin
-                  a2_ram_addr <= a2_ram_addr + 9'b1;
-                  if (a2_ram_addr == 9'd511) begin
-                      dma_state <= ST_IDLE;
-                      DMA_WE <= 1'b0;
-                      DMA <= 1'b0;
-                  end
-              end
-          end
-          ST_WR_PRE: begin
-              if (phi0) dma_state <= ST_WR_A2;
-          end
-          ST_WR_A2: begin
-              //a2_ram_we <= 1'b0;
-              if (phi0) begin
-                  a2_ram_we <= 1'b1;
-                  a2_ram_addr <= a2_ram_addr + 9'b1;
-                  if (a2_ram_addr == 9'd511) begin
-                      dma_state <= ST_WR_ACK;
-                      sd_wr[hdd_unit] <= 1'b1;
-                      a2_ram_we <= 1'b0;
-                  end
-              end
-          end
-          ST_WR_ACK: begin
-              if (sd_ack[hdd_unit]) begin
-                  dma_state <= ST_WR_HPS;
-                  sd_wr[hdd_unit] <= 1'b0;
-              end
-          end
-          ST_WR_HPS: begin
-              if (!sd_ack[hdd_unit] & phi0) begin
-                  dma_state <= ST_IDLE;
-                  DMA <= 1'b0;
-              end
-          end
-          default: begin
-              dma_state <= ST_IDLE;
-`ifdef HDD_DEBUG
-              $error("%m: Invalid DMA state");
-`endif
-          end
-        endcase // case (dma_state)
-
-        if (RESET) begin
-            dma_state <= ST_IDLE;
-            sd_rd <= 2'b00;
-            sd_wr <= 2'b00;
-            DMA <= 1'b0;
-            DMA_WE <= 1'b0;
-            // dma_req_rd reset by CPU interface
-            // dma_req_wr reset by CPU interface
-        end
-    end // block: dma_proc
-
-    reg [1:0] hdd_mounted;
-    reg [1:0] hdd_protect;
-    reg [15:0] hdd_size[2];
+    integer mi;
     always @(posedge CLK_14M) begin
-        if (img_mounted[0]) begin
-            hdd_mounted[0] <= |img_size;
-            hdd_protect[0] <= img_readonly;
-            hdd_size[0] <= img_size[24:9];
-        end
-        if (img_mounted[1]) begin
-            hdd_mounted[1] <= |img_size;
-            hdd_protect[1] <= img_readonly;
-            hdd_size[1] <= img_size[24:9];
+        for (mi = 0; mi < 4; mi = mi + 1) begin
+            if (img_mounted[mi]) begin
+                hdd_mounted[mi] <= (img_size[63:9] != 55'd0);
+                hdd_protect[mi] <= img_readonly;
+                hdd_blocks[mi]  <= (|img_size[63:41]) ? 32'hFFFF_FFFF : img_size[40:9];
+            end
         end
     end
-    // Helper wires for checking mounted/protect status of current unit
-    wire current_unit_mounted = hdd_mounted[hdd_unit];
-    wire current_unit_protect = hdd_protect[hdd_unit];
-    // Check if any unit is mounted (for ROM visibility)
-    wire any_unit_mounted = |hdd_mounted;
 
-    always @(posedge CLK_14M)
-    begin: cpu_interface
-        begin
-            // Default output unless a read path below overrides
-            D_OUT <= 8'hFF;
+    // Direct/ProDOS unit selection:
+    // - Standard ProDOS unit byte ($70 / $F0 / $00 / $80): bit 2 is 0 -> bit 7 selects unit 0..1
+    // - Explicit 4-unit direct mode: bit 2 = 1 ($04..$07) -> bits [1:0] select unit 0..3
+    wire [1:0] prodos_unit = reg_unit[2] ? reg_unit[1:0] : {1'b0, reg_unit[7]};
+    wire       current_unit_mounted = hdd_mounted[prodos_unit];
+    wire       current_unit_protect = hdd_protect[prodos_unit];
+    wire       any_unit_mounted     = |hdd_mounted;
 
-            // Asynchronous read path for slot ROM (C6xx) and a read-only mirror for HDD regs (C0F0–C0FF)
-            if (DMA && DMA_WE) begin
-                D_OUT <= sector_dout;
-            end else if (DEVICE_SELECT && RD) begin
-                // Mirror register values without side-effects; phi0-gated path handles semantics
-                case (A[3:0])
-                  4'h0: begin
-                    // EXECUTE/STATUS mirror: return 0 for success since DMA completes instantly
-                    // For STATUS command, return mounted status; for READ/WRITE, return 0 (success)
-                    D_OUT <= (reg_command == PRODOS_COMMAND_STATUS) ?
-                             (current_unit_mounted ? 8'h00 : 8'h01) : 8'h00;
-                  end
-                  4'h1: D_OUT <= reg_status;      // STATUS/ERROR
-                  4'h2: D_OUT <= reg_command;     // COMMAND
-                  4'h3: D_OUT <= reg_unit;        // UNIT
-                  4'h4: D_OUT <= reg_mem_l;       // MEM L
-                  4'h5: D_OUT <= reg_mem_h;       // MEM H
-                  4'h6: D_OUT <= reg_block_l;     // BLK L
-                  4'h7: D_OUT <= reg_block_h;     // BLK H
-                  //4'h8: D_OUT <= next_byte_q;     // NEXT BYTE mirror (no increment here)
-                  4'h9: D_OUT <= hdd_size[hdd_unit][7:0];
-                  4'ha: D_OUT <= hdd_size[hdd_unit][15:8];
-                  default: D_OUT <= 8'hFF;
-                endcase
-`ifdef DEBUG_HDD
-                $display("HDD CPU %s 00:%04h -> %02h (cmd=%02h unit=%02h blk=%04h mem=%04h sec_idx=%03d)",
-                         "READ-MIRROR", {12'h0F0, A[3:0]}, D_OUT, reg_command, reg_unit,
-                         {reg_block_h, reg_block_l}, {reg_mem_h, reg_mem_l}, a2_ram_addr);
-`endif
-            end else if (IO_SELECT && RD) begin
-                // Directly drive slot ROM data only if any HDD unit is mounted
-                // Otherwise return $FF (empty slot) so boot search skips this slot
-                D_OUT <= any_unit_mounted ? rom_dout : 8'hFF;
-            end
+    wire [15:0] prodos_blocks = !current_unit_mounted ? 16'h0000 :
+                                (|hdd_blocks[prodos_unit][31:16]) ? 16'hFFFF :
+                                hdd_blocks[prodos_unit][15:0];
 
-            // WRITE/CONTROL PATH: gate side-effects to phi0
-            if (phi0) begin
-                if (RESET == 1'b1)
-            begin
-                reg_status <= 8'h00;
-                reg_command <= 8'h00;
-                reg_unit <= 8'h00;
-                reg_mem_l <= 8'h00;
-                reg_mem_h <= 8'h00;
-                reg_block_l <= 8'h00;
-                reg_block_h <= 8'h00;
-            end
-            else
-            begin
-                // Create a clean, one-cycle pulse for read/write strobes.
-                // De-assert on the cycle after assertion.
-                dma_req_rd <= 1'b0;
-                dma_req_wr <= 1'b0;
+    wire prodos_blk_ok = (sector < hdd_blocks[prodos_unit]);
 
-                select_d <= DEVICE_SELECT;
-                if (DEVICE_SELECT == 1'b1)
-                begin
-`ifdef DEBUG_HDD
-	//$display("HDD DEVSEL: D_IN %02h Alo %1h RD %1b", D_IN, A[3:0], RD);
-`endif
-                    if (RD == 1'b1)
-                        case (A[3:0])
-                            4'h0 :
-                                begin
-                                    // For GS/OS probes, report success by default
-                                    // and pulse read/write strobes when appropriate.
-`ifdef DEBUG_HDD
-				    $display("HDD: reg_command %x",reg_command);
-`endif
-                                    case (reg_command)
-                                      PRODOS_COMMAND_STATUS: begin
-                                        // Report mounted status as ok(0) or error(1) for current unit
-                                        // Use direct value for D_OUT to avoid non-blocking assignment delay
-                                        reg_status <= current_unit_mounted ? 8'h00 : 8'h01;
-                                        D_OUT      <= current_unit_mounted ? 8'h00 : 8'h01;
-`ifdef DEBUG_HDD
-                                        $display("HDD RD C0F0: STATUS read -> %02h (mounted=%0d unit=%02h hdd_mounted=%b)",
-                                                 current_unit_mounted ? 8'h00 : 8'h01, current_unit_mounted, reg_unit, hdd_mounted);
-`endif
-                                      end
-                                      PRODOS_COMMAND_READ: begin
-                                        // Initiate read if current unit is mounted; otherwise report error immediately
-                                        if (current_unit_mounted) begin
-                                          if (~select_d) dma_req_rd <= 1'b1;
-                                          // Return 0 (success) since our emulation completes the DMA instantly.
-                                          // The slot ROM saves this value and returns it to ProDOS; non-zero = error.
-                                          reg_status <= 8'h00;
-                                          D_OUT <= 8'h00;
-                                        end else begin
-                                          reg_status <= 8'h01; // error
-                                          D_OUT      <= 8'h01;
-                                        end
-`ifdef DEBUG_HDD
-                                        $display("HDD RD C0F0: READ start (blk=%04h) status=%02h mounted=%0d unit=%02h", {reg_block_h,reg_block_l}, reg_status, current_unit_mounted, reg_unit);
-`endif
-                                      end
-                                      PRODOS_COMMAND_WRITE: begin
-                                        if (current_unit_protect) begin
-                                          D_OUT <= PRODOS_STATUS_PROTECT;
-                                          reg_status <= 8'h01;
-`ifdef DEBUG_HDD
-                                          $display("HDD RD C0F0: WRITE protect unit=%02h", reg_unit);
-`endif
-                                        end else begin
-                                          if (current_unit_mounted) begin
-                                            $display("HDD: WRITE command initiated for unit %02h. Asserting dma_req_wr.", reg_unit);
-                                            // Return 0 (success) since our emulation completes the DMA instantly.
-                                            reg_status <= 8'h00;
-                                            D_OUT <= 8'h00;
-                                            dma_req_wr <= 1'b1;
-                                          end else begin
-                                            reg_status <= 8'h01; D_OUT <= 8'h01;
-                                          end
-`ifdef DEBUG_HDD
-                                          $display("HDD RD C0F0: WRITE (blk=%04h) status=%02h mounted=%0d unit=%02h", {reg_block_h,reg_block_l}, reg_status, current_unit_mounted, reg_unit);
-`endif
-                                        end
-                                      end
-                                      default: begin
-                                        D_OUT <= reg_status; // no change
-`ifdef DEBUG_HDD
-                                        $display("HDD RD C0F0: unknown cmd %02h -> status %02h", reg_command, reg_status);
-`endif
-                                      end
-                                    endcase
-                                end
-                            4'h1 :
-                                begin D_OUT <= reg_status; `ifdef DEBUG_HDD $display("HDD RD C0F1: status=%02h", reg_status); `endif end
-                            4'h2 :
-                                begin D_OUT <= reg_command; `ifdef DEBUG_HDD $display("HDD RD C0F2: cmd=%02h", reg_command); `endif end
-                            4'h3 :
-                                begin D_OUT <= reg_unit; `ifdef DEBUG_HDD $display("HDD RD C0F3: unit=%02h", reg_unit); `endif end
-                            4'h4 :
-                                begin D_OUT <= reg_mem_l; `ifdef DEBUG_HDD $display("HDD RD C0F4: memL=%02h", reg_mem_l); `endif end
-                            4'h5 :
-                                begin D_OUT <= reg_mem_h; `ifdef DEBUG_HDD $display("HDD RD C0F5: memH=%02h", reg_mem_h); `endif end
-                            4'h6 :
-                                begin D_OUT <= reg_block_l; `ifdef DEBUG_HDD $display("HDD RD C0F6: blkL=%02h", reg_block_l); `endif end
-                            4'h7 :
-                                begin D_OUT <= reg_block_h; `ifdef DEBUG_HDD $display("HDD RD C0F7: blkH=%02h", reg_block_h); `endif end
-                            4'h9 :
-                                D_OUT <= hdd_size[hdd_unit][7:0];
-                            4'ha :
-                                D_OUT <= hdd_size[hdd_unit][15:8];
-                           default :
-                                ;
-                        endcase
-                    else
-                        // RD = '0'; 6502 is writing
-                        case (A[3:0])
-                            4'h2 :
-                                begin
-                                    reg_command <= D_IN;
-`ifdef DEBUG_HDD
-                                    $display("HDD WR C0F2: cmd <= %02h (unit=%02h blk=%04h mem=%04h)", D_IN, reg_unit, {reg_block_h,reg_block_l}, {reg_mem_h,reg_mem_l});
-`endif
-                                    if (D_IN == PRODOS_COMMAND_READ || D_IN == PRODOS_COMMAND_WRITE) begin
-                                        reg_status <= 8'h80; // busy
-                                        // Arm prefetch for first NEXT BYTE on READ to cover BRAM latency
+    reg [7:0] prodos_exec_err;
+    always @(*) begin
+        case (reg_command)
+            PRODOS_COMMAND_STATUS:
+                prodos_exec_err = current_unit_mounted ? ERR_OK : PRODOS_STATUS_NO_DEVICE;
+            PRODOS_COMMAND_READ:
+                prodos_exec_err = !current_unit_mounted ? PRODOS_STATUS_NO_DEVICE :
+                                  !prodos_blk_ok        ? PRODOS_STATUS_IO_ERR    : ERR_OK;
+            PRODOS_COMMAND_WRITE:
+                prodos_exec_err = !current_unit_mounted ? PRODOS_STATUS_NO_DEVICE :
+                                  current_unit_protect  ? PRODOS_STATUS_PROTECT   :
+                                  !prodos_blk_ok        ? PRODOS_STATUS_IO_ERR    : ERR_OK;
+            PRODOS_COMMAND_FORMAT:
+                prodos_exec_err = !current_unit_mounted ? PRODOS_STATUS_NO_DEVICE :
+                                  current_unit_protect  ? PRODOS_STATUS_PROTECT   : ERR_OK;
+            default:
+                prodos_exec_err = PRODOS_STATUS_IO_ERR;
+        endcase
+    end
+
+    // Highest mounted SmartPort unit (1..4, or 0 if none). Allows sparse mounts
+    // (e.g. Unit 2 mounted while Unit 1 is offline) to enumerate cleanly in GS/OS.
+    wire [2:0] sp_num_devices = hdd_mounted[3] ? 3'd4 :
+                                hdd_mounted[2] ? 3'd3 :
+                                hdd_mounted[1] ? 3'd2 :
+                                hdd_mounted[0] ? 3'd1 : 3'd0;
+
+    // DMA & Hardware SmartPort state machine
+    // Note: ST_IDLE=0 and ST_RD_ACK=1 match sim_main.cpp HDD_READLOG probes.
+    localparam [3:0]
+        ST_IDLE        = 4'd0,
+        ST_RD_ACK      = 4'd1,
+        ST_RD_HPS      = 4'd2,
+        ST_RD_A2       = 4'd3,
+        ST_WR_PRE      = 4'd4,
+        ST_WR_A2       = 4'd5,
+        ST_WR_ACK      = 4'd6,
+        ST_WR_HPS      = 4'd7,
+        ST_SP_HDR_PRE  = 4'd8,
+        ST_SP_HDR      = 4'd9,
+        ST_SP_PARM_PRE = 4'd10,
+        ST_SP_PARM     = 4'd11,
+        ST_SP_EXEC     = 4'd12,
+        ST_SP_RESP     = 4'd13;
+
+    reg [3:0]  dma_state;
+    reg [1:0]  dma_unit;
+    reg [8:0]  a2_ram_addr;
+
+    // SmartPort engine registers
+    reg        sp_mode_active;
+    reg [7:0]  sp_dma_bank;
+    reg [15:0] sp_dma_addr;
+    reg [4:0]  sp_idx;
+    reg [4:0]  sp_resp_len;
+    reg [7:0]  sp_cmd;
+    reg [15:0] sp_parm_ptr;
+    reg [7:0]  sp_parm_bank;
+    reg [7:0]  sp_unit;
+    reg [15:0] sp_buf_ptr;
+    reg [7:0]  sp_buf_bank;
+    reg [7:0]  sp_code;
+    reg [7:0]  sp_ret_l;
+    reg [7:0]  sp_ret_h;
+    reg [15:0] sp_cnt;
+    reg [7:0]  sp_err;
+
+    wire       sp_ext      = sp_cmd[6];
+    wire [5:0] sp_cmd_base = sp_cmd[5:0];
+    wire [1:0] sp_u        = sp_unit[1:0] - 2'd1;
+
+    wire [7:0] sp_expected_pcount = (sp_cmd_base == 6'd3 || sp_cmd_base == 6'd5) ? 8'h01 : 8'h03;
+    wire [4:0] sp_parm_last = (sp_cmd_base == 6'd3 || sp_cmd_base == 6'd5) ? 5'd1 :
+                              (sp_cmd_base == 6'd0 || sp_cmd_base == 6'd4) ? (sp_ext ? 5'd6 : 5'd4) :
+                              (sp_ext ? 5'd9 : 5'd6);
+
+    // SmartPort STATUS / DIB response byte generator
+    wire        sp_u_mounted  = hdd_mounted[sp_u];
+    wire        sp_u_protect  = hdd_protect[sp_u];
+    wire [31:0] sp_u_blocks   = sp_u_mounted ? hdd_blocks[sp_u] : 32'd0;
+    wire [23:0] sp_u_blk24    = (|sp_u_blocks[31:24]) ? 24'hFF_FFFF : sp_u_blocks[23:0];
+    // General status: b7=block, b6=write, b5=read, b4=online, b3=fmt, b2=write_protected
+    wire [7:0]  sp_u_gen_stat = {3'b111, sp_u_mounted, 1'b1, (sp_u_mounted & sp_u_protect), 2'b00};
+    wire [4:0]  sp_dib_off    = sp_idx - (sp_ext ? 5'd5 : 5'd4);
+
+    reg [7:0] sp_dib_tail_byte;
+    always @(*) begin
+        case (sp_dib_off)
+            5'd0:  sp_dib_tail_byte = 8'h08; // ID string length = 8 ("HARDDISK")
+            5'd1:  sp_dib_tail_byte = "H";
+            5'd2:  sp_dib_tail_byte = "A";
+            5'd3:  sp_dib_tail_byte = "R";
+            5'd4:  sp_dib_tail_byte = "D";
+            5'd5:  sp_dib_tail_byte = "D";
+            5'd6:  sp_dib_tail_byte = "I";
+            5'd7:  sp_dib_tail_byte = "S";
+            5'd8:  sp_dib_tail_byte = "K";
+            5'd9, 5'd10, 5'd11, 5'd12,
+            5'd13, 5'd14, 5'd15, 5'd16: sp_dib_tail_byte = " ";
+            5'd17: sp_dib_tail_byte = 8'h02; // Device Type: Hard Disk ($02)
+            5'd18: sp_dib_tail_byte = 8'h20; // Subtype: Fixed Hard Disk, Extended SmartPort ($20)
+            5'd19: sp_dib_tail_byte = 8'h00; // Version $0100 low
+            5'd20: sp_dib_tail_byte = 8'h01; // Version $0100 high
+            default: sp_dib_tail_byte = 8'h00;
+        endcase
+    end
+
+    reg [7:0] sp_resp_byte;
+    always @(*) begin
+        if (sp_unit == 8'h00) begin
+            sp_resp_byte = (sp_idx == 5'd0) ? {5'd0, sp_num_devices} : 8'h00;
+        end else if (!sp_ext) begin
+            case (sp_idx)
+                5'd0: sp_resp_byte = sp_u_gen_stat;
+                5'd1: sp_resp_byte = sp_u_blk24[7:0];
+                5'd2: sp_resp_byte = sp_u_blk24[15:8];
+                5'd3: sp_resp_byte = sp_u_blk24[23:16];
+                default: sp_resp_byte = sp_dib_tail_byte;
+            endcase
+        end else begin
+            case (sp_idx)
+                5'd0: sp_resp_byte = sp_u_gen_stat;
+                5'd1: sp_resp_byte = sp_u_blocks[7:0];
+                5'd2: sp_resp_byte = sp_u_blocks[15:8];
+                5'd3: sp_resp_byte = sp_u_blocks[23:16];
+                5'd4: sp_resp_byte = sp_u_blocks[31:24];
+                default: sp_resp_byte = sp_dib_tail_byte;
+            endcase
+        end
+    end
+
+    // DMA address generation
+    wire [23:0] sp_linear_buf = {sp_dma_bank, sp_dma_addr} + {15'd0, a2_ram_addr};
+    wire [15:0] std_wrap_buf  = (sp_mode_active ? sp_dma_addr : {reg_mem_h, reg_mem_l}) + {7'd0, a2_ram_addr};
+
+    always @(*) begin
+        if (dma_state >= ST_SP_HDR_PRE) begin
+            DMA_BANK    = sp_dma_bank;
+            DMA_ADDR    = sp_dma_addr;
+            DMA_BANK_EN = 1'b1;
+        end else if (sp_mode_active) begin
+            DMA_BANK    = sp_ext ? sp_linear_buf[23:16] : 8'h00;
+            DMA_ADDR    = sp_ext ? sp_linear_buf[15:0]  : std_wrap_buf;
+            DMA_BANK_EN = 1'b1;
+        end else begin
+            DMA_BANK    = 8'h00;
+            DMA_ADDR    = std_wrap_buf;
+            DMA_BANK_EN = 1'b0;
+        end
+    end
+
+    // Combinational data output path
+    always @(*) begin
+        if (DMA && DMA_WE) begin
+            D_OUT = (dma_state == ST_SP_RESP) ? sp_resp_byte : sector_dout;
+        end else if (DEVICE_SELECT && RD) begin
+            case (A[3:0])
+                4'h0: D_OUT = prodos_exec_err;
+                4'h1: D_OUT = reg_status;
+                4'h2: D_OUT = reg_command;
+                4'h3: D_OUT = reg_unit;
+                4'h4: D_OUT = reg_mem_l;
+                4'h5: D_OUT = reg_mem_h;
+                4'h6: D_OUT = reg_block_l;
+                4'h7: D_OUT = reg_block_h;
+                4'h9: D_OUT = prodos_blocks[7:0];
+                4'hA: D_OUT = prodos_blocks[15:8];
+                4'hB: D_OUT = sp_ret_l;
+                4'hC: D_OUT = sp_ret_h;
+                4'hD: D_OUT = sp_cnt[7:0];
+                4'hE: D_OUT = sp_cnt[15:8];
+                4'hF: D_OUT = sp_err;
+                default: D_OUT = 8'hFF;
+            endcase
+        end else if (IO_SELECT && RD) begin
+            D_OUT = any_unit_mounted ? rom_dout : 8'hFF;
+        end else begin
+            D_OUT = 8'hFF;
+        end
+    end
+
+    wire a2_ram_we = (dma_state == ST_WR_A2);
+
+    // Unified synchronous control & DMA engine
+    always @(posedge CLK_14M) begin
+        if (RESET) begin
+            dma_state      <= ST_IDLE;
+            dma_unit       <= 2'd0;
+            a2_ram_addr    <= 9'd0;
+            sd_rd          <= 4'b0000;
+            sd_wr          <= 4'b0000;
+            DMA            <= 1'b0;
+            DMA_WE         <= 1'b0;
+            sp_mode_active <= 1'b0;
+            sp_dma_bank    <= 8'h00;
+            sp_dma_addr    <= 16'h0000;
+            sp_idx         <= 5'd0;
+            sp_resp_len    <= 5'd0;
+            sp_cmd         <= 8'h00;
+            sp_parm_ptr    <= 16'h0000;
+            sp_parm_bank   <= 8'h00;
+            sp_unit        <= 8'h00;
+            sp_buf_ptr     <= 16'h0000;
+            sp_buf_bank    <= 8'h00;
+            sp_code        <= 8'h00;
+            sp_ret_l       <= 8'h00;
+            sp_ret_h       <= 8'h00;
+            sp_cnt         <= 16'h0000;
+            sp_err         <= 8'h00;
+            reg_status     <= 8'h00;
+            reg_command    <= 8'h00;
+            reg_unit       <= 8'h00;
+            reg_mem_l      <= 8'h00;
+            reg_mem_h      <= 8'h00;
+            reg_block_l    <= 8'h00;
+            reg_block_h    <= 8'h00;
+            reg_block_2    <= 8'h00;
+            reg_block_3    <= 8'h00;
+        end else begin
+            case (dma_state)
+                ST_IDLE: begin
+                    if (phi0 && DEVICE_SELECT) begin
+                        if (RD) begin
+                            if (A[3:0] == 4'h0) begin
+                                if (prodos_exec_err == ERR_OK) begin
+                                    if (reg_command == PRODOS_COMMAND_READ) begin
+                                        dma_unit       <= prodos_unit;
+                                        sp_mode_active <= 1'b0;
+                                        a2_ram_addr    <= 9'd0;
+                                        DMA            <= 1'b1;
+                                        DMA_WE         <= 1'b0;
+                                        sd_rd[prodos_unit] <= 1'b1;
+                                        reg_status     <= 8'h80;
+                                        dma_state      <= ST_RD_ACK;
+                                    end else if (reg_command == PRODOS_COMMAND_WRITE) begin
+                                        dma_unit       <= prodos_unit;
+                                        sp_mode_active <= 1'b0;
+                                        a2_ram_addr    <= 9'd0;
+                                        DMA            <= 1'b1;
+                                        DMA_WE         <= 1'b0;
+                                        reg_status     <= 8'h80;
+                                        dma_state      <= ST_WR_PRE;
                                     end else begin
-                                        reg_status <= 8'h00;
+                                        reg_status     <= 8'h00;
+                                    end
+                                end else begin
+                                    reg_status <= 8'h01;
+                                end
+                            end
+                        end else begin
+                            // CPU write to $C0F0-$C0FF
+                            case (A[3:0])
+                                4'h1: ; // status is read-only (ignore RMW writes)
+                                4'h2: begin
+                                    reg_command <= D_IN;
+                                    reg_block_2 <= 8'h00;
+                                    reg_block_3 <= 8'h00;
+                                    reg_status  <= (D_IN == PRODOS_COMMAND_READ || D_IN == PRODOS_COMMAND_WRITE) ? 8'h80 : 8'h00;
+                                end
+                                4'h3: reg_unit    <= D_IN;
+                                4'h4: reg_mem_l   <= D_IN;
+                                4'h5: reg_mem_h   <= D_IN;
+                                4'h6: reg_block_l <= D_IN;
+                                4'h7: reg_block_h <= D_IN;
+                                4'hB: reg_block_2 <= D_IN;
+                                4'hC: reg_block_3 <= D_IN;
+                                4'hF: begin
+                                    // Trigger Hardware SmartPort DMA Engine
+                                    sp_mode_active <= 1'b1;
+                                    sp_dma_bank    <= reg_unit;
+                                    sp_dma_addr    <= {reg_mem_h, reg_mem_l} + 16'd1;
+                                    sp_idx         <= 5'd0;
+                                    sp_cnt         <= 16'h0000;
+                                    sp_err         <= ERR_OK;
+                                    reg_status     <= 8'h80;
+                                    DMA            <= 1'b1;
+                                    DMA_WE         <= 1'b0;
+                                    dma_state      <= ST_SP_HDR_PRE;
+                                end
+                                default: ;
+                            endcase
+                        end
+                    end
+                end
+
+                // --- Sector Read: HPS -> sector_ram -> Apple IIgs RAM ---
+                ST_RD_ACK: begin
+                    if (sd_ack[dma_unit]) begin
+                        sd_rd[dma_unit] <= 1'b0;
+                        a2_ram_addr     <= 9'd0;
+                        dma_state       <= ST_RD_HPS;
+                    end
+                end
+                ST_RD_HPS: begin
+                    if (!sd_ack[dma_unit] && phi0) begin
+                        a2_ram_addr <= 9'd0;
+                        DMA_WE      <= 1'b1;
+                        dma_state   <= ST_RD_A2;
+                    end
+                end
+                ST_RD_A2: begin
+                    if (phi0) begin
+                        a2_ram_addr <= a2_ram_addr + 9'd1;
+                        if (a2_ram_addr == 9'd511) begin
+                            DMA            <= 1'b0;
+                            DMA_WE         <= 1'b0;
+                            sp_mode_active <= 1'b0;
+                            reg_status     <= 8'h00;
+                            dma_state      <= ST_IDLE;
+                        end
+                    end
+                end
+
+                // --- Sector Write: Apple IIgs RAM -> sector_ram -> HPS ---
+                ST_WR_PRE: begin
+                    if (phi0) begin
+                        a2_ram_addr <= 9'd0;
+                        dma_state   <= ST_WR_A2;
+                    end
+                end
+                ST_WR_A2: begin
+                    if (phi0) begin
+                        a2_ram_addr <= a2_ram_addr + 9'd1;
+                        if (a2_ram_addr == 9'd511) begin
+                            sd_wr[dma_unit] <= 1'b1;
+                            dma_state       <= ST_WR_ACK;
+                        end
+                    end
+                end
+                ST_WR_ACK: begin
+                    if (sd_ack[dma_unit]) begin
+                        sd_wr[dma_unit] <= 1'b0;
+                        dma_state       <= ST_WR_HPS;
+                    end
+                end
+                ST_WR_HPS: begin
+                    if (!sd_ack[dma_unit] && phi0) begin
+                        DMA            <= 1'b0;
+                        sp_mode_active <= 1'b0;
+                        reg_status     <= 8'h00;
+                        dma_state      <= ST_IDLE;
+                    end
+                end
+
+                // --- SmartPort Inline Header Fetch (3 bytes Std, 5 bytes Ext) ---
+                ST_SP_HDR_PRE: begin
+                    if (phi0) dma_state <= ST_SP_HDR;
+                end
+                ST_SP_HDR: begin
+                    if (phi0) begin
+                        sp_dma_addr <= sp_dma_addr + 16'd1;
+                        sp_idx      <= sp_idx + 5'd1;
+                        case (sp_idx)
+                            5'd0: begin
+                                sp_cmd <= D_IN;
+                                {sp_ret_h, sp_ret_l} <= {reg_mem_h, reg_mem_l} + (D_IN[6] ? 16'd5 : 16'd3);
+                            end
+                            5'd1: sp_parm_ptr[7:0] <= D_IN;
+                            5'd2: begin
+                                sp_parm_ptr[15:8] <= D_IN;
+                                if (!sp_ext) begin
+                                    if (sp_cmd[7] || (sp_cmd_base > 6'd5)) begin
+                                        sp_err         <= ERR_BADCMD;
+                                        reg_status     <= 8'h01;
+                                        DMA            <= 1'b0;
+                                        sp_mode_active <= 1'b0;
+                                        dma_state      <= ST_IDLE;
+                                    end else begin
+                                        sp_parm_bank <= 8'h00;
+                                        sp_dma_bank  <= 8'h00;
+                                        sp_dma_addr  <= {D_IN, sp_parm_ptr[7:0]};
+                                        sp_idx       <= 5'd0;
+                                        dma_state    <= ST_SP_PARM_PRE;
                                     end
                                 end
-                            4'h1 : begin // ignore writes to status
-`ifdef DEBUG_HDD
-                                $display("HDD WR C0F1 IGNORED (status read-only)");
-`endif
                             end
-                            4'h3 :
-                                begin reg_unit <= D_IN; `ifdef DEBUG_HDD $display("HDD WR C0F3: unit <= %02h", D_IN); `endif end
-                            4'h4 :
-                                begin reg_mem_l <= D_IN; `ifdef DEBUG_HDD $display("HDD WR C0F4: memL <= %02h (mem=%04h)", D_IN, {reg_mem_h, D_IN}); `endif end
-                            4'h5 :
-                                begin reg_mem_h <= D_IN; `ifdef DEBUG_HDD $display("HDD WR C0F5: memH <= %02h (mem=%04h)", D_IN, {D_IN, reg_mem_l}); `endif end
-                            4'h6 :
-                                begin reg_block_l <= D_IN; `ifdef DEBUG_HDD $display("HDD WR C0F6: blkL <= %02h (blk=%04h)", D_IN, {reg_block_h, D_IN}); `endif end
-                            4'h7 :
-                                begin reg_block_h <= D_IN; `ifdef DEBUG_HDD $display("HDD WR C0F7: blkH <= %02h (blk=%04h)", D_IN, {D_IN, reg_block_l}); `endif end
-                            default :
-			    begin
-`ifdef DEBUG_HDD
-                                    $display("HDD DEFAULT WR A[%x] D_IN  %02h", A[3:0], D_IN);
-`endif
-				end
+                            5'd3: sp_parm_bank <= D_IN;
+                            5'd4: begin
+                                if (sp_cmd[7] || (sp_cmd_base > 6'd5)) begin
+                                    sp_err         <= ERR_BADCMD;
+                                    reg_status     <= 8'h01;
+                                    DMA            <= 1'b0;
+                                    sp_mode_active <= 1'b0;
+                                    dma_state      <= ST_IDLE;
+                                end else begin
+                                    sp_dma_bank <= sp_parm_bank;
+                                    sp_dma_addr <= sp_parm_ptr;
+                                    sp_idx      <= 5'd0;
+                                    dma_state   <= ST_SP_PARM_PRE;
+                                end
+                            end
+                            default: ;
                         endcase
+                    end
                 end
-                // RD/WR
-                else if (DEVICE_SELECT == 1'b0 & select_d == 1'b1)
-                begin
-			//$display("DEVICE_SELECT==0 select_d==1");
+
+                // --- SmartPort Parameter List Fetch ---
+                ST_SP_PARM_PRE: begin
+                    if (phi0) dma_state <= ST_SP_PARM;
                 end
-                // No extra latching required for ROM; D_OUT is driven in read path
-            end
+                ST_SP_PARM: begin
+                    if (phi0) begin
+                        if (sp_ext)
+                            {sp_dma_bank, sp_dma_addr} <= {sp_dma_bank, sp_dma_addr} + 24'd1;
+                        else
+                            sp_dma_addr <= sp_dma_addr + 16'd1;
+
+                        if (sp_idx == 5'd0 && D_IN != sp_expected_pcount) begin
+                            sp_err         <= ERR_BADPCNT;
+                            reg_status     <= 8'h01;
+                            DMA            <= 1'b0;
+                            sp_mode_active <= 1'b0;
+                            dma_state      <= ST_IDLE;
+                        end else begin
+                            if (!sp_ext) begin
+                                case (sp_idx)
+                                    5'd1: sp_unit         <= D_IN;
+                                    5'd2: begin sp_buf_ptr[7:0] <= D_IN; sp_buf_bank <= 8'h00; end
+                                    5'd3: sp_buf_ptr[15:8]<= D_IN;
+                                    5'd4: begin sp_code <= D_IN; reg_block_l <= D_IN; reg_block_3 <= 8'h00; end
+                                    5'd5: reg_block_h     <= D_IN;
+                                    5'd6: reg_block_2     <= D_IN;
+                                    default: ;
+                                endcase
+                            end else begin
+                                case (sp_idx)
+                                    5'd1: sp_unit         <= D_IN;
+                                    5'd2: sp_buf_ptr[7:0] <= D_IN;
+                                    5'd3: sp_buf_ptr[15:8]<= D_IN;
+                                    5'd4: sp_buf_bank    <= D_IN;
+                                    5'd6: begin sp_code <= D_IN; reg_block_l <= D_IN; end
+                                    5'd7: reg_block_h     <= D_IN;
+                                    5'd8: reg_block_2     <= D_IN;
+                                    5'd9: reg_block_3     <= D_IN;
+                                    default: ;
+                                endcase
+                            end
+
+                            if (sp_idx == sp_parm_last) begin
+                                dma_state <= ST_SP_EXEC;
+                            end else begin
+                                sp_idx <= sp_idx + 5'd1;
+                            end
+                        end
+                    end
+                end
+
+                // --- SmartPort Validate & Dispatch ---
+                ST_SP_EXEC: begin
+                    if (sp_unit == 8'h00) begin
+                        case (sp_cmd_base)
+                            6'd0: begin // STATUS on controller (unit 0)
+                                if (sp_code == 8'h00) begin
+                                    sp_dma_bank <= sp_buf_bank;
+                                    sp_dma_addr <= sp_buf_ptr;
+                                    sp_idx      <= 5'd0;
+                                    sp_resp_len <= 5'd8;
+                                    sp_cnt      <= 16'd8;
+                                    DMA_WE      <= 1'b1;
+                                    dma_state   <= ST_SP_RESP;
+                                end else begin
+                                    sp_err <= ERR_BADCTL; reg_status <= 8'h01;
+                                    DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                                end
+                            end
+                            6'd4: begin // CONTROL on unit 0
+                                if (sp_code == 8'h00) begin
+                                    sp_err <= ERR_OK; reg_status <= 8'h00;
+                                end else begin
+                                    sp_err <= ERR_BADCTL; reg_status <= 8'h01;
+                                end
+                                DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                            end
+                            6'd5: begin // INIT on unit 0
+                                sp_err <= ERR_OK; reg_status <= 8'h00;
+                                DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                            end
+                            default: begin // READ/WRITE/FORMAT invalid on unit 0
+                                sp_err <= ERR_BADUNIT; reg_status <= 8'h01;
+                                DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                            end
+                        endcase
+                    end else if (sp_unit > {5'd0, sp_num_devices}) begin
+                        sp_err <= PRODOS_STATUS_NO_DEVICE; reg_status <= 8'h01;
+                        DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                    end else begin
+                        case (sp_cmd_base)
+                            6'd0: begin // STATUS on unit 1..N
+                                if (sp_code == 8'h00) begin
+                                    sp_dma_bank <= sp_buf_bank;
+                                    sp_dma_addr <= sp_buf_ptr;
+                                    sp_idx      <= 5'd0;
+                                    sp_resp_len <= sp_ext ? 5'd5 : 5'd4;
+                                    sp_cnt      <= sp_ext ? 16'd5 : 16'd4;
+                                    DMA_WE      <= 1'b1;
+                                    dma_state   <= ST_SP_RESP;
+                                end else if (sp_code == 8'h03) begin
+                                    sp_dma_bank <= sp_buf_bank;
+                                    sp_dma_addr <= sp_buf_ptr;
+                                    sp_idx      <= 5'd0;
+                                    sp_resp_len <= sp_ext ? 5'd26 : 5'd25;
+                                    sp_cnt      <= sp_ext ? 16'd26 : 16'd25;
+                                    DMA_WE      <= 1'b1;
+                                    dma_state   <= ST_SP_RESP;
+                                end else begin
+                                    sp_err <= ERR_BADCTL; reg_status <= 8'h01;
+                                    DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                                end
+                            end
+                            6'd1: begin // READ_BLOCK
+                                if (!sp_u_mounted) begin
+                                    sp_err <= ERR_OFFLINE; reg_status <= 8'h01;
+                                    DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                                end else if (sector >= hdd_blocks[sp_u]) begin
+                                    sp_err <= ERR_BADBLOCK; reg_status <= 8'h01;
+                                    DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                                end else begin
+                                    dma_unit       <= sp_u;
+                                    sp_dma_bank    <= sp_buf_bank;
+                                    sp_dma_addr    <= sp_buf_ptr;
+                                    a2_ram_addr    <= 9'd0;
+                                    sp_cnt         <= 16'h0200;
+                                    sd_rd[sp_u]    <= 1'b1;
+                                    dma_state      <= ST_RD_ACK;
+                                end
+                            end
+                            6'd2: begin // WRITE_BLOCK
+                                if (!sp_u_mounted) begin
+                                    sp_err <= ERR_OFFLINE; reg_status <= 8'h01;
+                                    DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                                end else if (sp_u_protect) begin
+                                    sp_err <= PRODOS_STATUS_PROTECT; reg_status <= 8'h01;
+                                    DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                                end else if (sector >= hdd_blocks[sp_u]) begin
+                                    sp_err <= ERR_BADBLOCK; reg_status <= 8'h01;
+                                    DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                                end else begin
+                                    dma_unit       <= sp_u;
+                                    sp_dma_bank    <= sp_buf_bank;
+                                    sp_dma_addr    <= sp_buf_ptr;
+                                    a2_ram_addr    <= 9'd0;
+                                    sp_cnt         <= 16'h0200;
+                                    dma_state      <= ST_WR_PRE;
+                                end
+                            end
+                            6'd3: begin // FORMAT
+                                if (!sp_u_mounted) begin
+                                    sp_err <= ERR_OFFLINE; reg_status <= 8'h01;
+                                end else if (sp_u_protect) begin
+                                    sp_err <= PRODOS_STATUS_PROTECT; reg_status <= 8'h01;
+                                end else begin
+                                    sp_err <= ERR_OK; reg_status <= 8'h00;
+                                end
+                                DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                            end
+                            6'd4: begin // CONTROL
+                                if (sp_code == 8'h00) begin
+                                    sp_err <= ERR_OK; reg_status <= 8'h00;
+                                end else begin
+                                    sp_err <= ERR_BADCTL; reg_status <= 8'h01;
+                                end
+                                DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                            end
+                            6'd5: begin // INIT
+                                sp_err <= ERR_OK; reg_status <= 8'h00;
+                                DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                            end
+                            default: begin
+                                sp_err <= ERR_BADCMD; reg_status <= 8'h01;
+                                DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
+                            end
+                        endcase
+                    end
+                end
+
+                // --- SmartPort STATUS / DIB DMA Write ---
+                ST_SP_RESP: begin
+                    if (phi0) begin
+                        if ((sp_idx + 5'd1) == sp_resp_len) begin
+                            DMA            <= 1'b0;
+                            DMA_WE         <= 1'b0;
+                            sp_mode_active <= 1'b0;
+                            reg_status     <= 8'h00;
+                            dma_state      <= ST_IDLE;
+                        end else begin
+                            sp_idx <= sp_idx + 5'd1;
+                            if (sp_ext)
+                                {sp_dma_bank, sp_dma_addr} <= {sp_dma_bank, sp_dma_addr} + 24'd1;
+                            else
+                                sp_dma_addr <= sp_dma_addr + 16'd1;
+                        end
+                    end
+                end
+
+                default: begin
+                    dma_state      <= ST_IDLE;
+                    DMA            <= 1'b0;
+                    DMA_WE         <= 1'b0;
+                    sp_mode_active <= 1'b0;
+                end
+            endcase
         end
-end
     end
-    // DEVICE_SELECT/IO_SELECT
-    // RESET
-    // cpu_interface
+
 /* verilator lint_off PINMISSING */
 `ifdef VERILATOR
-dpram #(.widthad_a(9),.prefix("hdd"),.p(" a")) sector_ram
+    dpram #(.widthad_a(9),.prefix("hdd"),.p(" a")) sector_ram
 `else
-bram #(.widthad_a(9)) sector_ram
+    bram #(.widthad_a(9)) sector_ram
 `endif
-(
-        // Port A: DMA
+    (
         .clock_a(CLK_14M),
         .wren_a(ram_we),
         .address_a(hps_ram_addr),
         .data_a(ram_di),
         .q_a(sector_dma_q),
-        // Port B: CPU NEXT BYTE (read-only)
         .clock_b(CLK_14M),
         .wren_b(a2_ram_we & phi0),
         .address_b(a2_ram_addr),
         .data_b(D_IN),
         .q_b(sector_dout),
-        // Enables (keep Port A always enabled; Port B read always enabled)
 `ifdef VERILATOR
         .byteena_a(1'b1),
         .byteena_b(1'b1),
@@ -481,21 +762,17 @@ bram #(.widthad_a(9)) sector_ram
         .enable_a(1'b1),
         .enable_b(1'b1)
 `endif
-);
+    );
 /* verilator lint_on PINMISSING */
 
-    // Registered DMA readback
     always @(posedge CLK_14M) begin
         ram_do <= sector_dma_q;
-`ifdef DEBUG_HDD
-        if (ram_we) $display("HDD DMA WRITE: sector_buf[%03h] <= %02h", hps_ram_addr, ram_di);
-`endif
     end
 
-   rom #(8,8,"rtl/roms/hdd.hex") hddrom (
-           .clock(CLK_14M),
-           .ce(1'b1),
-           .address(A[7:0]),
-           .q(rom_dout)
-   );
+    rom #(8,8,"rtl/roms/hdd.hex") hddrom (
+        .clock(CLK_14M),
+        .ce(1'b1),
+        .address(A[7:0]),
+        .q(rom_dout)
+    );
 endmodule

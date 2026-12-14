@@ -181,18 +181,18 @@ module iigs
    input [7:0]        paddle_3,
 
  
-   // HDD control (supports 2 units - ProDOS limit)
-  output [15:0] HDD_SECTOR,
-  output [1:0]  HDD_READ,
-  output [1:0]  HDD_WRITE,
-  input [1:0]   HDD_MOUNTED,
+   // HDD control (supports 4 SmartPort / Extended SmartPort units + 32-bit LBA)
+  output [31:0] HDD_SECTOR,
+  output [3:0]  HDD_READ,
+  output [3:0]  HDD_WRITE,
+  input  [3:0]  HDD_MOUNTED,
   input         img_readonly,
-  input [63:0]  img_size,
-  input [8:0]   HDD_RAM_ADDR,
-  input [7:0]   HDD_RAM_DI,
+  input  [63:0] img_size,
+  input  [8:0]  HDD_RAM_ADDR,
+  input  [7:0]  HDD_RAM_DI,
   output [7:0]  HDD_RAM_DO,
   input         HDD_RAM_WE,
-  input [1:0]   HDD_ACK,
+  input  [3:0]  HDD_ACK,
 
    // --- WOZ bit interface for 3.5" drive 1 ---
    output [7:0]       WOZ_TRACK3,           // Track number being read
@@ -381,6 +381,8 @@ module iigs
   logic [23:0]        addr_bus /* verilator public_flat */;
   logic [23:0]        fastram_addr_bus;
   logic [15:0]        hdd_dma_addr;
+  logic [7:0]         hdd_dma_bank;
+  logic               hdd_dma_bank_en;
   logic               cpu_vpa, cpu_vpb;
   logic               cpu_vda, cpu_mlb;
   logic               cpu_we_n;
@@ -503,7 +505,7 @@ module iigs
 
   assign we = hdd_dma ? hdd_dma_we : ~cpu_we_n;
   assign valid = hdd_dma | cpu_vpa | cpu_vda;
-  wire   io_valid = IO & valid;
+  wire   io_valid = IO & valid & ~hdd_dma;
   
   // φ2 is a clock ENABLE, not a clock - always use CLK_14M as clock
 
@@ -536,8 +538,9 @@ module iigs
     addr_bef[7:0] == 8'h45    // $C045 - Mouse Y (alternate)
   );
 
-  // Use combinational logic
-  assign { bank_bef, addr_bef } = hdd_dma ? {DMAREG, hdd_dma_addr} : cpu_addr;
+  // Use combinational logic (SmartPort/Extended SmartPort supplies explicit 24-bit bank; ProDOS uses DMAREG)
+  wire [7:0] active_hdd_dma_bank = hdd_dma_bank_en ? hdd_dma_bank : DMAREG;
+  assign { bank_bef, addr_bef } = hdd_dma ? {active_hdd_dma_bank, hdd_dma_addr} : cpu_addr;
   
 `ifdef DEBUG_BANK
   // Debug: Track bank changes to detect potential timing issues
@@ -1795,12 +1798,12 @@ always @(*)
 begin
    device_select=8'h0;
    io_select=8'h0;
-   if ((bank == 8'h0 || bank == 8'h1 || bank == 8'he0 || bank == 8'he1) && addr >= 'hc090 && addr < 'hc100 && ~is_internal_io && ~inhibit_cxxx)
+   if (~hdd_dma && valid && (bank == 8'h0 || bank == 8'h1 || bank == 8'he0 || bank == 8'he1) && addr >= 'hc090 && addr < 'hc100 && ~is_internal_io && ~inhibit_cxxx)
    begin
 //	   $display("device_select addr[10:8] %x %x ISINTERNAL? ",addr[6:4],din);
           device_select[addr[6:4]]=1'b1;
   end
-   if ((bank == 8'h0 || bank == 8'h1 || bank == 8'he0 || bank == 8'he1) && addr >= 'hc100 && addr < 'hc800 && ~is_internal && ~CXROM && ~inhibit_cxxx)
+   if (~hdd_dma && valid && (bank == 8'h0 || bank == 8'h1 || bank == 8'he0 || bank == 8'he1) && addr >= 'hc100 && addr < 'hc800 && ~is_internal && ~CXROM && ~inhibit_cxxx)
    begin
 //	   $display("io_select addr[10:8] %x din %x HDD_DO %x fastclk %x addr %x RD %x",addr[10:8],din,HDD_DO,fast_clk,addr,we);
           io_select[addr[10:8]]=1'b1;
@@ -2630,14 +2633,12 @@ wire ready_out;
         .DDRAM_WE(uth_ddr_we)
     );
 
-    // Legacy slot-7 HDD (supports 4 units)
+    // Slot-7 ProDOS + SmartPort + Extended SmartPort HDD (supports 4 units, 32-bit LBA)
     hdd hdd(
         .CLK_14M(CLK_14M),
         .phi0(phi2 & ~mem_stall),    // Gate on CPU clock (ph2_en), held during memory-path stalls: the DMA engine does not honor CPU RDY, and its fast-RAM reads go through the same (possibly missing) cache path
         .IO_SELECT(io_select[7]),
         .DEVICE_SELECT(device_select[7]),
-        //.IO_SELECT(1'b0),
-        //.DEVICE_SELECT(1'b0),
         .RESET(reset),
         .A(addr),
         .RD(~we),
@@ -2645,6 +2646,8 @@ wire ready_out;
         .D_OUT(HDD_DO),
         .DMA(hdd_dma),
         .DMA_ADDR(hdd_dma_addr),
+        .DMA_BANK(hdd_dma_bank),
+        .DMA_BANK_EN(hdd_dma_bank_en),
         .DMA_WE(hdd_dma_we),
         .sector(HDD_SECTOR),
         .sd_rd(HDD_READ),

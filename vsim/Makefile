@@ -208,6 +208,12 @@ periphtest:
 	(cd obj_dir_periph; make -f Vperiph_top.mk)
 	./obj_dir_periph/Vperiph_tb
 
+# Standalone Slot 7 ProDOS + SmartPort + Extended SmartPort HDD unit test.
+hddtest:
+	$V -cc --exe --top-module hdd --Mdir ./obj_dir_hdd -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" ../rtl/dpram.sv ../rtl/rom.v ../rtl/hdd.v hdd_tb.cpp -o Vhdd_tb
+	(cd obj_dir_hdd; make -f Vhdd.mk)
+	./obj_dir_hdd/Vhdd_tb
+
 # Standalone Z8530 SCC hardware accuracy unit test.
 scctest:
 	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl --top-module scc_top --Mdir ./obj_dir_scc8530 -CFLAGS "-O2" \
@@ -229,4 +235,4 @@ ssctest:
 
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_audio obj_dir_cpu obj_dir_vgc obj_dir_periph
+	rm -rf obj_dir_mmu obj_dir_audio obj_dir_cpu obj_dir_vgc obj_dir_periph obj_dir_hdd

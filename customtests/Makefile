@@ -93,6 +93,7 @@ TESTS = \
     adb_device_enum:ADB_DEVICE_ENUM.S:ADBENUM.SYSTEM \
     adb_rom_checksum:ADB_ROM_CHECKSUM.S:ADBROMCK.SYSTEM \
     floppy_rw_test:FLOPPY_RW_TEST.S:FLPTEST.SYSTEM \
+    smartport_test:SMARTPORT_TEST.S:SPTEST.SYSTEM \
     modem_test:MODEM_TEST.S:MDMTEST.SYSTEM \
     ssc_test:SSC_TEST.S:SSCTEST.SYSTEM \
     time:TIME.S:TIME.SYSTEM \
