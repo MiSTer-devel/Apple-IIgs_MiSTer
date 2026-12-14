@@ -812,11 +812,40 @@ module scc
 			 (rx_queue_pos_b > 0)  /* Rx Available - based on FIFO not empty */
 			 };
 
+	// Latched RX error flags for RR1 (cleared by WR0 Error Reset cmd 3'b110 or channel reset).
+	// Note: rxuart clears o_parity_err/o_frame_err on the same posedge it asserts o_wr, so sample 1-clk delayed too.
+	reg rx_parity_err_lat_a, rx_frame_err_lat_a;
+	reg rx_parity_err_lat_b, rx_frame_err_lat_b;
+	reg parity_err_a_d, frame_err_a_d, parity_err_b_d, frame_err_b_d;
+	wire do_errreset_a = wreg_a & (rindex_latch == 0) & (wdata[5:3] == 3'b110);
+	wire do_errreset_b = wreg_b & (rindex_latch == 0) & (wdata[5:3] == 3'b110);
+
+	always @(posedge clk) begin
+		parity_err_a_d <= parity_err_a;
+		frame_err_a_d  <= frame_err_a;
+		parity_err_b_d <= parity_err_b;
+		frame_err_b_d  <= frame_err_b;
+		if (reset || reset_a || do_errreset_a) begin
+			rx_parity_err_lat_a <= 1'b0;
+			rx_frame_err_lat_a  <= 1'b0;
+		end else if (rx_wr_a) begin
+			if (parity_err_a | parity_err_a_d) rx_parity_err_lat_a <= 1'b1;
+			if (frame_err_a  | frame_err_a_d)  rx_frame_err_lat_a  <= 1'b1;
+		end
+		if (reset || reset_b || do_errreset_b) begin
+			rx_parity_err_lat_b <= 1'b0;
+			rx_frame_err_lat_b  <= 1'b0;
+		end else if (rx_wr_b) begin
+			if (parity_err_b | parity_err_b_d) rx_parity_err_lat_b <= 1'b1;
+			if (frame_err_b  | frame_err_b_d)  rx_frame_err_lat_b  <= 1'b1;
+		end
+	end
+
 	/* RR1 */
 	assign rr1_a = { 1'b0, /* End of frame */
-			 1'b0,//frame_err_a, /* CRC/Framing error */
-			 1'b0, /* Rx Overrun error */
-			 1'b0,//parity_err_a, /* Parity error */
+			 rx_frame_err_lat_a,  /* CRC/Framing error */
+			 1'b0,                /* Rx Overrun error */
+			 rx_parity_err_lat_a, /* Parity error */
 			 1'b0, /* Residue code 2 (bit 3) - 0 in async mode */
 			 1'b0, /* Residue code 1 (bit 2) - 0 in async mode */
 			 1'b0, /* Residue code 0 (bit 1) - 0 in async mode */
@@ -824,22 +853,23 @@ module scc
 			 };
 
 assign rr1_b = { 1'b0, /* End of frame */
-            1'b0, /* CRC/Framing error */
-            1'b0, /* Rx Overrun error */
-            1'b0, /* Parity error */
+            rx_frame_err_lat_b,  /* CRC/Framing error */
+            1'b0,                /* Rx Overrun error */
+            rx_parity_err_lat_b, /* Parity error */
             1'b0, /* Residue code 2 (bit 3) - 0 in async mode */
             1'b0, /* Residue code 1 (bit 2) - 0 in async mode */
             1'b0, /* Residue code 0 (bit 1) - 0 in async mode */
             ~tx_busy_b  /* All sent */
             };
 	
-    /* RR2 (Chan B only, A is just WR2)
-     * In Vector Includes Status mode (WR9.VIS=1), place status code into bits 6:4.
-     * Our tests mask &0x70 and expect 0x10 for TX pending (100b).
+    /* RR2 (Chan B returns status-modified vector; Chan A returns unmodified WR2).
+     * Z8530 spec:
+     *   WR9[4] (SH/SL) == 0 (Status Low):  bits [3:1] <= {V3, V2, V1}
+     *   WR9[4] (SH/SL) == 1 (Status High): bits [6:4] <= {V1, V2, V3} (bit-reversed!)
      */
     assign rr2_b = wr9[4]
-                   ? { wr2[7], rr2_vec_stat[2:0], wr2[3:0] }
-                   : wr2;
+                   ? { wr2[7], rr2_vec_stat[0], rr2_vec_stat[1], rr2_vec_stat[2], wr2[3:0] }
+                   : { wr2[7:4], rr2_vec_stat[2:0], wr2[0] };
 	
 
 	/* RR3 (Chan A only) */
@@ -1358,16 +1388,19 @@ end
 //wr_3_a
 //wr_3_b
 // bit 
-wire parity_ena_a= wr4_a[0];
-wire parity_even_a= wr4_a[1];
-reg [1:0] stop_bits_a= 2'b00;
-reg [1:0] bit_per_char_a = 2'b00;
+wire parity_ena_a   = wr4_a[0];
+wire parity_even_a  = wr4_a[1];
+wire tx_dblstop_a   = (wr4_a[3:2] == 2'b11);
+// Z8530 word width: 00=5b, 01=7b, 10=6b, 11=8b -> wbuart: 11=5b, 01=7b, 10=6b, 00=8b = {~z[0], ~z[1]}
+wire [1:0] rx_bpc_a = {~wr3_a[6], ~wr3_a[7]};
+wire [1:0] tx_bpc_a = {~wr5_a[5], ~wr5_a[6]};
 
-// Channel B parity and bit size configuration (from WR4_B)
-wire parity_ena_b= wr4_b[0];
-wire parity_even_b= wr4_b[1];
-reg [1:0] stop_bits_b= 2'b00;
-reg [1:0] bit_per_char_b = 2'b00;
+// Channel B parity, stop-bit, and character width configuration
+wire parity_ena_b   = wr4_b[0];
+wire parity_even_b  = wr4_b[1];
+wire tx_dblstop_b   = (wr4_b[3:2] == 2'b11);
+wire [1:0] rx_bpc_b = {~wr3_b[6], ~wr3_b[7]};
+wire [1:0] tx_bpc_b = {~wr5_b[5], ~wr5_b[6]};
 /*
 76543210
 data>>2 & 3
@@ -1505,9 +1538,9 @@ wire sim_ext_loop_fast = 1'b0;
 reg [23:0] baud_divid_speed_a = 24'd1492;
 wire tx_busy_a;
 wire rx_wr_a;
-wire [30:0] uart_setup_rx_a = { 1'b0, bit_per_char_a, 1'b0, parity_ena_a, 1'b0, parity_even_a, baud_divid_speed_a  } ;
-// Bit 30=1 disables hardware flow control (since we tie CTS to constant)
-wire [30:0] uart_setup_tx_a = { 1'b1, bit_per_char_a, 1'b0, parity_ena_a, 1'b0, parity_even_a, baud_divid_speed_a  } ;
+wire [30:0] uart_setup_rx_a = { 1'b0, rx_bpc_a, 1'b0,         parity_ena_a, 1'b0,  parity_even_a, baud_divid_speed_a };
+// Bit 30=1 disables hardware flow control; note txuart i_setup[24] is parity_odd (~parity_even)!
+wire [30:0] uart_setup_tx_a = { 1'b1, tx_bpc_a, tx_dblstop_a, parity_ena_a, 1'b0, ~parity_even_a, baud_divid_speed_a };
 //wire [30:0] uart_setup_rx_a = { 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, baud_divid_speed_a  } ;
 //wire [30:0] uart_setup_tx_a = { 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, baud_divid_speed_a  } ;
 
@@ -1545,9 +1578,9 @@ end
 reg [23:0] baud_divid_speed_b = 24'd1492;
 wire tx_busy_b;
 wire rx_wr_b;
-wire [30:0] uart_setup_rx_b = { 1'b0, bit_per_char_b, 1'b0, parity_ena_b, 1'b0, parity_even_b, baud_divid_speed_b  } ;
-// Bit 30=1 disables hardware flow control (since we tie CTS to constant)
-wire [30:0] uart_setup_tx_b = { 1'b1, bit_per_char_b, 1'b0, parity_ena_b, 1'b0, parity_even_b, baud_divid_speed_b  } ;
+wire [30:0] uart_setup_rx_b = { 1'b0, rx_bpc_b, 1'b0,         parity_ena_b, 1'b0,  parity_even_b, baud_divid_speed_b };
+// Bit 30=1 disables hardware flow control; note txuart i_setup[24] is parity_odd (~parity_even)!
+wire [30:0] uart_setup_tx_b = { 1'b1, tx_bpc_b, tx_dblstop_b, parity_ena_b, 1'b0, ~parity_even_b, baud_divid_speed_b };
 
 wire auto_echo_b = wr14_b[3];
 wire tx_internal_b;  // Internal TX signal
@@ -1742,8 +1775,16 @@ rxuart rxuart_a (
 	.o_frame_err(frame_err_a),
 	.o_ck_uart()
 	);
-// TX UART reset signal - combines channel reset with config register writes
-wire txuart_reset_a = (reset_a|reset_hw) | (cen && wreg_a && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14));
+// Delay config-triggered TXUART reset by 2 clocks so wr4/wr5 and baud_divid_speed
+// have updated before txuart samples i_setup on reset release.
+reg [1:0] tx_cfg_rst_a = 2'b00;
+always @(posedge clk) begin
+	if (reset_a | reset_hw)
+		tx_cfg_rst_a <= 2'b00;
+	else
+		tx_cfg_rst_a <= {tx_cfg_rst_a[0], (cen && wreg_a && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))};
+end
+wire txuart_reset_a = (reset_a|reset_hw) | tx_cfg_rst_a[1];
 
 always @(posedge clk)
 if (cen && wreg_a && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))
@@ -1782,7 +1823,14 @@ rxuart rxuart_b (
 	.o_ck_uart()
 	);
 
-wire txuart_reset_b = (reset_b|reset_hw) | (cen && wreg_b && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14));
+reg [1:0] tx_cfg_rst_b = 2'b00;
+always @(posedge clk) begin
+	if (reset_b | reset_hw)
+		tx_cfg_rst_b <= 2'b00;
+	else
+		tx_cfg_rst_b <= {tx_cfg_rst_b[0], (cen && wreg_b && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))};
+end
+wire txuart_reset_b = (reset_b|reset_hw) | tx_cfg_rst_b[1];
 
 always @(posedge clk)
 if (cen && wreg_b && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))
