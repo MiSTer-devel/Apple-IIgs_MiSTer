@@ -68,11 +68,17 @@ module emu (
         // Sim-only (--twgs): OSD Accelerator > Card = TransWarp GS instead of ZipGS
         input twgs_card,
 
-        // Sim-only serial tap (--serial-port / --serial-out): OSD Serial Port
-        // selector (0=Modem/ch B, 1=Printer/ch A) and the resulting MiSTer UART
-        // TX pin, decoded to a file by sim_main.cpp
+        // Sim-only serial tap (--serial-port / --serial-out) + Virtual USRobotics HST Modem (--modem):
         input serial_port_printer,
         output uart_txd,
+        input  uart_rxd,
+        output uart_rts,
+        input  uart_cts,
+        output uart_dtr,
+        input  uart_dsr,
+        input  modem_enable,
+        input  modem_listen_enable,
+        input  modem_auto_answer,
 
         // Sim-only Uthernet II: card slot (0 = off) and its DDR3 port, served
         // by sim_main.cpp from a 64 KB window shared with the W5100 model
@@ -146,10 +152,11 @@ wire UART_RTS;
 wire UART_TXD;
 wire UART_DTR;
 assign uart_txd = UART_TXD;
-// UART inputs: RXD idle (mark=1), CTS asserted (clear to send=0), DSR asserted (0)
-wire UART_RXD = 1'b1;
-wire UART_CTS = 1'b0;
-wire UART_DSR = 1'b0;
+assign uart_rts = UART_RTS;
+assign uart_dtr = UART_DTR;
+wire UART_RXD = modem_enable ? uart_rxd : 1'b1;
+wire UART_CTS = modem_enable ? uart_cts : 1'b0;
+wire UART_DSR = modem_enable ? uart_dsr : 1'b1;
 wire [23:0] addr_bus;
 wire [1:0] rom_bankaddr;
 wire [7:0] fastram_dout;
@@ -459,7 +466,11 @@ iigs  iigs(
         .UART_CTS(UART_CTS),
         .UART_DTR(UART_DTR),
         .UART_DSR(UART_DSR),
-        .hps_uart_mode(8'd0),
+        .modem_enable(modem_enable),
+        .modem_listen_enable(modem_listen_enable),
+        .modem_auto_answer(modem_auto_answer),
+        .hps_uart_mode(modem_enable ? 8'd4 : 8'd0),
+        .hps_uart_speed(32'd115200),
 
         .uth_slot(uth_slot),
         .uth_ddr_busy(1'b0),

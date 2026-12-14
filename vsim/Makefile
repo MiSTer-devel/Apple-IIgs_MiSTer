@@ -141,6 +141,7 @@ V_SRC = \
 	$(RTL)/uart/txuart.v \
 	$(RTL)/scc8530.v \
 	$(RTL)/scc_iigs_wrapper.v \
+	$(RTL)/hayes_modem.sv \
 	$(RTL)/mmu.sv \
 	$(RTL)/zipgs_regs.sv \
 	$(RTL)/twgs_regs.sv \
@@ -156,7 +157,7 @@ V_SRC = \
 
 C_SRC = \
 	sim_main.cpp  \
-	sim/sim_bus.cpp sim/sim_blkdevice.cpp sim/sim_clock.cpp sim/sim_console.cpp sim/sim_video.cpp sim/sim_console.cpp sim/sim_input.cpp  sim/sim_audio.cpp sim/iigs_fmt.cpp sim/sim_uthernet2.cpp sim/iigs_uthernet2_model.cpp \
+	sim/sim_bus.cpp sim/sim_blkdevice.cpp sim/sim_clock.cpp sim/sim_console.cpp sim/sim_video.cpp sim/sim_console.cpp sim/sim_input.cpp  sim/sim_audio.cpp sim/iigs_fmt.cpp sim/sim_uthernet2.cpp sim/iigs_uthernet2_model.cpp sim/sim_modem.cpp \
 	sim/imgui/imgui_impl_sdl.cpp sim/imgui/imgui_impl_opengl2.cpp sim/imgui/imgui_draw.cpp sim/imgui/imgui_widgets.cpp sim/imgui/imgui_tables.cpp sim/imgui/imgui.cpp sim/imgui/ImGuiFileDialog.cpp sim/imgui/implot.cpp sim/imgui/implot_items.cpp
 
 VOUT = obj_dir/Vemu.cpp
@@ -190,6 +191,12 @@ scctest:
 	(cd obj_dir_scc8530; make -f Vscc_top.mk)
 	./obj_dir_scc8530/Vscc_tb
 
+# Standalone USRobotics Courier HST Virtual Telnet Modem unit test.
+modemtest:
+	$V -cc --exe --top-module hayes_modem -GGUARD_TICKS=20000 -GRING_TICKS=250000 --Mdir ./obj_dir_modem -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/uart +incdir+../rtl -CFLAGS "-O2" ../rtl/dpram.sv ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/hayes_modem.sv modem_tb.cpp -o Vmodem_tb
+	(cd obj_dir_modem; make -f Vhayes_modem.mk)
+	./obj_dir_modem/Vmodem_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_scc8530
+	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_modem
