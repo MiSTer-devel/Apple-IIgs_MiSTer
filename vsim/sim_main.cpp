@@ -226,6 +226,8 @@ int  modem_listen_port  = 0;
 bool modem_auto_ans_flag = false;
 std::string modem_dir_file;
 bool serial_port_printer_flag = false;     // false = Modem (ch B), true = Printer (ch A)
+bool ssc_enable_flag = false;              // true = Slot 2 Apple Super Serial Card
+bool ssc_turbo_flag  = false;              // true = Slot 2 SSC 57.6K Turbo mode
 FILE* serial_out_file = nullptr;
 const char* serial_out_path = nullptr;
 int serial_baud = 9600;
@@ -1283,6 +1285,8 @@ int verilate() {
 		top->serial_loopback = serial_loopback_flag ? 1 : 0;
 		top->twgs_card = twgs_flag ? 1 : 0;
 		top->serial_port_printer = serial_port_printer_flag ? 1 : 0;
+		top->ssc_enable = ssc_enable_flag ? 1 : 0;
+		top->ssc_turbo = ssc_turbo_flag ? 1 : 0;
 		top->modem_enable = modem_enabled_flag ? 1 : 0;
 		top->modem_listen_enable = (modem_listen_port > 0) ? 1 : 0;
 		top->modem_auto_answer = modem_auto_ans_flag ? 1 : 0;
@@ -4785,7 +4789,7 @@ void show_help() {
 	printf("  --uthernet <3|4>              Uthernet II card in slot 3 or 4 on a virtual network\n");
 	printf("  --serial-loopback             Cross-wire SCC ports A<->B (external loopback cable)\n");
 	printf("  --twgs                        Accelerator card = TransWarp GS (default ZipGS)\n");
-	printf("  --serial-port <modem|printer> OSD Serial Port selector (default modem = SCC ch B)\n");
+	printf("  --serial-port <modem|printer|ssc|ssc-turbo> OSD Serial Port selector (default modem)\n");
 	printf("  --printer                     Same as --serial-port printer\n");
 	printf("  --serial-out <file>           Decode the MiSTer UART TX pin (8N1) into <file>\n");
 	printf("  --serial-baud <n>             Baud rate for --serial-out (default 9600)\n");
@@ -5069,9 +5073,11 @@ int main(int argc, char** argv, char** env) {
 			printf("Serial loopback enabled - SCC channels A<->B cross-wired (external loopback cable)\n");
 		} else if (strcmp(argv[i], "--serial-port") == 0 && i + 1 < argc) {
 			const char* p = argv[++i];
-			if (strcmp(p, "printer") == 0) serial_port_printer_flag = true;
-			else if (strcmp(p, "modem") == 0) serial_port_printer_flag = false;
-			else { fprintf(stderr, "Error: --serial-port takes 'printer' or 'modem'\n"); return 1; }
+			if (strcmp(p, "printer") == 0) { serial_port_printer_flag = true; ssc_enable_flag = false; ssc_turbo_flag = false; }
+			else if (strcmp(p, "modem") == 0) { serial_port_printer_flag = false; ssc_enable_flag = false; ssc_turbo_flag = false; }
+			else if (strcmp(p, "ssc") == 0) { serial_port_printer_flag = false; ssc_enable_flag = true; ssc_turbo_flag = false; }
+			else if (strcmp(p, "ssc-turbo") == 0) { serial_port_printer_flag = false; ssc_enable_flag = true; ssc_turbo_flag = true; }
+			else { fprintf(stderr, "Error: --serial-port takes 'modem', 'printer', 'ssc', or 'ssc-turbo'\n"); return 1; }
 		} else if (strcmp(argv[i], "--printer") == 0) {
 			serial_port_printer_flag = true;          // older spelling of --serial-port printer
 		} else if (strcmp(argv[i], "--serial-baud") == 0 && i + 1 < argc) {
