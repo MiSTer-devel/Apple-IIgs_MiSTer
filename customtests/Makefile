@@ -93,6 +93,7 @@ TESTS = \
     adb_device_enum:ADB_DEVICE_ENUM.S:ADBENUM.SYSTEM \
     adb_rom_checksum:ADB_ROM_CHECKSUM.S:ADBROMCK.SYSTEM \
     floppy_rw_test:FLOPPY_RW_TEST.S:FLPTEST.SYSTEM \
+    floppy_4drive_test:FLOPPY_4DRIVE_TEST.S:FLP4TEST.SYSTEM \
     time:TIME.S:TIME.SYSTEM \
     selftest01:SELFTEST01.S:TEST01.SYSTEM \
     selftest02:SELFTEST02.S:TEST02.SYSTEM \
@@ -132,13 +133,14 @@ endef
 
 $(foreach t,$(TESTS),$(eval $(call TEST_RULE,$(word 1,$(subst :, ,$(t))),$(word 2,$(subst :, ,$(t))),$(word 3,$(subst :, ,$(t))))))
 
-# floppy_rw_test also needs blank WOZ media to write to (created by cp2).
+# floppy_rw_test / floppy_4drive_test also need blank WOZ media to write to (created by cp2).
 floppy_rw_test: floppy_rw_525.woz floppy_rw_35.woz
+floppy_4drive_test: floppy_rw_525.woz floppy_rw_525_2.woz floppy_rw_35.woz floppy_rw_35_2.woz
 
-floppy_rw_525.woz: | $(CP2_DIR)
+floppy_rw_525.woz floppy_rw_525_2.woz: | $(CP2_DIR)
 	$(CP2) cdi $@ 140k prodos
 
-floppy_rw_35.woz: | $(CP2_DIR)
+floppy_rw_35.woz floppy_rw_35_2.woz: | $(CP2_DIR)
 	$(CP2) cdi $@ 800k prodos
 
 # ============================================================================
@@ -148,7 +150,7 @@ all: $(TARGETS)
 
 clean:
 	rm -f $(SYSTEMS) $(DISKS)
-	rm -f floppy_rw_525.woz floppy_rw_35.woz
+	rm -f floppy_rw_525.woz floppy_rw_525_2.woz floppy_rw_35.woz floppy_rw_35_2.woz
 	rm -f *_Output.txt *_Symbols.txt *_FileInformation.txt
 
 .PHONY: all clean download-merlin download-cp2 download-tools $(TARGETS)

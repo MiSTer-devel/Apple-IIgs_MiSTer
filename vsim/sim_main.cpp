@@ -4241,8 +4241,12 @@ bool memory_dump_mode = false;
 // ---------------------------
 std::string disk_image = "";   // HDD unit 0 (--disk)
 std::string disk_image2 = "";  // HDD unit 1 (--disk2)
-std::string woz_image = "";  // WOZ disk image (flux-based)
-int woz_mount_index = -1;     // Auto-detected: 4=5.25", 5=3.5"
+std::string woz_image = "";  // Primary WOZ disk image (for --woz-mount-frame)
+int woz_mount_index = -1;     // Auto-detected D1: 4=5.25" D1, 5=3.5" D1
+// Per-drive WOZ images for indices 4..7:
+//   [0] = index 4 (5.25" D1), [1] = index 5 (3.5" D1),
+//   [2] = index 6 (5.25" D2), [3] = index 7 (3.5" D2).
+std::string woz_drive_images[4];
 int disk_mount_frame = -1;    // --disk-mount-frame: mount the --disk HDD at this frame (models an MGL mounting after the ROM starts)
 int woz_mount_frame = -1;     // --woz-mount-frame: insert the WOZ disk at this frame (models mounting while the ROM is booting)
 // --woz-swap <frame>:<file>: mount another floppy at a frame (models an OSD disk swap).
@@ -4782,7 +4786,8 @@ void show_help() {
 	printf("  --trace-after <frame>         Quiet until <frame>, then print the CPU trace\n");
 	printf("  --disk <filename>             Use specified HDD image (slot 7 unit 0, no disk mounted by default)\n");
 	printf("  --disk2 <filename>            Use specified HDD image for slot 7 unit 1\n");
-	printf("  --woz <filename>              Floppy image: .woz, or .po/.dsk/.do/.nib/.2mg (auto-converted to WOZ)\n");
+	printf("  --woz <filename>              Floppy image (D1, repeatable for up to 4 drives: 2x 3.5\" + 2x 5.25\")\n");
+	printf("  --woz2 <filename>             Floppy image (D2, repeatable: 3.5\" S5,D2 and/or 5.25\" S6,D2)\n");
 	printf("  --woz-mount-frame <frame>     Insert the --woz disk at this frame instead of at power-on (headless)\n");
 	printf("  --disk-mount-frame <frame>    Mount the --disk HDD at this frame instead of at power-on\n");
 	printf("  --woz-swap <frame>:<file>     Mount another floppy at a frame, like an OSD disk swap (repeatable, headless)\n");
@@ -5148,10 +5153,27 @@ int main(int argc, char** argv, char** env) {
             i++;
         } else if (strcmp(argv[i], "--woz") == 0 && i + 1 < argc) {
             // Accept any floppy format: convert .po/.dsk/.do/.nib/.2mg to WOZ.
-            woz_image = prepareFloppyImage(argv[i + 1]);
+            // Assigns Drive 1 of that media type (5.25" index 4 / 3.5" index 5) first;
+            // if Drive 1 of that media type is already filled, promotes to Drive 2 (index 6 / 7)
+            // so up to 4 --woz flags can mount all four floppy drives simultaneously.
+            std::string img = prepareFloppyImage(argv[i + 1]);
+            int dt = detectWozType(img.c_str());
+            if (dt < 0) dt = 5;  // Default to 3.5"
+            int slot_d1 = (dt == 4) ? 0 : 1;  // 0->idx 4 (5.25" D1), 1->idx 5 (3.5" D1)
+            int slot_d2 = (dt == 4) ? 2 : 3;  // 2->idx 6 (5.25" D2), 3->idx 7 (3.5" D2)
+            if (woz_drive_images[slot_d1].empty()) {
+                woz_drive_images[slot_d1] = img;
+                if (woz_image.empty()) { woz_image = img; woz_mount_index = 4 + slot_d1; }
+            } else {
+                woz_drive_images[slot_d2] = img;
+            }
             i++;
-            woz_mount_index = detectWozType(woz_image.c_str());
-            if (woz_mount_index < 0) woz_mount_index = 5;  // Default to 3.5"
+        } else if (strcmp(argv[i], "--woz2") == 0 && i + 1 < argc) {
+            std::string img = prepareFloppyImage(argv[i + 1]);
+            i++;
+            int dt = detectWozType(img.c_str());
+            int slot_d2 = (dt == 4) ? 2 : 3;  // 2->idx 6 (5.25" D2), 3->idx 7 (3.5" D2)
+            woz_drive_images[slot_d2] = img;
         } else if (strcmp(argv[i], "--send-keys") == 0 && i + 1 < argc) {
             // Parse frame:keys format
             std::string arg = argv[i + 1];
@@ -5351,9 +5373,11 @@ int main(int argc, char** argv, char** env) {
 	blockdevice.sd_lba[1] = &top->sd_lba[1];
 	blockdevice.sd_lba[2] = &top->sd_lba[2];
 	blockdevice.sd_lba[3] = &top->sd_lba[3];  // HDD unit 1
-	blockdevice.sd_lba[4] = &top->sd_lba[4];  // HDD unit 2
-	blockdevice.sd_lba[5] = &top->sd_lba[5];  // HDD unit 3
-	for (int i = 0; i < 6; i++) blockdevice.sd_blk_cnt[i] = &top->sd_blk_cnt[i];
+	blockdevice.sd_lba[4] = &top->sd_lba[4];  // 5.25" D1
+	blockdevice.sd_lba[5] = &top->sd_lba[5];  // 3.5" D1
+	blockdevice.sd_lba[6] = &top->sd_lba[6];  // 5.25" D2
+	blockdevice.sd_lba[7] = &top->sd_lba[7];  // 3.5" D2
+	for (int i = 0; i < 8; i++) blockdevice.sd_blk_cnt[i] = &top->sd_blk_cnt[i];
 	blockdevice.sd_rd = &top->sd_rd;
 	blockdevice.sd_wr = &top->sd_wr;
 	blockdevice.sd_ack = &top->sd_ack;
@@ -5363,8 +5387,10 @@ int main(int argc, char** argv, char** env) {
 	blockdevice.sd_buff_din[1] = &top->sd_buff_din[1];
 	blockdevice.sd_buff_din[2] = &top->sd_buff_din[2];
 	blockdevice.sd_buff_din[3] = &top->sd_buff_din[3];  // HDD unit 1
-	blockdevice.sd_buff_din[4] = &top->sd_buff_din[4];  // HDD unit 2
-	blockdevice.sd_buff_din[5] = &top->sd_buff_din[5];  // HDD unit 3
+	blockdevice.sd_buff_din[4] = &top->sd_buff_din[4];  // 5.25" D1
+	blockdevice.sd_buff_din[5] = &top->sd_buff_din[5];  // 3.5" D1
+	blockdevice.sd_buff_din[6] = &top->sd_buff_din[6];  // 5.25" D2
+	blockdevice.sd_buff_din[7] = &top->sd_buff_din[7];  // 3.5" D2
 	blockdevice.sd_buff_wr = &top->sd_buff_wr;
 	blockdevice.img_mounted = &top->img_mounted;
 	blockdevice.img_readonly = &top->img_readonly;
@@ -5426,12 +5452,19 @@ int main(int argc, char** argv, char** env) {
         printf("Mounting disk image: %s to index 3 (HDD slot 7 unit 1)\n", disk_image2.c_str());
         blockdevice.MountDisk(disk_image2.c_str(), 3);
     }
-    if (!woz_image.empty() && woz_mount_index >= 0 && woz_mount_frame < 0) {
-        printf("Mounting WOZ image: %s to index %d\n", woz_image.c_str(), woz_mount_index);
-        blockdevice.MountDisk(woz_image.c_str(), woz_mount_index);
+    bool any_woz = false;
+    for (int s = 0; s < 4; s++) {
+        if (!woz_drive_images[s].empty()) {
+            any_woz = true;
+            int idx = 4 + s;
+            if (woz_mount_frame >= 0 && idx == woz_mount_index) continue;
+            printf("Mounting WOZ image: %s to index %d (%s D%d)\n",
+                   woz_drive_images[s].c_str(), idx, (s & 1) ? "3.5\"" : "5.25\"", (s >= 2) ? 2 : 1);
+            blockdevice.MountDisk(woz_drive_images[s].c_str(), idx);
+        }
     }
 
-    if (disk_image.empty() && disk_image2.empty() && woz_image.empty()) {
+    if (disk_image.empty() && disk_image2.empty() && !any_woz) {
         printf("No disk images specified - booting without disk\n");
     }
 
