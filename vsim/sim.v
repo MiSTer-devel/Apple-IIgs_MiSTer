@@ -154,7 +154,7 @@ wire [7:0] fastram_dout;
 wire [7:0] iigs_dout;
 wire [7:0] iigs_din;
 wire   we/*verilator public_flat*/;
-wire fastram_ce;
+wire fastram_ce/*verilator public_flat*/;
 wire rom_ce;
 
 // Unified memory address mux (mirrors IIgs.sv SDRAM address formation)
