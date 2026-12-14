@@ -93,6 +93,7 @@ TESTS = \
     adb_device_enum:ADB_DEVICE_ENUM.S:ADBENUM.SYSTEM \
     adb_rom_checksum:ADB_ROM_CHECKSUM.S:ADBROMCK.SYSTEM \
     floppy_rw_test:FLOPPY_RW_TEST.S:FLPTEST.SYSTEM \
+    smartport_test:SMARTPORT_TEST.S:SPTEST.SYSTEM \
     time:TIME.S:TIME.SYSTEM \
     selftest01:SELFTEST01.S:TEST01.SYSTEM \
     selftest02:SELFTEST02.S:TEST02.SYSTEM \

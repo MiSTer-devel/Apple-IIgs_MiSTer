@@ -116,14 +116,14 @@ module emu (
         input [7:0]		ioctl_index,
         output reg		ioctl_wait=1'b0,
 
-        output [31:0]           sd_lba[6],
+        output [31:0]           sd_lba[10],
         output [9:0]            sd_rd,
         output [9:0]            sd_wr,
         input [9:0]             sd_ack,
         input [13:0]            sd_buff_addr,   // [13:9] = block index within a multi-block request
-        output [5:0]            sd_blk_cnt[6],
+        output [5:0]            sd_blk_cnt[10],
         input [7:0]             sd_buff_dout,
-        output [7:0]            sd_buff_din[6],
+        output [7:0]            sd_buff_din[10],
         input                   sd_buff_wr,
         input [9:0]             img_mounted,
         input                   img_readonly,
@@ -323,18 +323,18 @@ iigs  iigs(
         .VBlank(vblank),
         .HS(hsync),
         .VS(vsync),
-        /* hard drive (supports 2 units - ProDOS limit) */
+        /* hard drive (supports 4 SmartPort / Extended SmartPort units, 32-bit LBA) */
         .HDD_SECTOR(hdd_sector),
-        .HDD_READ({sd_rd[3], sd_rd[1]}),
-        .HDD_WRITE({sd_wr[3], sd_wr[1]}),
-        .HDD_MOUNTED({img_mounted[3], img_mounted[1]}),
+        .HDD_READ({sd_rd[9], sd_rd[8], sd_rd[3], sd_rd[1]}),
+        .HDD_WRITE({sd_wr[9], sd_wr[8], sd_wr[3], sd_wr[1]}),
+        .HDD_MOUNTED({img_mounted[9], img_mounted[8], img_mounted[3], img_mounted[1]}),
         .img_readonly(img_readonly),
         .img_size(img_size),
         .HDD_RAM_ADDR(sd_buff_addr[8:0]),
         .HDD_RAM_DI(sd_buff_dout),
         .HDD_RAM_DO(hdd_ram_do),
-        .HDD_RAM_WE(sd_buff_wr & (sd_ack[3] | sd_ack[1])),
-        .HDD_ACK({sd_ack[3], sd_ack[1]}),
+        .HDD_RAM_WE(sd_buff_wr & (sd_ack[9] | sd_ack[8] | sd_ack[3] | sd_ack[1])),
+        .HDD_ACK({sd_ack[9], sd_ack[8], sd_ack[3], sd_ack[1]}),
 
     // Mounted-media bitmap to IWM (pad to 4 bits)
     // [0] = 5.25" WOZ media mounted, [1] = 0, [2] = 3.5" WOZ media mounted, [3] = 0
@@ -734,31 +734,39 @@ assign VGA_VB=vblank;
 
 
 
-// HARD DRIVE PARTS (supports 2 units - ProDOS limit)
-wire [15:0] hdd_sector;
+// HARD DRIVE PARTS (supports 4 SmartPort / Extended SmartPort units, 32-bit LBA)
+wire [31:0] hdd_sector;
 
 // HDD unit being served (latched when operation starts)
 reg hdd_active_unit = 1'b0;
 
-// Both HDD units share the same sector (routed to their block device indices)
-assign sd_lba[1] = {16'b0, hdd_sector};  // Unit 0
-assign sd_lba[3] = {16'b0, hdd_sector};  // Unit 1
+// All 4 HDD units share the 32-bit sector bus (routed to their block device indices)
+assign sd_lba[1] = hdd_sector;  // Unit 0 (--disk)
+assign sd_lba[3] = hdd_sector;  // Unit 1 (--disk2)
+assign sd_lba[8] = hdd_sector;  // Unit 2 (--disk3)
+assign sd_lba[9] = hdd_sector;  // Unit 3 (--disk4)
 // sd_lba[4] driven by woz_ctrl_525
 // sd_lba[5] driven by woz_ctrl
 
-// HDD RAM output - shared buffer routed to both HDD unit indices
+// HDD RAM output - shared buffer routed to all 4 HDD unit indices
 wire [7:0] hdd_ram_do;
 assign sd_buff_din[1] = hdd_ram_do;  // Unit 0
 assign sd_buff_din[3] = hdd_ram_do;  // Unit 1
+assign sd_buff_din[8] = hdd_ram_do;  // Unit 2
+assign sd_buff_din[9] = hdd_ram_do;  // Unit 3
 // sd_buff_din[4] driven by woz_ctrl_525
 // sd_buff_din[5] driven by woz_ctrl
 
-// Unused SD indices (formerly floppy_track_1 on index 0, floppy_track_2 on index 2)
+// Unused SD indices
 assign sd_lba[0] = 32'b0;
 assign sd_blk_cnt[0] = 6'd0;
 assign sd_blk_cnt[1] = 6'd0;
 assign sd_blk_cnt[2] = 6'd0;
 assign sd_blk_cnt[3] = 6'd0;
+assign sd_blk_cnt[6] = 6'd0;
+assign sd_blk_cnt[7] = 6'd0;
+assign sd_blk_cnt[8] = 6'd0;
+assign sd_blk_cnt[9] = 6'd0;
 assign sd_rd[0] = 1'b0;
 assign sd_wr[0] = 1'b0;
 assign sd_buff_din[0] = 8'h00;
@@ -766,6 +774,12 @@ assign sd_lba[2] = 32'b0;
 assign sd_rd[2] = 1'b0;
 assign sd_wr[2] = 1'b0;
 assign sd_buff_din[2] = 8'h00;
+assign sd_lba[6] = 32'b0;
+assign sd_lba[7] = 32'b0;
+assign sd_rd[7:6] = 2'b00;
+assign sd_wr[7:6] = 2'b00;
+assign sd_buff_din[6] = 8'h00;
+assign sd_buff_din[7] = 8'h00;
 
 
 // Floppy motor state from IWM (for dirty track flush on motor-off)

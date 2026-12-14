@@ -191,6 +191,13 @@ scctest:
 	(cd obj_dir_scc8530; make -f Vscc_top.mk)
 	./obj_dir_scc8530/Vscc_tb
 
+
+# Standalone Slot 7 ProDOS + SmartPort + Extended SmartPort HDD unit test.
+hddtest:
+	$V -cc --exe --top-module hdd --Mdir ./obj_dir_hdd -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" ../rtl/dpram.sv ../rtl/rom.v ../rtl/hdd.v hdd_tb.cpp -o Vhdd_tb
+	(cd obj_dir_hdd; make -f Vhdd.mk)
+	./obj_dir_hdd/Vhdd_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_scc8530
+	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_hdd
