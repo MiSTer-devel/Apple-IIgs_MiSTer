@@ -117,6 +117,7 @@ vsim/*
 !vsim/sim.v
 !vsim/sim_main.cpp
 !vsim/mmu_tb.cpp
+!vsim/*_tb.cpp
 !vsim/sim/
 !vsim/rtl/
 !vsim/sdram_tb/

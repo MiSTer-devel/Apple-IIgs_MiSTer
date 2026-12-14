@@ -181,6 +181,15 @@ mmutest:
 	(cd obj_dir_mmu; make -f Vmmu.mk)
 	./obj_dir_mmu/Vmmu_tb
 
+V_NOWARN_DECL ?= $(shell $(V) --lint-only -Wno-USEBEFOREDECL 2>&1 | grep -q "Unknown warning" || echo -Wno-USEBEFOREDECL)
+
+# Standalone Z8530 SCC hardware accuracy unit test.
+scctest:
+	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl --top-module scc_top --Mdir ./obj_dir_scc8530 -CFLAGS "-O2" \
+		rtl/scc_top.sv ../rtl/scc8530.v ../rtl/uart/rxuart.v ../rtl/uart/txuart.v scc_tb.cpp -o Vscc_tb
+	(cd obj_dir_scc8530; make -f Vscc_top.mk)
+	./obj_dir_scc8530/Vscc_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu
+	rm -rf obj_dir_mmu obj_dir_scc8530
