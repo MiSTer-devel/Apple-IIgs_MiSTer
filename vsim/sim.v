@@ -790,15 +790,27 @@ reg         img_mounted5_d = 0;
 reg         woz_ctrl_mount = 0;
 reg         woz_ctrl_remount_pending = 0;
 reg         woz_ctrl_change = 0;
+reg         woz_ctrl_ro = 0;
+reg         drive35_eject_pend = 0;
+reg  [1:0]  drive35_eject_wait = 2'd0;
 
 always @(posedge clk_sys) begin
     img_mounted5_d <= img_mounted[5];
 
-    // Detect rising edge of img_mounted[5]
-    if (drive35_eject_req) begin
-        woz_ctrl_mount <= 1'b0;
+    // Detect rising edge of img_mounted[5] / software 3.5" eject with dirty-track flush
+    if (drive35_eject_req && woz_ctrl_mount && !drive35_eject_pend) begin
+        drive35_eject_pend <= 1'b1;
+        drive35_eject_wait <= 2'd3;
         woz_ctrl_remount_pending <= 1'b0;
+    end else if (drive35_eject_pend) begin
+        if (drive35_eject_wait != 2'd0)
+            drive35_eject_wait <= drive35_eject_wait - 2'd1;
+        else if (!woz_ctrl_busy) begin
+            woz_ctrl_mount <= 1'b0;
+            drive35_eject_pend <= 1'b0;
+        end
     end else if (~img_mounted5_d & img_mounted[5]) begin
+        woz_ctrl_ro <= img_readonly;
         if (woz_ctrl_mount) begin
             // Already mounted: force unmount first, then remount next cycle
             woz_ctrl_mount <= 0;
@@ -838,7 +850,7 @@ woz_floppy_controller #(
 
     // Disk Status
     .img_mounted(woz_ctrl_mount),
-    .img_readonly(img_readonly),
+    .img_readonly(woz_ctrl_ro),
     .img_size(img_size),
 
     // Drive Interface - use immediate track_id for correct bit_count timing
@@ -847,7 +859,7 @@ woz_floppy_controller #(
     .ready(woz_ctrl_ready),
     .disk_mounted(woz_ctrl_disk_mounted),
     .busy(woz_ctrl_busy),
-    .active(floppy35_motor_on),  // 3.5" motor state (from Sony drive logic, not 5.25" inertia)
+    .active(floppy35_motor_on & ~drive35_eject_pend),  // 3.5" motor state; drops on eject to flush dirty tracks
 
     // Bitstream Interface - use same bit_addr as C++ path
     // Use REGISTERED stable_side to match C++ timing.
@@ -907,10 +919,12 @@ wire        woz_525_type_mismatch;
 reg         img_mounted4_d = 0;
 reg         woz_ctrl_525_mount = 0;
 reg         woz_ctrl_525_remount_pending = 0;
+reg         woz_ctrl_525_ro = 0;
 
 always @(posedge clk_sys) begin
     img_mounted4_d <= img_mounted[4];
     if (~img_mounted4_d & img_mounted[4]) begin
+        woz_ctrl_525_ro <= img_readonly;
         if (woz_ctrl_525_mount) begin
             woz_ctrl_525_mount <= 0;
             woz_ctrl_525_remount_pending <= (img_size != 0);
@@ -946,7 +960,7 @@ woz_floppy_controller #(
 
     // Disk Status
     .img_mounted(woz_ctrl_525_mount),
-    .img_readonly(img_readonly),
+    .img_readonly(woz_ctrl_525_ro),
     .img_size(img_size),
 
     // Drive Interface
