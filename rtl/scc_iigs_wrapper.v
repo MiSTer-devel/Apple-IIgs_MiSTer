@@ -34,16 +34,24 @@ module scc_iigs_wrapper
     output      [7:0]   rdata,          // Read data
     output              irq_n,          // Interrupt request (active low)
     
-    // Serial ports (stubbed for initial implementation)
-    output              txd_a,          // Transmit data A (printer port)
-    output              txd_b,          // Transmit data B (modem port)  
+    // Serial ports
+    output              txd_a,          // Transmit data A (printer port / Slot 1)
+    output              txd_b,          // Transmit data B (modem port / Slot 2)
     input               rxd_a,          // Receive data A
     input               rxd_b,          // Receive data B
-    output              rts_a,          // Request to send A
-    output              rts_b,          // Request to send B
-    input               cts_a,          // Clear to send A  
-    input               cts_b,           // Clear to send B
-	 input               dsr_a
+    output              rts_a,          // Request to send A (active low: RX FIFO backpressure)
+    output              rts_b,          // Request to send B (active low: RX FIFO backpressure)
+    output              dtr_a,          // Data terminal ready A / HSKo (active low: ~WR5[7])
+    output              dtr_b,          // Data terminal ready B / HSKo (active low: ~WR5[7])
+    input               cts_a,          // Clear to send A / HSKi (active low: 0 = clear)
+    input               cts_b,          // Clear to send B / HSKi (active low: 0 = clear)
+    input               dcd_a,          // Data carrier detect A / GPi (1 = carrier detected)
+    input               dcd_b,          // Data carrier detect B / GPi (1 = carrier detected)
+    input               dsr_a,
+    output     [23:0]   baud_divid_a,
+    output     [23:0]   baud_divid_b,
+    output     [30:0]   uart_setup_a,
+    output     [30:0]   uart_setup_b
 );
 
 
@@ -136,9 +144,15 @@ scc scc_inst (
     .cts_b(cts_b),                      // Clear to send from external device (active low: 0 = clear)
     .rts_b(rts_b),                      // Request to send to external device (active low: 0 = ready)
 
-    // DCD inputs (used for mouse on real IIgs, stubbed high = carrier detect)
-    .dcd_a(1'b1),
-    .dcd_b(1'b1),
+    // DCD & DTR signals + active UART setup
+    .dcd_a(dcd_a),
+    .dcd_b(dcd_b),
+    .dtr_a(dtr_a),
+    .dtr_b(dtr_b),
+    .baud_divid_a(baud_divid_a),
+    .baud_divid_b(baud_divid_b),
+    .uart_setup_a(uart_setup_a),
+    .uart_setup_b(uart_setup_b),
 
     // Write request output (not used in IIgs)
     .wreq()
