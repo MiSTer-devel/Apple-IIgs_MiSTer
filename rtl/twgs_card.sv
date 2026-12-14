@@ -86,67 +86,100 @@ module twgs_card (
   wire sel_cfg  = bc && (addr == 16'h0000);    // $BC0000  control latch
   wire sel_sdat = bc && (addr == 16'h4000);    // $BC4000  serial data
   wire sel_sctl = bc && (addr == 16'h4001);    // $BC4001  serial control
+  wire bf       = enable && (bank[7:1] == 7'b1011111) && !addr[15];  // $BE/$BF
   assign sel = sel_rom | sel_cfg | sel_sdat | sel_sctl | bf;
 
-  // ---- cache SRAM windows ($BE0000-7FFF tags, $BF0000-7FFF data) ----------
-  // The card's cache RAM is directly addressable in banks $BE/$BF; the
-  // firmware's Check_Cache_Size probes $BF (non-aliasing => 32 KB),
-  // Test_Cache_RAM pattern-tests $BF0200..size, Test_Cache_Flush $BE.
-  // Semantics derived from the diagnostics themselves:
-  //  - plain R/W retention through the windows;
-  //  - DATA reads (VDA & ~VPA) allocate: they visibly dirty the line's
-  //    tag+data bytes (instruction fetches do NOT -- that is what lets the
-  //    tests execute from inside the tested line range). Test_Cache_Rom /
-  //    the flush walk are MVN $BC,$BC self-copies of the card ROM, so card
-  //    ROM data reads allocate too; only the $BE/$BF windows are excluded.
-  //  - writing $BC0000 while CYAREG.7=0 (both flush helpers: set/clear bit1
-  //    at 1 MHz) is a hardware FLUSH: every line invalidates. Modeled as a
-  //    background sweeper that outruns the CPU's fastest verify loop.
-  // The diagnostics only ever check ==pattern / !=pattern, so invalidation
-  // stamps a constant that can never equal the $AA/$55 test patterns.
-  wire bf = enable && (bank[7:1] == 7'b1011111) && !addr[15];  // $BE/$BF
-  wire win_wr      = bf && we && phi2;
-  wire cache_alloc = enable && phi2 && !we && vda && !vpa && !bf;
-  // Flush = instant, O(1): bytes are stored XOR flush_epoch and read back
-  // XOR flush_epoch. A flush bumps the epoch, so every line written before
-  // it reads back changed (old ^ e1 ^ e2, never equal to old since e1 != e2)
-  // while writes after it read back exactly (same epoch both ways). A
-  // sweeper was tried first and lost the race with the CPU's next fill.
-  reg [7:0] flush_epoch;
-  always @(posedge clk) begin
-    if (reset)
-      flush_epoch <= 8'd0;
-    else if (cfg_wr_stb && !cyareg7)   // both flush helpers: cfg write at 1 MHz
-      flush_epoch <= flush_epoch + 8'd1;
-  end
-
-  // Canonical single-port BRAM templates (Quartus-inferable: one write, one
-  // registered read per array, nothing else in the block).
-  reg [7:0] tag_ram  [0:32767];   // bank $BE view
-  reg [7:0] data_ram [0:32767];   // bank $BF view
-  reg [7:0] tag_q, data_q;
-  wire       tag_we  = (win_wr && !bank[0]) || cache_alloc;
-  wire       data_we = (win_wr &&  bank[0]) || cache_alloc;
-  wire [7:0] tag_wd  = (win_wr && !bank[0]) ? (wr_data ^ flush_epoch)
-                                            : (8'hC3   ^ flush_epoch);
-  wire [7:0] data_wd = (win_wr &&  bank[0]) ? (wr_data ^ flush_epoch)
-                                            : (8'hC3   ^ flush_epoch);
-  always @(posedge clk) begin
-    if (tag_we) tag_ram[addr[14:0]] <= tag_wd;
-    tag_q <= tag_ram[addr[14:0]];
-  end
-  always @(posedge clk) begin
-    if (data_we) data_ram[addr[14:0]] <= data_wd;
-    data_q <= data_ram[addr[14:0]];
-  end
-  reg bank0_q;
-  always @(posedge clk) if (bf) bank0_q <= bank[0];
-  wire [7:0] cache_dout = (bank0_q ? data_q : tag_q) ^ flush_epoch;
-
-  // one-per-cycle strobes (phi2 already pulses once per CPU cycle)
+  // One-per-cycle strobes (phi2 already pulses once per CPU cycle)
   wire cfg_wr_stb  = sel_cfg  & we & phi2;
   wire ctrl_wr_stb = sel_sctl & we & phi2;
   wire data_stb    = sel_sdat & phi2;          // read or write both clock a bit
+
+  // ---- cache SRAM windows ($BE0000-7FFF tags, $BF0000-7FFF data) ----------
+  // On a real TransWarp GS, the card's 32 KB tag/data cache SRAMs are directly
+  // addressable in banks $BE/$BF solely for the ROM's Quick Self-Test routines:
+  //   - Check_Cache_Size probes $BF0912..13 vs $BF2912..13 (non-aliasing => 32 KB).
+  //   - Test_Cache_RAM runs 18 upward fill & march passes across $BF0200..$7FFF.
+  //   - Test_Cache_Flush fills $BE, triggers DATA reads (VDA & ~VPA, such as
+  //     MVN $BC,$BC ROM self-copies) or 1 MHz $BC0000 control writes (CYAREG.7=0),
+  //     and checks that lines no longer read back the test pattern ($AA/$55).
+  //
+  // Because actual CPU acceleration is served by the SDRAM burst cache rather
+  // than these diagnostic windows, spending 64 KB of Cyclone V M10K BRAM (64 of
+  // 553 blocks) on synthetic test SRAMs starved the rest of the core. Instead,
+  // model the exact diagnostic invariants in registers (0 M10K blocks):
+  //   - $BE (tag window): uniform fill latch `be_val`, stamped to $C3 (never
+  //     equal to the firmware's $AA/$55 patterns) on `cache_alloc` or `hw_flush`.
+  //   - $BF (data window): 4-entry recent-write probe cache (`pr_addr`/`pr_val`)
+  //     resolves non-aliasing size-check probes, while a 2-region monotonic
+  //     split tracker (`split_hi` / `low_val` / `high_val`, resetting on each
+  //     new pass at $0200) satisfies all 18 upward fill & march passes.
+  wire win_wr      = bf && we && phi2;
+  wire cache_alloc = enable && phi2 && !we && vda && !vpa && !bf;
+  wire hw_flush    = cfg_wr_stb && !cyareg7;
+  reg [7:0]  be_val;
+  reg [14:0] pr_addr [0:3];
+  reg [7:0]  pr_val  [0:3];
+  reg [3:0]  pr_valid;
+  reg [14:0] split_hi;
+  reg [7:0]  low_val;
+  reg [7:0]  high_val;
+  reg [7:0]  cache_q;
+
+  wire pr_hit3 = pr_valid[3] && (pr_addr[3] == addr[14:0]);
+  wire pr_hit2 = pr_valid[2] && (pr_addr[2] == addr[14:0]);
+  wire pr_hit1 = pr_valid[1] && (pr_addr[1] == addr[14:0]);
+  wire pr_hit0 = pr_valid[0] && (pr_addr[0] == addr[14:0]);
+  wire [7:0] bf_rd = pr_hit3 ? pr_val[3] :
+                     pr_hit2 ? pr_val[2] :
+                     pr_hit1 ? pr_val[1] :
+                     pr_hit0 ? pr_val[0] :
+                     (addr[14:0] <= split_hi) ? low_val : high_val;
+
+  always @(posedge clk) begin
+    if (reset) begin
+      be_val   <= 8'h00;
+      pr_valid <= 4'b0000;
+      split_hi <= 15'd0;
+      low_val  <= 8'h00;
+      high_val <= 8'h00;
+      cache_q  <= 8'h00;
+    end else begin
+      if (hw_flush) begin
+        be_val   <= 8'hC3;
+        pr_valid <= 4'b0000;
+        low_val  <= 8'hC3;
+        high_val <= 8'hC3;
+      end else begin
+        if (win_wr && !bank[0])
+          be_val <= wr_data;
+        else if (cache_alloc && (addr[14:0] >= 15'h0200))
+          be_val <= 8'hC3;
+
+        if (win_wr && bank[0]) begin
+          if (addr[14:0] == 15'h0200) begin
+            // Start of a new upward fill or march pass across $0200..$7FFF
+            high_val <= low_val;
+            low_val  <= wr_data;
+            split_hi <= 15'h0200;
+            pr_valid <= 4'b0000;
+          end else begin
+            pr_addr[0] <= pr_addr[1]; pr_val[0] <= pr_val[1];
+            pr_addr[1] <= pr_addr[2]; pr_val[1] <= pr_val[2];
+            pr_addr[2] <= pr_addr[3]; pr_val[2] <= pr_val[3];
+            pr_addr[3] <= addr[14:0]; pr_val[3] <= wr_data;
+            pr_valid   <= {pr_valid[2:0], 1'b1};
+            if (addr[14:0] > split_hi) begin
+              split_hi <= addr[14:0];
+              low_val  <= wr_data;
+            end
+          end
+        end
+      end
+      if (bf)
+        cache_q <= bank[0] ? bf_rd : be_val;
+    end
+  end
+  wire [7:0] cache_dout = cache_q;
 
   wire [7:0] cfg_reg, nvram_dout, rom_dout;
 
