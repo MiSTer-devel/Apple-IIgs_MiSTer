@@ -9,7 +9,8 @@ V_INC = +incdir+$(RTL)
 # and chosen at run time with `./obj_dir/Vemu --rom 3|1`. (There is no ROM= make
 # variable; a stray `make ROM=rom1` is silently ignored.)
 
-V_DEFINE = +define+SIMULATION=1   -CFLAGS "-I../sim/imgui -I../sim/vinc -I../sim/ -g "  --timescale-override 1ps/1ps -Wno-TIMESCALEMOD -Wno-fatal \
+V_NOWARN_DECL := $(shell $(V) --lint-only -Wno-USEBEFOREDECL 2>&1 | grep -q "Unknown warning" || echo -Wno-USEBEFOREDECL)
+V_DEFINE = +define+SIMULATION=1   -CFLAGS "-I../sim/imgui -I../sim/vinc -I../sim/ -g "  --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal \
 	-I$(RTL)  \
 	-I$(RTL)/65C816  \
 	-I..
