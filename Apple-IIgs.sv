@@ -122,9 +122,10 @@ localparam CONF_STR = {
 	"P3O[36:34],Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
 	"P4,Serial & Modem;",
 	"P4-;",
-	"P4O[26],Serial Port,IIgs Modem (S2),IIgs Printer S1;",
+	"P4O[41:40],Serial Port,IIgs Modem (S2),Super Serial S2,IIgs Printer S1;",
+	"h1P4O[42],SSC Speed,57.6K Turbo,Stock (19.2K);",
 	"P4O[37],Modem,USR Courier HST,Direct UART;",
-	"h1P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
+	"h2P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
 	"-;",
 
 	"R0,Warm Reset;",
@@ -201,8 +202,9 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.status(status),
 	// bit0: 1 = TransWarp GS selected -> the delay/CPS toggles hide (a real
 	// TWGS's slowdowns are automatic and always on; the RTL forces them).
-	// bit1: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
-	.status_menumask({14'd0, ~status[37], accel_card == 2'd1}),
+	// bit1: 1 = Super Serial S2 selected -> show SSC Speed option.
+	// bit2: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
+	.status_menumask({13'd0, ~status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -237,7 +239,8 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 wire  [7:0] hps_uart_mode;
 wire [31:0] hps_uart_speed;
 // Serial & Modem OSD page (P4):
-//   status[26]    Serial Port:    0 = IIgs Modem (S2), 1 = IIgs Printer S1
+//   status[41:40] Serial Port:    0 = IIgs Modem (S2), 1 = Super Serial S2, 2 = IIgs Printer S1
+//   status[42]    SSC Speed:      0 = 57.6K Turbo, 1 = Stock (19.2K / 115.2K ext)
 //   status[37]    Modem:          0 = USR Courier HST (yields only to Linux Console=2 / MIDI=3), 1 = Direct UART
 //   status[39:38] Incoming Calls: 0 = Ring / ATA, 1 = Auto-Answer, 2 = Off
 // Note: MiSTer Main user_io.cpp maps UART Mode 'Modem' (SetUARTMode(4)) to spi code 1 (same as PPP),
@@ -361,7 +364,9 @@ wire osd_twgs_snd   = ~status[25];  // 0 = On (TWGS NVRAM config bit3)
 // Reference: Apple IIgs Hardware Reference Chapter 7 (Built-in I/O Ports) and Chapter 8 (Slot Register $C02D).
 // Note: Classic Apple II assigns Slot 1 = Printer, Slot 2 = Modem. Unlike Macintosh (where Ch A=Modem, Ch B=Printer),
 // Apple IIgs uses SCC Channel A for Slot 1 (Printer) and Channel B for Slot 2 (Modem).
-wire serial_port_printer = status[26]; // 0 = Modem (Slot 2), 1 = Printer (Slot 1)
+wire serial_port_printer = (status[41:40] == 2'd2);
+wire ssc_enable          = (status[41:40] == 2'd1);
+wire ssc_turbo           = ssc_enable & ~status[42];
 
 // OSD status write-back ("the OSD is a live display"): when software (Zip CP
 // via $C059/$C05C/$C05D, TWGS via $BC0000) changes the accelerator state, push
@@ -563,6 +568,8 @@ iigs iigs (
 	.UART_DTR(UART_DTR),
 	.UART_DSR(UART_DSR),
 	.serial_port_printer(serial_port_printer),
+	.ssc_enable(ssc_enable),
+	.ssc_turbo(ssc_turbo),
 	.modem_enable(modem_enable),
 	.modem_listen_enable(modem_listen_enable),
 	.modem_auto_answer(modem_auto_answer),

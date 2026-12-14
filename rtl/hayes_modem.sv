@@ -22,13 +22,14 @@ module hayes_modem #(
     input  wire        listen_enable,    // 1 = Accept incoming calls, 0 = reject
     input  wire        force_auto_ans,   // 1 = Force auto-answer on 1st ring (OSD)
 
-    // Apple IIgs Z8530 SCC side
+    // Apple IIgs Z8530 SCC / Slot 2 Super Serial Card DTE side
     input  wire        scc_txd,
     output wire        scc_rxd,
-    input  wire        scc_rts_n,        // 0 = SCC 3-byte RX FIFO has room, 1 = throttle
-    input  wire        scc_dtr_n,        // 0 = DTR/HSKo asserted (WR5[7]=1), 1 = deasserted
-    output wire        scc_cts_n,        // 0 = Clear To Send to IIgs (HSKi)
-    output wire        scc_dcd,          // 1 = Carrier Detect to IIgs (GPi), 0 = No Carrier
+    input  wire        scc_rts_n,        // 0 = DTE RX FIFO has room, 1 = FIFO backpressure
+    input  wire        scc_sw_rts_n,     // 0 = DTE software RTS active (always 0 on Z8530; 6551 RTS on SSC)
+    input  wire        scc_dtr_n,        // 0 = DTR/HSKo asserted, 1 = deasserted
+    output wire        scc_cts_n,        // 0 = Clear To Send to IIgs (HSKi / 6551 /CTS)
+    output wire        scc_dcd,          // 1 = Carrier Detect to IIgs (GPi / 6551 /DCD=0), 0 = No Carrier
     input  wire [23:0] scc_baud_div,
     input  wire [30:0] scc_uart_setup,
 
@@ -226,14 +227,16 @@ module hayes_modem #(
     );
 /* verilator lint_on PINMISSING */
 
-    reg [1:0] hps_dsr_sync, scc_dtr_sync, hps_cts_sync;
+    reg [1:0] hps_dsr_sync, scc_dtr_sync, scc_rts_sync, hps_cts_sync;
     always @(posedge clk) begin
         hps_dsr_sync <= {hps_dsr_sync[0], hps_dsr_n};
         scc_dtr_sync <= {scc_dtr_sync[0], scc_dtr_n};
+        scc_rts_sync <= {scc_rts_sync[0], scc_sw_rts_n};
         hps_cts_sync <= {hps_cts_sync[0], hps_cts_n};
     end
     wire hps_carrier  = ~hps_dsr_sync[1];
     wire dte_dtr_high = ~scc_dtr_sync[1];
+    wire dte_sw_rts_n =  scc_rts_sync[1];
     wire hps_cts_high =  hps_cts_sync[1]; // 1 = /dev/ttyS1 closed or CTS throttled, 0 = ready
     reg        prev_hps_cts_high;
     reg [23:0] prev_init_hps_div;
@@ -314,7 +317,9 @@ module hayes_modem #(
     assign scc_dcd   = enable ? (cfg_amp_c ? call_connected : 1'b1) : 1'b1;
     assign scc_cts_n = (enable && (cfg_amp_h == 2'd1 || cfg_amp_h == 2'd3) && (tx_count >= 9'd384)) ? 1'b1 : 1'b0;
 
+    wire dte_dtr_busy_out = (cfg_amp_d == 2'd2 || cfg_amp_d == 2'd3) && dtr_seen_high && !dte_dtr_high;
     wire dte_flow_hold = scc_rts_n ||
+                         ((cfg_amp_r == 2'd2) && dte_sw_rts_n) ||
                          ((cfg_amp_r == 2'd2) && (cfg_amp_d == 2'd0) && dtr_seen_high && !dte_dtr_high);
 
     // =========================================================================
@@ -1176,7 +1181,7 @@ module hayes_modem #(
                         m_state             <= M_BOOT_INIT;
                     end else if (m_state == M_CMD_IDLE && pending_ring && !dte_tx_busy && !dte_tx_wr) begin
                         pending_ring <= 1'b0;
-                        if (!listen_enable) begin
+                        if (!listen_enable || dte_dtr_busy_out) begin
                             hps_dtr_n    <= 1'b1;
                             state_timer  <= 28'd0;
                             m_after_emit <= M_CMD_IDLE;
@@ -1349,7 +1354,7 @@ module hayes_modem #(
                         end else begin
                             s_regs[1] <= s_regs[1] + 8'd1;
                             resp_step <= 6'd0;
-                            if (s_regs[0] != 8'd0 && (s_regs[1] + 8'd1) >= s_regs[0]) begin
+                            if (s_regs[0] != 8'd0 && !dte_dtr_busy_out && (s_regs[1] + 8'd1) >= s_regs[0]) begin
                                 hps_llen     <= 5'd0;
                                 guard_timer  <= 28'd0;
                                 plus_cnt     <= 2'd0;
