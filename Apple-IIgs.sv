@@ -38,8 +38,6 @@ module emu
 
 assign ADC_BUS  = 'Z;
 assign USER_OUT = '1;
-//assign {UART_RTS, UART_TXD, UART_DTR} = 0;
-assign UART_DTR = UART_DSR;
 
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 `ifdef DEBUG_DDR_TRACE
@@ -87,7 +85,7 @@ wire [21:0] gamma_bus;
 
 `include "build_id.v" 
 localparam CONF_STR = {
-	"Apple-IIgs;UART19200:9600:4800:2400:1200:300;",
+	"Apple-IIgs;UART115200:57600:38400:19200:9600:4800:2400:1200:300;",
 	"-;",
 	"S0,HDVPO 2MG;",
 	"S1,HDVPO 2MG;",
@@ -224,9 +222,13 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.ioctl_addr(ioctl_addr),
 	.ioctl_dout(ioctl_dout),
 	.ioctl_index(ioctl_index),
-	.ioctl_wait(ioctl_wait)
+	.ioctl_wait(ioctl_wait),
+
+	.uart_mode(hps_uart_mode)
 
 );
+
+wire [7:0] hps_uart_mode;
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
@@ -542,7 +544,10 @@ iigs iigs (
 	.UART_RXD(UART_RXD),
 	.UART_RTS(UART_RTS),
 	.UART_CTS(UART_CTS),
+	.UART_DTR(UART_DTR),
+	.UART_DSR(UART_DSR),
 	.serial_port_printer(serial_port_printer),
+	.hps_uart_mode(hps_uart_mode),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),
