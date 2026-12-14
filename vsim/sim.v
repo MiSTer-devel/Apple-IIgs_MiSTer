@@ -70,6 +70,8 @@ module emu (
 
         // Sim-only serial tap (--serial-port / --serial-out) + Virtual USRobotics HST Modem (--modem):
         input serial_port_printer,
+        input ssc_enable,
+        input ssc_turbo,
         output uart_txd,
         input  uart_rxd,
         output uart_rts,
@@ -395,6 +397,8 @@ iigs  iigs(
         .selftest_override(selftest_override),
         .serial_loopback(serial_loopback),
         .serial_port_printer(serial_port_printer),
+        .ssc_enable(ssc_enable),
+        .ssc_turbo(ssc_turbo),
         .host_speed(host_speed),
         .accel_capable(1'b1),  // sim fast RAM is single-cycle BRAM: all speed steps safe
         .zip_regs_en(~twgs_card), // ZipGS interface unless --twgs picks the TransWarp GS card

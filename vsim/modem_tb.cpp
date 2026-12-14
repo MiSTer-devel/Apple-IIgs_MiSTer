@@ -140,6 +140,7 @@ struct ModemHarness {
         dut.force_auto_ans = 0;
         dut.scc_txd = 1;
         dut.scc_rts_n = 0;
+        dut.scc_sw_rts_n = 0;
         dut.scc_dtr_n = 0; // DTR asserted
         dut.hps_rxd = 1;
         dut.hps_cts_n = 0;
