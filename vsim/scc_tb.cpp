@@ -1,0 +1,226 @@
+// Standalone Z8530 SCC hardware accuracy unit testbench:
+//   1. RR2 Status-Affects-Vector (WR9[4]=0 Status Low [3:1] vs WR9[4]=1 Status High
+//      bit-reversed [6:4], Ch A RR2 unmodified WR2).
+//   2. 5/6/7/8-bit character masking & WR4 parity enable/even + RR1 parity error latch.
+//   3. Live CTS/DCD in RR0[5]/RR0[3], WR15 latch-close, and asynchronous External/Status IRQs.
+//   4. Apple IIgs inverting 26LS30 HSKo (WR5[7]) DTR polarity & RX FIFO RTS threshold=2.
+//   5. WR14[0]=0 direct 3.6864 MHz RTxC crystal clocking (x32 = 115,200, x64 = 57,600).
+
+#include "Vscc_top.h"
+#include "verilated.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+static Vscc_top *dut = nullptr;
+static uint64_t sim_tick = 0;
+static uint64_t checks_run = 0;
+static uint64_t failures = 0;
+
+#define CHECK(cond, fmt, ...) do { \
+    checks_run++; \
+    if (!(cond)) { \
+        if (failures < 40) { \
+            std::fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        } \
+        failures++; \
+    } \
+} while (0)
+
+static void tick() {
+    dut->clk = 0;
+    dut->eval();
+    dut->clk = 1;
+    dut->eval();
+    sim_tick++;
+}
+
+static void scc_wr(bool ch_a, bool is_data, uint8_t val) {
+    dut->scc_rs = (is_data ? 2 : 0) | (ch_a ? 1 : 0);
+    dut->scc_wdata = val;
+    dut->scc_we = 1;
+    dut->scc_cs = 1;
+    tick();
+    dut->scc_cs = 0;
+    dut->scc_we = 0;
+    tick();
+}
+
+static uint8_t scc_rd(bool ch_a, bool is_data) {
+    dut->scc_rs = (is_data ? 2 : 0) | (ch_a ? 1 : 0);
+    dut->scc_we = 0;
+    dut->scc_cs = 1;
+    dut->eval();
+    uint8_t v = dut->scc_rdata;
+    tick();
+    dut->scc_cs = 0;
+    tick();
+    return v;
+}
+
+static void scc_wr_reg(bool ch_a, uint8_t reg, uint8_t val) {
+    if (reg != 0) scc_wr(ch_a, false, (reg >= 8) ? (0x08 | (reg & 7)) : reg);
+    scc_wr(ch_a, false, val);
+}
+
+static uint8_t scc_rd_reg(bool ch_a, uint8_t reg) {
+    if (reg != 0) scc_wr(ch_a, false, (reg >= 8) ? (0x08 | (reg & 7)) : reg);
+    return scc_rd(ch_a, false);
+}
+
+static void test_rr2_and_framing() {
+    dut->reset = 1;
+    dut->scc_ext_loop = 1;
+    dut->cts_a = 0; dut->cts_b = 0;
+    dut->dcd_a = 1; dut->dcd_b = 1;
+    for (int i = 0; i < 8; i++) tick();
+    dut->reset = 0;
+    for (int i = 0; i < 8; i++) tick();
+
+    scc_wr_reg(true, 9, 0xC0);
+    scc_wr_reg(true, 2, 0x80);
+
+    scc_wr_reg(true, 9, 0x08); // MIE=1, SH/SL=0 (Status Low)
+    CHECK(scc_rd_reg(true,  2) == 0x80, "Ch A RR2 must equal WR2 ($80), got %02X", scc_rd_reg(true, 2));
+    CHECK(scc_rd_reg(false, 2) == 0x86, "Ch B RR2 Status Low idle = %02X (exp 86)", scc_rd_reg(false, 2));
+
+    scc_wr_reg(true, 9, 0x18); // MIE=1, SH/SL=1 (Status High)
+    CHECK(scc_rd_reg(false, 2) == 0xE0, "Ch B RR2 Status High idle = %02X (exp E0)", scc_rd_reg(false, 2));
+
+    // 7E2 cross-channel framing (Ch A TX -> Ch B RX)
+    scc_wr_reg(true,  4, 0x4F);
+    scc_wr_reg(false, 4, 0x4F);
+    scc_wr_reg(true,  12, 0x00); scc_wr_reg(true,  13, 0x00); scc_wr_reg(true,  14, 0x01);
+    scc_wr_reg(false, 12, 0x00); scc_wr_reg(false, 13, 0x00); scc_wr_reg(false, 14, 0x01);
+    scc_wr_reg(true,  3, 0x40);  scc_wr_reg(true,  5, 0x2A);
+    scc_wr_reg(false, 3, 0x41);  scc_wr_reg(false, 5, 0x20);
+    scc_wr_reg(true,  1, 0x02);
+    scc_wr_reg(false, 1, 0x10);
+    for (int i = 0; i < 30000; i++) tick();
+
+    scc_wr(true, true, 0xD5);
+    int waited = 0;
+    while (((scc_rd_reg(false, 0) & 0x01) == 0 || (scc_rd_reg(true, 1) & 0x01) == 0) && waited < 40000) {
+        tick();
+        waited++;
+    }
+    CHECK((scc_rd_reg(false, 0) & 0x01) != 0, "7E2 cross-channel RX timeout");
+    CHECK(scc_rd_reg(false, 2) == 0x90, "Ch B RR2 Status High ChA-TX = %02X (exp 90)", scc_rd_reg(false, 2));
+
+    scc_wr(true, false, 0x28);
+    scc_wr_reg(true, 9, 0x08);
+    CHECK(scc_rd_reg(false, 2) == 0x84, "Ch B RR2 Status Low ChB-RX = %02X (exp 84)", scc_rd_reg(false, 2));
+
+    uint8_t rr1_b = scc_rd_reg(false, 1);
+    uint8_t rx_ch = scc_rd(false, true);
+    CHECK((rr1_b & 0x50) == 0x00, "7E2 parity/framing error should be 0, RR1=%02X", rr1_b);
+    CHECK(rx_ch == 0x55, "7E2 received byte = %02X (exp 55 with bit7 stripped)", rx_ch);
+
+    // Mismatched parity -> RR1[4] Parity Error latch & WR0 Error Reset
+    scc_wr_reg(true, 4, 0x4D);
+    for (int i = 0; i < 64; i++) tick();
+    scc_wr(true, true, 0x55);
+    waited = 0;
+    while ((scc_rd_reg(false, 0) & 0x01) == 0 && waited < 40000) { tick(); waited++; }
+    rr1_b = scc_rd_reg(false, 1);
+    (void)scc_rd(false, true);
+    CHECK((rr1_b & 0x10) == 0x10, "Mismatched parity must set RR1[4] Parity Error (got %02X)", rr1_b);
+    scc_wr(false, false, 0x30);
+    CHECK((scc_rd_reg(false, 1) & 0x10) == 0x00, "WR0 Error Reset must clear RR1[4]");
+
+    std::printf("  PASS: RR2 Status High/Low vectors, 7E2 framing & RR1 parity latch\n");
+}
+
+static void test_handshake_irqs_and_rtxc() {
+    scc_wr_reg(true, 9, 0xC0); // HW reset
+    for (int i = 0; i < 8; i++) tick();
+
+    // 1. Apple IIgs 26LS30 HSKo polarity on WR5[7]:
+    //    WR5[7]=0 ($6A) asserts HSKo (dtr_b=0); WR5[7]=1 ($EA) deasserts HSKo (dtr_b=1).
+    scc_wr_reg(false, 5, 0x6A);
+    CHECK(dut->dtr_b == 0, "WR5[7]=0 ($6A) must assert active-low HSKo/DTR (0), got %d", dut->dtr_b);
+    scc_wr_reg(false, 5, 0xEA);
+    CHECK(dut->dtr_b == 1, "WR5[7]=1 ($EA) must deassert HSKo/DTR (1), got %d", dut->dtr_b);
+
+    // 2. WR14[0]=0 direct 3.6864 MHz RTxC crystal baud clocking:
+    //    WR4=$84 (x32) -> 3.6864M/32 = 115,200 bps -> 14.31818M/115200 ~ 124 clocks/bit
+    //    WR4=$C4 (x64) -> 3.6864M/64 =  57,600 bps -> 14.31818M/57600  ~ 249 clocks/bit
+    scc_wr_reg(false, 11, 0x00); // Rx/Tx clock = RTxC
+    scc_wr_reg(false, 14, 0x00); // BRG disabled -> direct RTxC
+    scc_wr_reg(false,  4, 0x84); // x32 -> 115,200 bps
+    tick(); tick();
+    CHECK(dut->baud_divid_b >= 122 && dut->baud_divid_b <= 126,
+          "RTxC x32 (115.2K) divider=%u (exp ~124)", dut->baud_divid_b);
+    scc_wr_reg(false,  4, 0xC4); // x64 -> 57,600 bps
+    tick(); tick();
+    CHECK(dut->baud_divid_b >= 246 && dut->baud_divid_b <= 251,
+          "RTxC x64 (57.6K) divider=%u (exp ~249)", dut->baud_divid_b);
+
+    // 3. Live CTS/DCD in RR0[5]/RR0[3], WR15 latch-close, and async Ext/Status IRQ
+    dut->dcd_b = 0; // No carrier initially
+    dut->cts_b = 0; // CTS clear (active low = RR0[5]=1)
+    for (int i = 0; i < 8; i++) tick();
+    scc_wr_reg(false, 15, 0x28); // Enable CTS IE (bit 5) + DCD IE (bit 3)
+    scc_wr(false, false, 0x10);  // WR0 Reset Ext/Status Interrupts
+    scc_wr_reg(false,  1, 0x01); // WR1[0]=1 Ext Int Enable
+    scc_wr_reg(true,   9, 0x08); // WR9[3]=1 MIE
+
+    uint8_t rr0 = scc_rd_reg(false, 0);
+    CHECK((rr0 & 0x28) == 0x20, "Initial RR0[5]=1 (CTS), RR0[3]=0 (no DCD), got %02X", rr0);
+    CHECK(dut->scc_irq_n == 1, "No Ext/Status IRQ before DCD transition");
+
+    // Assert DCD while scc_cs == 0 (asynchronous transition!) -> must fire _irq=0 immediately
+    // and latch RR0[3]=1; subsequent DCD drop stays latched until WR0 $10 Reset Ext/Status!
+    dut->dcd_b = 1;
+    for (int i = 0; i < 6; i++) tick();
+    CHECK(dut->scc_irq_n == 0, "Async DCD assertion must assert scc_irq_n=0 without CPU CS");
+    dut->dcd_b = 0; // drop DCD before reading RR0 to verify WR15 latch-close
+    for (int i = 0; i < 6; i++) tick();
+    rr0 = scc_rd_reg(false, 0);
+    CHECK((rr0 & 0x08) == 0x08, "WR15 latch must hold RR0[3]=1 until Reset Ext/Status, got %02X", rr0);
+
+    scc_wr(false, false, 0x10); // WR0 Reset Ext/Status Interrupts -> re-samples live dcd_b=0
+    for (int i = 0; i < 4; i++) tick();
+    rr0 = scc_rd_reg(false, 0);
+    CHECK((rr0 & 0x08) == 0x00, "After WR0 $10 Reset Ext/Status, RR0[3] must show live dcd_b=0, got %02X", rr0);
+    CHECK(dut->scc_irq_n == 1, "After WR0 $10 Reset Ext/Status, scc_irq_n must clear");
+
+    // 4. RX FIFO RTS threshold=2 check on cross-channel burst
+    dut->scc_ext_loop = 1;
+    scc_wr_reg(true,  4, 0x44); scc_wr_reg(false, 4, 0x44);
+    scc_wr_reg(true, 12, 0x00); scc_wr_reg(true, 13, 0x00); scc_wr_reg(true, 14, 0x01);
+    scc_wr_reg(false,12, 0x00); scc_wr_reg(false,13, 0x00); scc_wr_reg(false,14, 0x01);
+    scc_wr_reg(true,  3, 0xC0); scc_wr_reg(true,  5, 0x6A);
+    scc_wr_reg(false, 3, 0xC1); scc_wr_reg(false, 5, 0x6A);
+    for (int i = 0; i < 30000; i++) tick();
+    CHECK(dut->rts_b == 0, "Empty RX FIFO must assert RTS (rts_b=0)");
+    for (int b = 0; b < 2; b++) {
+        scc_wr(true, true, 0x41 + b);
+        for (int i = 0; i < 3500; i++) tick();
+    }
+    CHECK(dut->rts_b == 1, "2 unread bytes in 3-byte RX FIFO must deassert rts_b=1 for flow-control margin");
+    (void)scc_rd(false, true);
+    CHECK(dut->rts_b == 0, "Draining below 2 bytes must re-assert rts_b=0");
+
+    std::printf("  PASS: 26LS30 HSKo polarity, RTxC 57.6K/115.2K, async CTS/DCD WR15 IRQs & RTS FIFO threshold\n");
+}
+
+int main(int argc, char **argv) {
+    Verilated::commandArgs(argc, argv);
+    dut = new Vscc_top();
+    dut->clk = 0; dut->reset = 1;
+    dut->scc_cs = 0; dut->scc_we = 0; dut->scc_rs = 0; dut->scc_wdata = 0;
+    dut->scc_ext_loop = 0;
+    dut->cts_a = 0; dut->cts_b = 0; dut->dcd_a = 1; dut->dcd_b = 1;
+
+    std::printf("Running standalone Z8530 SCC hardware accuracy unit tests...\n");
+    test_rr2_and_framing();
+    test_handshake_irqs_and_rtxc();
+
+    delete dut;
+    std::printf("scc_tb: TOTAL %llu checks, %llu failures -> %s\n",
+                (unsigned long long)checks_run,
+                (unsigned long long)failures,
+                failures == 0 ? "PASS" : "FAIL");
+    return failures == 0 ? 0 : 1;
+}

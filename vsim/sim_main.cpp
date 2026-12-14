@@ -68,6 +68,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "sim/stb_image_write.h"
 #include "sim/sim_uthernet2.h"
+#include "sim/sim_modem.h"
 
 // Global flag for kernel trace activation (set by APPLEDISK trap)
 // 0=inactive, 1=active (tracing), 2=armed (waiting for driver return to activate)
@@ -219,7 +220,14 @@ bool twgs_flag = false;           // --twgs: Accelerator card = TransWarp GS
 // be captured to a file and replayed through mister_printerd by hand.
 // --uthernet <3|4>: Uthernet II card in that slot, on a virtual network (sim/sim_uthernet2.cpp)
 int uthernet_slot = 0;
+// --modem / --modem-port <port> / --modem-auto-answer / --modem-dir <file>: USRobotics Courier HST Virtual Telnet Modem
+bool modem_enabled_flag = false;
+int  modem_listen_port  = 0;
+bool modem_auto_ans_flag = false;
+std::string modem_dir_file;
 bool serial_port_printer_flag = false;     // false = Modem (ch B), true = Printer (ch A)
+bool ssc_enable_flag = false;              // true = Slot 2 Apple Super Serial Card
+bool ssc_turbo_flag  = false;              // true = Slot 2 SSC 57.6K Turbo mode
 FILE* serial_out_file = nullptr;
 const char* serial_out_path = nullptr;
 int serial_baud = 9600;
@@ -1277,6 +1285,16 @@ int verilate() {
 		top->serial_loopback = serial_loopback_flag ? 1 : 0;
 		top->twgs_card = twgs_flag ? 1 : 0;
 		top->serial_port_printer = serial_port_printer_flag ? 1 : 0;
+		top->ssc_enable = ssc_enable_flag ? 1 : 0;
+		top->ssc_turbo = ssc_turbo_flag ? 1 : 0;
+		top->modem_enable = modem_enabled_flag ? 1 : 0;
+		top->modem_listen_enable = (modem_listen_port > 0) ? 1 : 0;
+		top->modem_auto_answer = modem_auto_ans_flag ? 1 : 0;
+		if (!modem_enabled_flag) {
+			top->uart_rxd = 1;
+			top->uart_cts = 0;
+			top->uart_dsr = 1;
+		}
 		top->uth_slot = uthernet_slot;
 
 		// CPU speed step (--speed). Level signal; zipgs_regs applies it on change.
@@ -4138,6 +4156,8 @@ int verilate() {
 		// stale files from earlier windowed runs.
         if (serial_out_file && CLK_14M.IsRising())
             serial_rx_clock(g_tick14, top->uart_txd);
+        if (modem_enabled_flag && CLK_14M.IsRising())
+            sim_modem_clock(top);
         if (uthernet_slot && CLK_14M.IsRising())
             sim_uthernet2_clock(top);
 
@@ -4769,10 +4789,14 @@ void show_help() {
 	printf("  --uthernet <3|4>              Uthernet II card in slot 3 or 4 on a virtual network\n");
 	printf("  --serial-loopback             Cross-wire SCC ports A<->B (external loopback cable)\n");
 	printf("  --twgs                        Accelerator card = TransWarp GS (default ZipGS)\n");
-	printf("  --serial-port <modem|printer> OSD Serial Port selector (default modem = SCC ch B)\n");
+	printf("  --serial-port <modem|printer|ssc|ssc-turbo> OSD Serial Port selector (default modem)\n");
 	printf("  --printer                     Same as --serial-port printer\n");
 	printf("  --serial-out <file>           Decode the MiSTer UART TX pin (8N1) into <file>\n");
 	printf("  --serial-baud <n>             Baud rate for --serial-out (default 9600)\n");
+	printf("  --modem                       Enable USRobotics Courier HST Virtual Telnet Modem on active serial port\n");
+	printf("  --modem-port <port>           Enable Virtual Modem + listen for incoming Telnet calls on <port>\n");
+	printf("  --modem-auto-answer           Force auto-answer on 1st ring for incoming calls\n");
+	printf("  --modem-dir <file>            Optional speed-dial alias directory (MidiLink.DIR key = host:port format)\n");
 	printf("  --speed <step|MHz>            CPU accelerator speed: 0-4 or 2.8/3.6/4.8/7.2/14.3 (MHz).\n");
 	printf("                                Fast cycles only; I/O + banks E0/E1 stay 1 MHz (ZipGS-style).\n");
 	printf("                                Shares state with the ZipGS $C058-$C05F software interface.\n");
@@ -5049,9 +5073,11 @@ int main(int argc, char** argv, char** env) {
 			printf("Serial loopback enabled - SCC channels A<->B cross-wired (external loopback cable)\n");
 		} else if (strcmp(argv[i], "--serial-port") == 0 && i + 1 < argc) {
 			const char* p = argv[++i];
-			if (strcmp(p, "printer") == 0) serial_port_printer_flag = true;
-			else if (strcmp(p, "modem") == 0) serial_port_printer_flag = false;
-			else { fprintf(stderr, "Error: --serial-port takes 'printer' or 'modem'\n"); return 1; }
+			if (strcmp(p, "printer") == 0) { serial_port_printer_flag = true; ssc_enable_flag = false; ssc_turbo_flag = false; }
+			else if (strcmp(p, "modem") == 0) { serial_port_printer_flag = false; ssc_enable_flag = false; ssc_turbo_flag = false; }
+			else if (strcmp(p, "ssc") == 0) { serial_port_printer_flag = false; ssc_enable_flag = true; ssc_turbo_flag = false; }
+			else if (strcmp(p, "ssc-turbo") == 0) { serial_port_printer_flag = false; ssc_enable_flag = true; ssc_turbo_flag = true; }
+			else { fprintf(stderr, "Error: --serial-port takes 'modem', 'printer', 'ssc', or 'ssc-turbo'\n"); return 1; }
 		} else if (strcmp(argv[i], "--printer") == 0) {
 			serial_port_printer_flag = true;          // older spelling of --serial-port printer
 		} else if (strcmp(argv[i], "--serial-baud") == 0 && i + 1 < argc) {
@@ -5063,6 +5089,22 @@ int main(int argc, char** argv, char** env) {
 			if (!serial_out_file) { perror(serial_out_path); return 1; }
 			atexit(serial_rx_report);
 			printf("Capturing MiSTer UART TX to %s\n", serial_out_path);
+		} else if (strcmp(argv[i], "--modem") == 0) {
+			modem_enabled_flag = true;
+			printf("USRobotics Courier HST Virtual Telnet Modem enabled\n");
+		} else if (strcmp(argv[i], "--modem-port") == 0 && i + 1 < argc) {
+			modem_enabled_flag = true;
+			modem_listen_port = atoi(argv[++i]);
+			if (modem_listen_port <= 0 || modem_listen_port > 65535) {
+				fprintf(stderr, "Error: --modem-port takes 1..65535\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--modem-auto-answer") == 0) {
+			modem_enabled_flag = true;
+			modem_auto_ans_flag = true;
+		} else if (strcmp(argv[i], "--modem-dir") == 0 && i + 1 < argc) {
+			modem_enabled_flag = true;
+			modem_dir_file = argv[++i];
 		} else if (strcmp(argv[i], "--fixed-time") == 0) {
 			if (i + 1 < argc && argv[i+1][0] >= '0' && argv[i+1][0] <= '9') {
 				fixed_time = (time_t)atoll(argv[++i]);
@@ -5296,6 +5338,11 @@ int main(int argc, char** argv, char** env) {
 	// Create core and initialise
 	top = new Vemu();
 	Verilated::commandArgs(argc, argv);
+
+	if (modem_enabled_flag) {
+		sim_modem_init(modem_listen_port, modem_dir_file.empty() ? nullptr : modem_dir_file.c_str());
+		atexit(sim_modem_shutdown);
+	}
 
 	if (dump_vcd_after_frame > -1) {
 #if VM_TRACE_VCD

@@ -38,8 +38,6 @@ module emu
 
 assign ADC_BUS  = 'Z;
 assign USER_OUT = '1;
-//assign {UART_RTS, UART_TXD, UART_DTR} = 0;
-assign UART_DTR = UART_DSR;
 
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 `ifdef DEBUG_DDR_TRACE
@@ -87,7 +85,7 @@ wire [21:0] gamma_bus;
 
 `include "build_id.v" 
 localparam CONF_STR = {
-	"Apple-IIgs;UART19200:9600:4800:2400:1200:300;",
+	"Apple-IIgs;UART115200:57600:38400:19200:9600:4800:2400:1200:300;",
 	"-;",
 	"S0,HDVPO 2MG;",
 	"S1,HDVPO 2MG;",
@@ -95,7 +93,6 @@ localparam CONF_STR = {
 	"S3,WOZDSKDO PO NIB2MG,WOZ 5.25;",
 	"-;",
 	"O[14:12],CPU Speed,2.8 MHz (Std),3.6 MHz,4.8 MHz,7.2 MHz,14.3 MHz;",
-	"O[26],Serial Port,Modem (Slot 2),Printer (Slot 1);",
 	"P1,Accelerator;",
 	"P1-;",
 	"P1O[16:15],Card,ZipGS,TransWarp GS,None (OSD speed only);",
@@ -123,6 +120,12 @@ localparam CONF_STR = {
 	"P3O[32:31],Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
 	"P3O[33],Vertical crop,Off,216p(5x);",
 	"P3O[36:34],Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	"P4,Serial & Modem;",
+	"P4-;",
+	"P4O[41:40],Serial Port,IIgs Modem (S2),Super Serial S2,IIgs Printer S1;",
+	"h1P4O[42],SSC Speed,57.6K Turbo,Stock (19.2K);",
+	"P4O[37],Modem,USR Courier HST,Direct UART;",
+	"h2P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
 	"-;",
 
 	"R0,Warm Reset;",
@@ -199,7 +202,9 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.status(status),
 	// bit0: 1 = TransWarp GS selected -> the delay/CPS toggles hide (a real
 	// TWGS's slowdowns are automatic and always on; the RTL forces them).
-	.status_menumask({15'd0, accel_card == 2'd1}),
+	// bit1: 1 = Super Serial S2 selected -> show SSC Speed option.
+	// bit2: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
+	.status_menumask({13'd0, ~status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -224,9 +229,25 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.ioctl_addr(ioctl_addr),
 	.ioctl_dout(ioctl_dout),
 	.ioctl_index(ioctl_index),
-	.ioctl_wait(ioctl_wait)
+	.ioctl_wait(ioctl_wait),
+
+	.uart_mode(hps_uart_mode),
+	.uart_speed(hps_uart_speed)
 
 );
+
+wire  [7:0] hps_uart_mode;
+wire [31:0] hps_uart_speed;
+// Serial & Modem OSD page (P4):
+//   status[41:40] Serial Port:    0 = IIgs Modem (S2), 1 = Super Serial S2, 2 = IIgs Printer S1
+//   status[42]    SSC Speed:      0 = 57.6K Turbo, 1 = Stock (19.2K / 115.2K ext)
+//   status[37]    Modem:          0 = USR Courier HST (yields only to Linux Console=2 / MIDI=3), 1 = Direct UART
+//   status[39:38] Incoming Calls: 0 = Ring / ATA, 1 = Auto-Answer, 2 = Off
+// Note: MiSTer Main user_io.cpp maps UART Mode 'Modem' (SetUARTMode(4)) to spi code 1 (same as PPP),
+// while Console = 2 and MIDI = 3. Keep USR HST enabled whenever mode != 2 and mode != 3.
+wire modem_enable        = ~status[37] && (hps_uart_mode != 8'd2 && hps_uart_mode != 8'd3);
+wire modem_listen_enable = (status[39:38] != 2'd2);
+wire modem_auto_answer   = (status[39:38] == 2'd1);
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
@@ -343,7 +364,9 @@ wire osd_twgs_snd   = ~status[25];  // 0 = On (TWGS NVRAM config bit3)
 // Reference: Apple IIgs Hardware Reference Chapter 7 (Built-in I/O Ports) and Chapter 8 (Slot Register $C02D).
 // Note: Classic Apple II assigns Slot 1 = Printer, Slot 2 = Modem. Unlike Macintosh (where Ch A=Modem, Ch B=Printer),
 // Apple IIgs uses SCC Channel A for Slot 1 (Printer) and Channel B for Slot 2 (Modem).
-wire serial_port_printer = status[26]; // 0 = Modem (Slot 2), 1 = Printer (Slot 1)
+wire serial_port_printer = (status[41:40] == 2'd2);
+wire ssc_enable          = (status[41:40] == 2'd1);
+wire ssc_turbo           = ssc_enable & ~status[42];
 
 // OSD status write-back ("the OSD is a live display"): when software (Zip CP
 // via $C059/$C05C/$C05D, TWGS via $BC0000) changes the accelerator state, push
@@ -542,7 +565,16 @@ iigs iigs (
 	.UART_RXD(UART_RXD),
 	.UART_RTS(UART_RTS),
 	.UART_CTS(UART_CTS),
+	.UART_DTR(UART_DTR),
+	.UART_DSR(UART_DSR),
 	.serial_port_printer(serial_port_printer),
+	.ssc_enable(ssc_enable),
+	.ssc_turbo(ssc_turbo),
+	.modem_enable(modem_enable),
+	.modem_listen_enable(modem_listen_enable),
+	.modem_auto_answer(modem_auto_answer),
+	.hps_uart_mode(hps_uart_mode),
+	.hps_uart_speed(hps_uart_speed),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),

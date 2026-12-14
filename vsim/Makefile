@@ -142,6 +142,8 @@ V_SRC = \
 	$(RTL)/uart/txuart.v \
 	$(RTL)/scc8530.v \
 	$(RTL)/scc_iigs_wrapper.v \
+	$(RTL)/hayes_modem.sv \
+	$(RTL)/super_serial_card.sv \
 	$(RTL)/mmu.sv \
 	$(RTL)/zipgs_regs.sv \
 	$(RTL)/twgs_regs.sv \
@@ -157,7 +159,7 @@ V_SRC = \
 
 C_SRC = \
 	sim_main.cpp  \
-	sim/sim_bus.cpp sim/sim_blkdevice.cpp sim/sim_clock.cpp sim/sim_console.cpp sim/sim_video.cpp sim/sim_console.cpp sim/sim_input.cpp  sim/sim_audio.cpp sim/iigs_fmt.cpp sim/sim_uthernet2.cpp sim/iigs_uthernet2_model.cpp \
+	sim/sim_bus.cpp sim/sim_blkdevice.cpp sim/sim_clock.cpp sim/sim_console.cpp sim/sim_video.cpp sim/sim_console.cpp sim/sim_input.cpp  sim/sim_audio.cpp sim/iigs_fmt.cpp sim/sim_uthernet2.cpp sim/iigs_uthernet2_model.cpp sim/sim_modem.cpp \
 	sim/imgui/imgui_impl_sdl.cpp sim/imgui/imgui_impl_opengl2.cpp sim/imgui/imgui_draw.cpp sim/imgui/imgui_widgets.cpp sim/imgui/imgui_tables.cpp sim/imgui/imgui.cpp sim/imgui/ImGuiFileDialog.cpp sim/imgui/implot.cpp sim/imgui/implot_items.cpp
 
 VOUT = obj_dir/Vemu.cpp
@@ -182,6 +184,27 @@ mmutest:
 	(cd obj_dir_mmu; make -f Vmmu.mk)
 	./obj_dir_mmu/Vmmu_tb
 
+V_NOWARN_DECL ?= $(shell $(V) --lint-only -Wno-USEBEFOREDECL 2>&1 | grep -q "Unknown warning" || echo -Wno-USEBEFOREDECL)
+
+# Standalone Z8530 SCC hardware accuracy unit test.
+scctest:
+	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl --top-module scc_top --Mdir ./obj_dir_scc8530 -CFLAGS "-O2" \
+		rtl/scc_top.sv ../rtl/scc8530.v ../rtl/uart/rxuart.v ../rtl/uart/txuart.v scc_tb.cpp -o Vscc_tb
+	(cd obj_dir_scc8530; make -f Vscc_top.mk)
+	./obj_dir_scc8530/Vscc_tb
+
+# Standalone USRobotics Courier HST Virtual Telnet Modem unit test.
+modemtest:
+	$V -cc --exe --top-module hayes_modem -GGUARD_TICKS=20000 -GRING_TICKS=250000 --Mdir ./obj_dir_modem -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/uart +incdir+../rtl -CFLAGS "-O2" ../rtl/dpram.sv ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/hayes_modem.sv modem_tb.cpp -o Vmodem_tb
+	(cd obj_dir_modem; make -f Vhayes_modem.mk)
+	./obj_dir_modem/Vmodem_tb
+
+# Standalone Slot 2 Super Serial Card + USRobotics HST Virtual Modem integration test.
+ssctest:
+	$V -cc --exe --top-module ssc_modem_top --Mdir ./obj_dir_ssc -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/uart +incdir+../rtl -CFLAGS "-O2" rtl/ssc_modem_top.sv ../rtl/dpram.sv ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/super_serial_card.sv ../rtl/hayes_modem.sv ssc_modem_tb.cpp -o Vssc_modem_tb
+	(cd obj_dir_ssc; make -f Vssc_modem_top.mk)
+	./obj_dir_ssc/Vssc_modem_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu
+	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_modem obj_dir_ssc

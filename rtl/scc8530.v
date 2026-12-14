@@ -67,9 +67,19 @@ module scc
 	input	cts_b, /* Active low (0 = Clear to Send, 1 = Busy) */
 	output	rts_b, /* Active low (0 = Ready to receive, 1 = Buffer full) */
 
-	/* DCD for both ports are hijacked by mouse interface */
-	input	dcd_a, /* We don't synchronize those inputs */
+	/* DCD inputs (1 = Carrier Detected, 0 = No Carrier) */
+	input	dcd_a,
 	input	dcd_b,
+
+	/* DTR outputs (active low: 0 = DTR asserted when WR5[7]=1, 1 = deasserted) */
+	output	dtr_a,
+	output	dtr_b,
+
+	/* Active UART timing/framing setup exported for Virtual Hayes Modem auto-baud */
+	output [23:0]	baud_divid_a,
+	output [23:0]	baud_divid_b,
+	output [30:0]	uart_setup_a,
+	output [30:0]	uart_setup_b,
 
 	/* Write request */
 	output	wreq
@@ -141,6 +151,8 @@ module scc
 	reg [5:0] 	wr9;
 	reg [7:0] 	wr10_a;
 	reg [7:0] 	wr10_b;
+	reg [7:0] 	wr11_a;
+	reg [7:0] 	wr11_b;
 	reg [7:0] 	wr12_a;
 	reg [7:0] 	wr12_b;
 	reg [7:0] 	wr13_a;
@@ -637,6 +649,22 @@ module scc
 		end		
 	end
 
+	/* WR11
+	 * Reset: 0x08 (RxC = RTxC [00], TxC = TRxC [01]) per Z85C30 spec
+	 */
+	always@(posedge clk) begin
+		if (reset || reset_a)
+		  wr11_a <= 8'h08;
+		else if (cen && wreg_a && rindex_latch == 11)
+		  wr11_a <= wdata;
+	end
+	always@(posedge clk) begin
+		if (reset || reset_b)
+		  wr11_b <= 8'h08;
+		else if (cen && wreg_b && rindex_latch == 11)
+		  wr11_b <= wdata;
+	end
+
 	/* WR12
 	 * Reset: Unchanged
 	 */
@@ -783,14 +811,19 @@ module scc
 	end
 `endif
 	/* RR0 */
+	wire cts_live_a = local_loopback_a ? 1'b1 : ~cts;
+	wire dcd_live_a = local_loopback_a ? 1'b1 :  dcd_a;
+	wire cts_live_b = local_loopback_b ? 1'b1 : ~cts_b;
+	wire dcd_live_b = local_loopback_b ? 1'b1 :  dcd_b;
+
 	assign rr0_a = { 1'b0, /* Break */
-			 eom_latch_a, /* Tx Underrun/EOM - use latch instead of hardcoded 1 */
-			 1'b1, /* CTS - hardcode to 1 (always ready) to prevent ROM HardCheck/Finder hang */
+			 eom_latch_a, /* Tx Underrun/EOM */
+			 latch_open_a ? cts_live_a : cts_latch_a, /* CTS */
 			 1'b0, /* Sync/Hunt */
-			 1'b1, /* DCD - hardcode to 1 (carrier detected) */
-			 tx_empty_latch_a, /* Tx Empty - use latch like Clemens does */
-			 zc_status_a, /* Zero Count - BRG down-counter reached 0 */
-			 (rx_queue_pos_a > 0)  /* Rx Available - based on FIFO not empty */
+			 latch_open_a ? dcd_live_a : dcd_latch_a, /* DCD */
+			 tx_empty_latch_a, /* Tx Empty */
+			 zc_status_a, /* Zero Count */
+			 (rx_queue_pos_a > 0)  /* Rx Available */
 			 };
 
 	// Debug: Show RR0 composition when reading from control register
@@ -803,20 +836,49 @@ module scc
 	end
 `endif
 	assign rr0_b = { 1'b0, /* Break */
-			 eom_latch_b, /* Tx Underrun/EOM - use latch instead of hardcoded 1 */
-			 1'b1, /* CTS - hardcode to 1 (always ready) */
+			 eom_latch_b, /* Tx Underrun/EOM */
+			 latch_open_b ? cts_live_b : cts_latch_b, /* CTS */
 			 1'b0, /* Sync/Hunt */
-			 1'b1, /* DCD - HARDCODED to 1 (no modem on channel B) */
-			 tx_empty_latch_b, /* Tx Empty - use latch */
-			 zc_status_b, /* Zero Count - BRG down-counter reached 0 */
-			 (rx_queue_pos_b > 0)  /* Rx Available - based on FIFO not empty */
+			 latch_open_b ? dcd_live_b : dcd_latch_b, /* DCD */
+			 tx_empty_latch_b, /* Tx Empty */
+			 zc_status_b, /* Zero Count */
+			 (rx_queue_pos_b > 0)  /* Rx Available */
 			 };
+
+	// Latched RX error flags for RR1 (cleared by WR0 Error Reset cmd 3'b110 or channel reset).
+	// Note: rxuart clears o_parity_err/o_frame_err on the same posedge it asserts o_wr, so sample 1-clk delayed too.
+	reg rx_parity_err_lat_a, rx_frame_err_lat_a;
+	reg rx_parity_err_lat_b, rx_frame_err_lat_b;
+	reg parity_err_a_d, frame_err_a_d, parity_err_b_d, frame_err_b_d;
+	wire do_errreset_a = wreg_a & (rindex_latch == 0) & (wdata[5:3] == 3'b110);
+	wire do_errreset_b = wreg_b & (rindex_latch == 0) & (wdata[5:3] == 3'b110);
+
+	always @(posedge clk) begin
+		parity_err_a_d <= parity_err_a;
+		frame_err_a_d  <= frame_err_a;
+		parity_err_b_d <= parity_err_b;
+		frame_err_b_d  <= frame_err_b;
+		if (reset || reset_a || do_errreset_a) begin
+			rx_parity_err_lat_a <= 1'b0;
+			rx_frame_err_lat_a  <= 1'b0;
+		end else if (rx_wr_a) begin
+			if (parity_err_a | parity_err_a_d) rx_parity_err_lat_a <= 1'b1;
+			if (frame_err_a  | frame_err_a_d)  rx_frame_err_lat_a  <= 1'b1;
+		end
+		if (reset || reset_b || do_errreset_b) begin
+			rx_parity_err_lat_b <= 1'b0;
+			rx_frame_err_lat_b  <= 1'b0;
+		end else if (rx_wr_b) begin
+			if (parity_err_b | parity_err_b_d) rx_parity_err_lat_b <= 1'b1;
+			if (frame_err_b  | frame_err_b_d)  rx_frame_err_lat_b  <= 1'b1;
+		end
+	end
 
 	/* RR1 */
 	assign rr1_a = { 1'b0, /* End of frame */
-			 1'b0,//frame_err_a, /* CRC/Framing error */
-			 1'b0, /* Rx Overrun error */
-			 1'b0,//parity_err_a, /* Parity error */
+			 rx_frame_err_lat_a,  /* CRC/Framing error */
+			 1'b0,                /* Rx Overrun error */
+			 rx_parity_err_lat_a, /* Parity error */
 			 1'b0, /* Residue code 2 (bit 3) - 0 in async mode */
 			 1'b0, /* Residue code 1 (bit 2) - 0 in async mode */
 			 1'b0, /* Residue code 0 (bit 1) - 0 in async mode */
@@ -824,22 +886,23 @@ module scc
 			 };
 
 assign rr1_b = { 1'b0, /* End of frame */
-            1'b0, /* CRC/Framing error */
-            1'b0, /* Rx Overrun error */
-            1'b0, /* Parity error */
+            rx_frame_err_lat_b,  /* CRC/Framing error */
+            1'b0,                /* Rx Overrun error */
+            rx_parity_err_lat_b, /* Parity error */
             1'b0, /* Residue code 2 (bit 3) - 0 in async mode */
             1'b0, /* Residue code 1 (bit 2) - 0 in async mode */
             1'b0, /* Residue code 0 (bit 1) - 0 in async mode */
             ~tx_busy_b  /* All sent */
             };
 	
-    /* RR2 (Chan B only, A is just WR2)
-     * In Vector Includes Status mode (WR9.VIS=1), place status code into bits 6:4.
-     * Our tests mask &0x70 and expect 0x10 for TX pending (100b).
+    /* RR2 (Chan B returns status-modified vector; Chan A returns unmodified WR2).
+     * Z8530 spec:
+     *   WR9[4] (SH/SL) == 0 (Status Low):  bits [3:1] <= {V3, V2, V1}
+     *   WR9[4] (SH/SL) == 1 (Status High): bits [6:4] <= {V1, V2, V3} (bit-reversed!)
      */
     assign rr2_b = wr9[4]
-                   ? { wr2[7], rr2_vec_stat[2:0], wr2[3:0] }
-                   : wr2;
+                   ? { wr2[7], rr2_vec_stat[0], rr2_vec_stat[1], rr2_vec_stat[2], wr2[3:0] }
+                   : { wr2[7:4], rr2_vec_stat[2:0], wr2[0] };
 	
 
 	/* RR3 (Chan A only) */
@@ -1078,12 +1141,15 @@ end
 	assign do_extreset_b = wreg_b & (rindex_latch == 0) & (wdata[5:3] == 3'b010);
 
 	/* Internal IP bit set if latch different from source and
-	 * corresponding interrupt is enabled in WR15
+	 * corresponding interrupt is enabled in WR15.
+	 * Note: External pin changes must latch & assert IRQ asynchronously to cep (cs),
+	 * because DCD/CTS transitions happen while the CPU is not accessing $C038-$C03B!
 	 */
-	assign dcd_ip_a = (dcd_a != dcd_latch_a) & wr15_a[3];
-	assign cts_ip_a = 1'b0;
-	assign dcd_ip_b = (dcd_b != dcd_latch_b) & wr15_b[3];
-	assign cts_ip_b = 1'b0;
+	wire cts_ip_b;
+	assign dcd_ip_a = (dcd_live_a != dcd_latch_a) & wr15_a[3];
+	assign cts_ip_a = (cts_live_a != cts_latch_a) & wr15_a[5];
+	assign dcd_ip_b = (dcd_live_b != dcd_latch_b) & wr15_b[3];
+	assign cts_ip_b = (cts_live_b != cts_latch_b) & wr15_b[5];
 
 	/* Latches close when an enabled IP bit is set and latches
 	 * are currently open
@@ -1092,25 +1158,21 @@ end
 	assign do_latch_b = latch_open_b & (dcd_ip_b | cts_ip_b);
 
 	/* "Master" interrupt, set when latch close & WR1[0] is set */
-	always@(posedge clk) begin  // sync reset: reset/reset_a/b are decoded from bus signals and can glitch
-		if (reset)
-		  ex_irq_ip_a <= 0;
-		else if(cep) begin
-			if (do_extreset_a)
-			  ex_irq_ip_a <= 0;
-			else if (do_latch_a && wr1_a[0])
-			  ex_irq_ip_a <= 1;
-		end
+	always@(posedge clk) begin
+		if (reset || reset_a)
+		  ex_irq_ip_a <= 1'b0;
+		else if (cep && do_extreset_a)
+		  ex_irq_ip_a <= 1'b0;
+		else if (do_latch_a && wr1_a[0])
+		  ex_irq_ip_a <= 1'b1;
 	end
-	always@(posedge clk) begin  // sync reset: reset/reset_a/b are decoded from bus signals and can glitch
-		if (reset)
-		  ex_irq_ip_b <= 0;
-		else if(cep) begin
-			if (do_extreset_b)
-			  ex_irq_ip_b <= 0;
-			else if (do_latch_b && wr1_b[0])
-			  ex_irq_ip_b <= 1;
-		end
+	always@(posedge clk) begin
+		if (reset || reset_b)
+		  ex_irq_ip_b <= 1'b0;
+		else if (cep && do_extreset_b)
+		  ex_irq_ip_b <= 1'b0;
+		else if (do_latch_b && wr1_b[0])
+		  ex_irq_ip_b <= 1'b1;
 	end
 
 	/* Baud Rate Generator 16-bit down counter + Zero Count (per Zilog spec:
@@ -1192,51 +1254,41 @@ end
 		end
 	end
 
-	/* Latch open/close control */
-	always@(posedge clk) begin  // sync reset: reset/reset_a/b are decoded from bus signals and can glitch
-		if (reset)
-		  latch_open_a <= 1;
-		else if(cep) begin
-			if (do_extreset_a)
-			  latch_open_a <= 1;
-			else if (do_latch_a)
-			  latch_open_a <= 0;
-		end
-	end
-	always@(posedge clk) begin  // sync reset: reset/reset_a/b are decoded from bus signals and can glitch
-		if (reset)
-		  latch_open_b <= 1;
-		else if(cep) begin
-			if (do_extreset_b)
-			  latch_open_b <= 1;
-			else if (do_latch_b)
-			  latch_open_b <= 0;
-		end
-	end
-
-	/* Latches proper */
-	always@(posedge clk) begin  // sync reset: reset/reset_a/b are decoded from bus signals and can glitch
+	/* Latch open/close control & status latches */
+	always@(posedge clk) begin
 		if (reset || reset_a) begin
-			// Initialize latches to match actual signal values
-			dcd_latch_a <= 1;
-			cts_latch_a <= 1;
-		end else if(cep) begin
-			if (do_latch_a) begin
-			  dcd_latch_a <= dcd_a;
-			  cts_latch_a <= 1'b1;
-			end
+			latch_open_a <= 1'b1;
+			dcd_latch_a  <= dcd_live_a;
+			cts_latch_a  <= cts_live_a;
+		end else if (cep && do_extreset_a) begin
+			latch_open_a <= 1'b1;
+			dcd_latch_a  <= dcd_live_a;
+			cts_latch_a  <= cts_live_a;
+		end else if (do_latch_a) begin
+			latch_open_a <= 1'b0;
+			dcd_latch_a  <= dcd_live_a;
+			cts_latch_a  <= cts_live_a;
+		end else if (latch_open_a) begin
+			dcd_latch_a  <= dcd_live_a;
+			cts_latch_a  <= cts_live_a;
 		end
 	end
-	always@(posedge clk) begin  // sync reset: reset/reset_a/b are decoded from bus signals and can glitch
+	always@(posedge clk) begin
 		if (reset || reset_b) begin
-			// Initialize latch to match actual signal value
-			dcd_latch_b <= 1;
-			cts_latch_b <= 1;
-		end else if(cep) begin
-			if (do_latch_b) begin
-			  dcd_latch_b <= dcd_b;
-			  cts_latch_b <= 1'b1;
-			end
+			latch_open_b <= 1'b1;
+			dcd_latch_b  <= dcd_live_b;
+			cts_latch_b  <= cts_live_b;
+		end else if (cep && do_extreset_b) begin
+			latch_open_b <= 1'b1;
+			dcd_latch_b  <= dcd_live_b;
+			cts_latch_b  <= cts_live_b;
+		end else if (do_latch_b) begin
+			latch_open_b <= 1'b0;
+			dcd_latch_b  <= dcd_live_b;
+			cts_latch_b  <= cts_live_b;
+		end else if (latch_open_b) begin
+			dcd_latch_b  <= dcd_live_b;
+			cts_latch_b  <= cts_live_b;
 		end
 	end
 
@@ -1358,16 +1410,19 @@ end
 //wr_3_a
 //wr_3_b
 // bit 
-wire parity_ena_a= wr4_a[0];
-wire parity_even_a= wr4_a[1];
-reg [1:0] stop_bits_a= 2'b00;
-reg [1:0] bit_per_char_a = 2'b00;
+wire parity_ena_a   = wr4_a[0];
+wire parity_even_a  = wr4_a[1];
+wire tx_dblstop_a   = (wr4_a[3:2] == 2'b11);
+// Z8530 word width: 00=5b, 01=7b, 10=6b, 11=8b -> wbuart: 11=5b, 01=7b, 10=6b, 00=8b = {~z[0], ~z[1]}
+wire [1:0] rx_bpc_a = {~wr3_a[6], ~wr3_a[7]};
+wire [1:0] tx_bpc_a = {~wr5_a[5], ~wr5_a[6]};
 
-// Channel B parity and bit size configuration (from WR4_B)
-wire parity_ena_b= wr4_b[0];
-wire parity_even_b= wr4_b[1];
-reg [1:0] stop_bits_b= 2'b00;
-reg [1:0] bit_per_char_b = 2'b00;
+// Channel B parity, stop-bit, and character width configuration
+wire parity_ena_b   = wr4_b[0];
+wire parity_even_b  = wr4_b[1];
+wire tx_dblstop_b   = (wr4_b[3:2] == 2'b11);
+wire [1:0] rx_bpc_b = {~wr3_b[6], ~wr3_b[7]};
+wire [1:0] tx_bpc_b = {~wr5_b[5], ~wr5_b[6]};
 /*
 76543210
 data>>2 & 3
@@ -1449,10 +1504,10 @@ wire sim_ext_loop_fast = 1'b0;
                 // Multiplier from WR4[7:6]: 00->1, 01->16, 10->32, 11->64
                 reg [7:0] mult;
                 case (wr4_a[7:6])
-                        2'b00: mult <= 8'd1;
-                        2'b01: mult <= 8'd16;
-                        2'b10: mult <= 8'd32;
-                        default: mult <= 8'd64;
+                        2'b00: mult = 8'd1;
+                        2'b01: mult = 8'd16;
+                        2'b10: mult = 8'd32;
+                        default: mult = 8'd64;
                 endcase
                 // BRG enable from WR14[0] (ROM uses WR14=$01 here)
                 if (wr14_a[0]) begin
@@ -1495,8 +1550,14 @@ wire sim_ext_loop_fast = 1'b0;
                             else
                                 baud_divid_speed_a <= cpb[23:0];
                         end
+                end else if (wr11_a[4:3] == 2'b00 && wr4_a[7:6] != 2'b00) begin
+                        // BRG disabled, TxC sourced directly from 3.6864 MHz RTxC crystal:
+                        // x16 = 230,400 bps (62), x32 = 115,200 bps (124), x64 = 57,600 bps (248)
+                        reg [31:0] cpb_rtxc_a;
+                        cpb_rtxc_a = ({24'd0, mult} * 32'd497) >> 7;
+                        baud_divid_speed_a <= (cpb_rtxc_a[23:0] == 24'd0) ? 24'd1 : cpb_rtxc_a[23:0];
                 end else begin
-                        // BRG disabled: default to a safe divider (9600 baud)
+                        // BRG disabled & uninitialized: default to a safe divider (9600 baud)
                         baud_divid_speed_a <= 24'd1492;
                 end
         end
@@ -1505,9 +1566,9 @@ wire sim_ext_loop_fast = 1'b0;
 reg [23:0] baud_divid_speed_a = 24'd1492;
 wire tx_busy_a;
 wire rx_wr_a;
-wire [30:0] uart_setup_rx_a = { 1'b0, bit_per_char_a, 1'b0, parity_ena_a, 1'b0, parity_even_a, baud_divid_speed_a  } ;
-// Bit 30=1 disables hardware flow control (since we tie CTS to constant)
-wire [30:0] uart_setup_tx_a = { 1'b1, bit_per_char_a, 1'b0, parity_ena_a, 1'b0, parity_even_a, baud_divid_speed_a  } ;
+wire [30:0] uart_setup_rx_a = { 1'b0, rx_bpc_a, 1'b0,         parity_ena_a, 1'b0,  parity_even_a, baud_divid_speed_a };
+// Bit 30=1 disables hardware flow control; note txuart i_setup[24] is parity_odd (~parity_even)!
+wire [30:0] uart_setup_tx_a = { 1'b1, tx_bpc_a, tx_dblstop_a, parity_ena_a, 1'b0, ~parity_even_a, baud_divid_speed_a };
 //wire [30:0] uart_setup_rx_a = { 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, baud_divid_speed_a  } ;
 //wire [30:0] uart_setup_tx_a = { 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, baud_divid_speed_a  } ;
 
@@ -1545,9 +1606,9 @@ end
 reg [23:0] baud_divid_speed_b = 24'd1492;
 wire tx_busy_b;
 wire rx_wr_b;
-wire [30:0] uart_setup_rx_b = { 1'b0, bit_per_char_b, 1'b0, parity_ena_b, 1'b0, parity_even_b, baud_divid_speed_b  } ;
-// Bit 30=1 disables hardware flow control (since we tie CTS to constant)
-wire [30:0] uart_setup_tx_b = { 1'b1, bit_per_char_b, 1'b0, parity_ena_b, 1'b0, parity_even_b, baud_divid_speed_b  } ;
+wire [30:0] uart_setup_rx_b = { 1'b0, rx_bpc_b, 1'b0,         parity_ena_b, 1'b0,  parity_even_b, baud_divid_speed_b };
+// Bit 30=1 disables hardware flow control; note txuart i_setup[24] is parity_odd (~parity_even)!
+wire [30:0] uart_setup_tx_b = { 1'b1, tx_bpc_b, tx_dblstop_b, parity_ena_b, 1'b0, ~parity_even_b, baud_divid_speed_b };
 
 wire auto_echo_b = wr14_b[3];
 wire tx_internal_b;  // Internal TX signal
@@ -1623,10 +1684,10 @@ end
 always @(posedge clk) begin
     reg [7:0] mult_b;
     case (wr4_b[7:6])
-        2'b00: mult_b <= 8'd1;
-        2'b01: mult_b <= 8'd16;
-        2'b10: mult_b <= 8'd32;
-        default: mult_b <= 8'd64;
+        2'b00: mult_b = 8'd1;
+        2'b01: mult_b = 8'd16;
+        2'b10: mult_b = 8'd32;
+        default: mult_b = 8'd64;
     endcase
     if (wr14_b[0]) begin
         reg [15:0] n_b;
@@ -1650,8 +1711,14 @@ always @(posedge clk) begin
             cpb_b = (mult_n_b * 32'd497) >> 7;
             baud_divid_speed_b <= (cpb_b[23:0] == 24'd0) ? 24'd1 : cpb_b[23:0];
         end
+    end else if (wr11_b[4:3] == 2'b00 && wr4_b[7:6] != 2'b00) begin
+        // BRG disabled, TxC sourced directly from 3.6864 MHz RTxC crystal:
+        // x16 = 230,400 bps (62), x32 = 115,200 bps (124), x64 = 57,600 bps (248)
+        reg [31:0] cpb_rtxc_b;
+        cpb_rtxc_b = ({24'd0, mult_b} * 32'd497) >> 7;
+        baud_divid_speed_b <= (cpb_rtxc_b[23:0] == 24'd0) ? 24'd1 : cpb_rtxc_b[23:0];
     end else begin
-        // BRG disabled: default to 9600 baud divisor
+        // BRG disabled & uninitialized: default to 9600 baud divisor
         baud_divid_speed_b <= 24'd1492;
     end
 end
@@ -1742,8 +1809,16 @@ rxuart rxuart_a (
 	.o_frame_err(frame_err_a),
 	.o_ck_uart()
 	);
-// TX UART reset signal - combines channel reset with config register writes
-wire txuart_reset_a = (reset_a|reset_hw) | (cen && wreg_a && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14));
+// Delay config-triggered TXUART reset by 2 clocks so wr4/wr5 and baud_divid_speed
+// have updated before txuart samples i_setup on reset release.
+reg [1:0] tx_cfg_rst_a = 2'b00;
+always @(posedge clk) begin
+	if (reset_a | reset_hw)
+		tx_cfg_rst_a <= 2'b00;
+	else
+		tx_cfg_rst_a <= {tx_cfg_rst_a[0], (cen && wreg_a && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))};
+end
+wire txuart_reset_a = (reset_a|reset_hw) | tx_cfg_rst_a[1];
 
 always @(posedge clk)
 if (cen && wreg_a && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))
@@ -1782,7 +1857,14 @@ rxuart rxuart_b (
 	.o_ck_uart()
 	);
 
-wire txuart_reset_b = (reset_b|reset_hw) | (cen && wreg_b && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14));
+reg [1:0] tx_cfg_rst_b = 2'b00;
+always @(posedge clk) begin
+	if (reset_b | reset_hw)
+		tx_cfg_rst_b <= 2'b00;
+	else
+		tx_cfg_rst_b <= {tx_cfg_rst_b[0], (cen && wreg_b && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))};
+end
+wire txuart_reset_b = (reset_b|reset_hw) | tx_cfg_rst_b[1];
 
 always @(posedge clk)
 if (cen && wreg_b && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))
@@ -1804,11 +1886,19 @@ txuart txuart_b
 // External TX output for Channel B
 assign txd_b_out = tx_internal_b;
 
-	// RTS outputs (active low): 0 = ready to receive (FIFO has space), 1 = throttle (FIFO full)
-	assign rts   = (rx_queue_pos_a >= 3);
-	assign rts_b = (rx_queue_pos_b >= 3);
+	// RTS outputs (active low): 0 = ready to receive, 1 = throttle when >=2 of 3 RX FIFO slots occupied
+	assign rts   = (rx_queue_pos_a >= 2);
+	assign rts_b = (rx_queue_pos_b >= 2);
+	// DTR/HSKo outputs (active low, Mini-DIN-8 Pin 1 HSKo):
+	// On the Apple IIgs motherboard, Z8530 /DTR (~WR5[7]) passes through an
+	// inverting 26LS30 RS-422/232 driver onto HSKo, so WR5[7]=0 asserts HSKo
+	// (0 = ready / DTR on) and WR5[7]=1 drops HSKo (1 = flow-off / DTR off),
+	// matching ProTERM 3.1 PT3.CODE0 ($0916) and Apple IIgs serial drivers.
+	assign dtr_a = wr5_a[7];
+	assign dtr_b = wr5_b[7];
+	assign baud_divid_a = baud_divid_speed_a;
+	assign baud_divid_b = baud_divid_speed_b;
+	assign uart_setup_a = uart_setup_rx_a;
+	assign uart_setup_b = uart_setup_rx_b;
 	assign wreq = 1;
-
-	// Unused external CTS inputs (flow control handled by software/ROM polling RR0)
-	wire _unused_cts = &{1'b0, cts, cts_b, 1'b0};
 endmodule
