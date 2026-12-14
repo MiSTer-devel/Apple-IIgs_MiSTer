@@ -419,10 +419,7 @@ module iigs
 
   // Slot HDD handled externally in top.v; no internal state here
 
-  logic [7:0]         snd_din;
   logic [7:0]         snd_dout;
-  logic [1:0]         snd_addr;
-  logic               snd_rw, snd_strobe;
 
   // SCC (Serial Communications Controller) signals
   logic [7:0]         scc_din;
@@ -868,6 +865,8 @@ module iigs
           12'h037: io_dout = 'h0; // from gsplus
           12'h038, 12'h039, 12'h03a, 12'h03b:
             io_dout = scc_dout_reg;
+          12'h03c, 12'h03d, 12'h03e, 12'h03f:
+            io_dout = snd_dout;
           12'h041: io_dout = INTEN;
           12'h044, 12'h045: io_dout = 8'h00; // MMDELTAX/Y (read by AppleTalk)
           12'h046: io_dout = {irq_pending[7:6], AN3, irq_pending[4:0]};
@@ -893,7 +892,6 @@ module iigs
         if (adb_strobe)  io_dout = adb_dout;
         if (prtc_strobe) io_dout = prtc_dout;
         if (iwm_strobe)  io_dout = iwm_dout;
-        if (snd_strobe)  io_dout = snd_dout;
     end // block: io_read
 
   // IO side effects (reset, write, address-sensitive)
@@ -1001,8 +999,6 @@ module iigs
 `endif
     end
     iwm_strobe <= 1'b0;
-
-    snd_strobe <= 1'b0;
 
     // Handle SCC read response (same cycle pattern like other peripherals)
     if (scc_cs & ~we) begin
@@ -1149,12 +1145,9 @@ module iigs
 		end
             end
             12'h03c, 12'h03d, 12'h03e, 12'h03f: begin
-              snd_rw <= 1'b1;
-              snd_strobe <= 1'b1;
-              snd_addr <= addr[1:0];
-              snd_din <= dout;
 `ifdef DEBUG_IO
-              $display("SOUND WR %03h <= %02h (SNDCTL/DATA/APL/APH)", addr[11:0], dout);
+              if (phi2)
+                $display("SOUND WR %03h <= %02h (SNDCTL/DATA/APL/APH)", addr[11:0], dout);
 `endif
             end
             12'h041: begin
@@ -1440,9 +1433,6 @@ module iigs
             end
 
             12'h03c, 12'h03d, 12'h03e, 12'h03f: begin
-              snd_addr <= addr[1:0];
-              snd_rw <= 1'b0;
-              snd_strobe <= 1'b1;
             end
 `ifdef DEBUG_IRQ
             12'h041: begin $display("read INTEN %x",INTEN);end
@@ -2689,16 +2679,17 @@ wire ready_out;
         .ram_we(HDD_RAM_WE)
     );
 */
+  wire snd_io_sel = io_valid & (addr_bef[11:2] == 10'h00F);
   sound snd(
             .ca(),
             .CLK_14M(CLK_14M),
             .clk_7M_en(clk_7M_en),
             .ph0_en(phi2 & ~hdd_dma & ~mem_stall & ~uth_stall & ~snd_busy_stall),
             .reset(reset),
-            .select(snd_strobe),
-            .wr(snd_rw),
-            .host_addr(snd_addr),
-            .host_data_in(snd_din),
+            .select(snd_io_sel),
+            .wr(we),
+            .host_addr(addr_bef[1:0]),
+            .host_data_in(dout),
             .host_data_out(snd_dout),
             .sound_out_l(AUDIO_L),
             .sound_out_r(AUDIO_R),

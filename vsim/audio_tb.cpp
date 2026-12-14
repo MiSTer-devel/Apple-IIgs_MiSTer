@@ -347,12 +347,12 @@ int main(int argc, char** argv) {
     int16_t mono_r = (int16_t)h.dut.sound_out_r;
     CHECK(mono_l > 4000 && mono_l == mono_r, "Auto-Mono failed: L=%d R=%d", mono_l, mono_r);
 
-    // Strict Stereo Card mode (audio_mode = 1): CA0=0 -> Right only (Left has only speaker bias)
+    // Strict Stereo Card mode (audio_mode = 1): CA0=0 -> Right only (Left settles to 0 with no DC bias!)
     h.dut.audio_mode = 1;
-    h.tick(16 * 1000);
+    h.tick(16 * 3000);
     int16_t st_l = (int16_t)h.dut.sound_out_l;
     int16_t st_r = (int16_t)h.dut.sound_out_r;
-    CHECK(st_r > 4000 && st_l < 0, "Strict Stereo Card routing failed: L=%d R=%d", st_l, st_r);
+    CHECK(st_r > 4000 && std::abs(st_l) <= 2, "Strict Stereo Card routing failed: L=%d R=%d", st_l, st_r);
 
     // Sub-ms $C03C vol=0 blip immunity vs full mute glide
     h.dut.audio_mode = 0;
@@ -371,8 +371,8 @@ int main(int argc, char** argv) {
     // Saturation test (no 16-bit wrap-around to negative when 2 loud oscillators align at max vol!)
     h.reset();
     for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0xFF); // +127
-    h.doc_write(0xE1, 1 << 1); // Only 2 oscillators enabled -> massive per-slot duty cycle!
-    h.dut.speaker_state = 1;   // +speaker_raw too
+    h.doc_write(0xE1, 1 << 1); // Only 2 oscillators enabled
+    h.dut.speaker_state = 1;
     for (int o = 0; o <= 1; o++) {
         h.doc_write(0x00 + o, 0x00); h.doc_write(0x20 + o, 0x01); h.doc_write(0x40 + o, 0xFF);
         h.doc_write(0x80 + o, 0x01); h.doc_write(0xC0 + o, 0x00); h.doc_write(0xA0 + o, 0x00);
@@ -396,6 +396,312 @@ int main(int argc, char** argv) {
     h.tick(16 * 40);
     CHECK((h.doc_read(0xA0) & 1) == 1, "Osc 0 failed to halt on $00 byte");
     CHECK(h.doc_read(0x60) == 0xFF, "Data reg $60 latched 0x00 instead of retaining last non-zero byte (0x%02X)", h.doc_read(0x60));
+
+    // -------------------------------------------------------------------------
+    // Test 5: SoundGLU 16-Bit Native Write Race (STA $C03D M=0 -> $C03D then $C03E
+    //         0 ticks apart across all 16 clock phases), Mid-Flight $C03C Mode Switch,
+    //         and Physical $C03C Write-Only Bits [4:0] == 0x1F Readback (MAME #15626)
+    // -------------------------------------------------------------------------
+    h.reset();
+    for (int v = 0; v < 16; v++) {
+        h.glu_write(0, 0x00 | v);
+        uint8_t ctl_rb = h.glu_read(0);
+        CHECK((ctl_rb & 0x7F) == 0x1F, "$C03C readback for vol=%d expected 0x1F low bits, got 0x%02X", v, ctl_rb);
+        h.glu_write(0, 0x60 | v);
+        ctl_rb = h.glu_read(0);
+        CHECK((ctl_rb & 0x7F) == 0x7F, "$C03C readback for RAM+AutoInc vol=%d expected 0x7F, got 0x%02X", v, ctl_rb);
+    }
+
+    // 16-bit STA $C03D (M=0): 14-tick write to $C03D immediately followed (0-tick gap)
+    // by 14-tick write to $C03E across all 16 DOC clock phases, with auto-inc both OFF and ON
+    for (int auto_inc = 0; auto_inc <= 1; auto_inc++) {
+        for (int phase = 0; phase < 16; phase++) {
+            h.reset();
+            h.tick(phase);
+            h.doc_write(0x05, 0x11);
+            h.doc_write(0x09, 0x22);
+            h.glu_write(0, (auto_inc ? 0x20 : 0x00) | 0x0F);
+            h.glu_write(2, 0x05); // target reg = $05
+            h.tick(phase);        // sweep exact phase at $C03D entry
+            // 16-bit STA $C03D: low byte 0xA5 -> $C03D, high byte 0x09 -> $C03E immediately!
+            h.glu_write(1, 0xA5, 14);
+            h.glu_write(2, 0x09, 14);
+            h.tick(24);
+            CHECK(h.glu_read(2) == 0x09, "16-bit STA $C03D (auto=%d phase=%d): SNDAPL expected 0x09 got 0x%02X",
+                  auto_inc, phase, h.glu_read(2));
+            CHECK(h.doc_read(0x05) == 0xA5, "16-bit STA $C03D (auto=%d phase=%d): reg $05 expected 0xA5 got 0x%02X",
+                  auto_inc, phase, h.doc_read(0x05));
+            CHECK(h.doc_read(0x09) == 0x22, "16-bit STA $C03D (auto=%d phase=%d): reg $09 clobbered to 0x%02X!",
+                  auto_inc, phase, h.doc_read(0x09));
+
+            // ROM Selftest 0B sequence: DOC write to $C03D immediately followed (0-tick gap) by RAM mode $C03C write
+            h.ram_write(0x0005, 0x77);
+            h.glu_write(0, 0x0F); // DOC mode
+            h.glu_write(2, 0x05);
+            h.glu_write(3, 0x00);
+            h.tick(phase);
+            h.glu_write(1, 0x5E, 14); // write $5E to DOC reg $05
+            h.glu_write(0, 0x4F, 14); // immediately switch $C03C to RAM mode!
+            h.tick(24);
+            CHECK(h.doc_read(0x05) == 0x5E, "Selftest 0B DOC->RAM switch (phase=%d): DOC reg $05 got 0x%02X",
+                  phase, h.doc_read(0x05));
+            h.glu_write(0, 0x4F);
+            h.glu_write(2, 0x05);
+            h.glu_write(3, 0x00);
+            h.glu_read(1); h.tick(20);
+            uint8_t ram05 = h.glu_read(1);
+            CHECK(ram05 == 0x77, "Selftest 0B DOC->RAM switch (phase=%d): RAM $0005 clobbered to 0x%02X!",
+                  phase, ram05);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 6: DOCGRADE Same-Slot $E0 Read Protection & SoundSmith Double-$C03D Read
+    // -------------------------------------------------------------------------
+    // 6A: Verify a read of $E0 landing in the EXACT 16-tick slot that presents oir_active
+    //     returns the interrupting oscillator with bit 7 = 0 AND leaves irq==1 standing!
+    {
+        bool hit_presenting_slot = false;
+        for (int offset = 0; offset < 32; offset++) {
+            setup_oneshot_page();
+            h.doc_write(0xE1, 1 << 1); // 2 oscs
+            h.doc_write(0x00, 0x00);
+            h.doc_write(0x20, 0x80);   // wraps in 3 visits
+            h.doc_write(0x40, 0x80);
+            h.doc_write(0x80, 0x01);
+            h.doc_write(0xC0, 0x00);
+            h.doc_write(0xA0, 0x0B);   // halted one-shot + IRQ
+            h.tick(16 * 8);
+            h.doc_write(0xA0, 0x0A);   // start!
+
+            // Position $E0 read right on the presenting slot
+            h.glu_write(0, 0x0F);      // DOC mode, auto-inc = 0
+            h.glu_write(2, 0xE0);
+            h.tick(offset);
+            for (int step = 0; step < 8; step++) {
+                // Issue a $C03D read and sample irq_at_req right as ph0_en launches ST_PENDING
+                h.dut.host_addr = 1;
+                h.dut.wr = 0;
+                h.dut.select = 1;
+                for (int i = 0; i < 13; i++) {
+                    h.dut.ph0_en = 0;
+                    h.tick(1);
+                }
+                bool irq_at_req = h.dut.irq;
+                h.dut.ph0_en = 1;
+                h.tick(1);
+                h.dut.ph0_en = 0;
+                h.dut.select = 0;
+
+                // Wait for ST_FINISHING to complete
+                for (int w = 0; w < 20; w++) {
+                    h.tick(1);
+                    if (!h.dut.busy) break;
+                }
+                uint8_t latched = h.dut.host_data_out; // host_addr is still 1 ($C03D)
+                if (!irq_at_req && (latched & 0x80) == 0) {
+                    // This read executed in the exact slot that presented the IRQ!
+                    hit_presenting_slot = true;
+                    CHECK(h.dut.irq == 1,
+                          "Same-slot $E0 read cleared IRQ instead of leaving it standing! (offset=%d)", offset);
+                    // Now read $E0 in a later slot -> MUST clear IRQ!
+                    h.tick(20);
+                    h.glu_read(1, 14);
+                    h.tick(20);
+                    CHECK(h.dut.irq == 0, "Subsequent-slot $E0 read failed to clear standing IRQ!");
+                    break;
+                }
+                if (h.dut.irq && (latched & 0x80) == 0) break;
+            }
+            if (hit_presenting_slot) break;
+        }
+        CHECK(hit_presenting_slot, "Test 6A failed to align $E0 read with presenting slot across 32 offsets");
+    }
+
+    // 6B: SoundSmith / ROM 01 pattern (auto-inc = 0, back-to-back 14-tick + 14-tick $E0 reads
+    //     when Osc 0 and Osc 1 BOTH have irq_pending == 1 across all 16 phases)
+    for (int phase = 0; phase < 16; phase++) {
+        setup_oneshot_page();
+        h.doc_write(0xE1, 3 << 1); // 4 oscs
+        for (int o = 0; o <= 1; o++) {
+            h.doc_write(0x00 + o, 0x00);
+            h.doc_write(0x20 + o, 0x80);
+            h.doc_write(0x40 + o, 0x80);
+            h.doc_write(0x80 + o, 0x01);
+            h.doc_write(0xC0 + o, 0x00);
+            h.doc_write(0xA0 + o, 0x0B);
+        }
+        h.tick(16 * 10);
+        h.doc_write(0xA0, 0x0A);
+        h.doc_write(0xA1, 0x0A);
+        h.tick(16 * 30 + phase); // Both Osc 0 and Osc 1 now have irq_pending == 1!
+        CHECK(h.dut.irq == 1, "6B phase %d: expected IRQ high", phase);
+
+        // SoundSmith 03:0304 sequence: auto_inc = 0, SNDAPL = $E0, two LDA $E1C03D 28 ticks apart
+        h.glu_write(0, 0x0F);
+        h.glu_write(2, 0xE0);
+        h.glu_read(1, 14); // priming read
+        h.tick(14);        // 3 fast opcode-fetch cycles (15 ticks) -> 28 ticks total between reads
+        uint8_t first_oir = h.glu_read(1, 14); // second read!
+        CHECK((first_oir & 0x80) == 0 && ((first_oir >> 1) & 0x1F) == 0,
+              "6B phase %d: expected Osc 0 in first OIR, got 0x%02X", phase, first_oir);
+        h.tick(16 * 8); // Let scanner present Osc 1 if not already presented
+        CHECK(h.dut.irq == 1, "6B phase %d: Osc 1 IRQ was SWALLOWED by SoundSmith's second $C03D read!", phase);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 7: Post-Reset scan_off & Mid-Round $E1 Reduction Without Amplitude Spike
+    // -------------------------------------------------------------------------
+    h.reset();
+    // Do NOT write $E1 yet -> scan_off must keep all oscillators frozen after reset!
+    h.ram_write(0x0100, 0xA0);
+    h.doc_write(0x20, 0x80);
+    h.doc_write(0x80, 0x01);
+    h.doc_write(0xA0, 0x0A); // unhalted One-Shot + IRQ
+    h.tick(16 * 100);
+    CHECK(h.dut.irq == 0 && (h.doc_read(0xA0) & 1) == 0,
+          "Post-reset scan_off failed: oscillator ran before first $E1 write!");
+    // First write to $E1 wakes scanner!
+    h.doc_write(0xE1, 1 << 1);
+    wait_irq(4);
+    CHECK(h.dut.irq == 1 && (h.doc_read(0xA0) & 1) == 1,
+          "First $E1 write failed to wake scanner from scan_off!");
+
+    // 7B: Mid-round $E1 reduction overrun (current_osc > new_oscs_enabled runs on to 31 -> 0
+    //     with clean round_end and zero 2x amplitude spike, then stays in 0..new_oscs_enabled)
+    {
+        h.reset();
+        for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0xFF); // +127
+        h.doc_write(0xE1, 31 << 1); // 32 oscs (0..31)
+        h.dut.audio_mode = 0;
+        h.glu_write(0, 0x0F);
+        // Osc 0: active steady voice (vol=200)
+        h.doc_write(0x00, 0x00); h.doc_write(0x20, 0x04); h.doc_write(0x40, 0xC8);
+        h.doc_write(0x80, 0x01); h.doc_write(0xC0, 0x00); h.doc_write(0xA0, 0x00);
+        // Osc 28: one-shot probe (halted initially)
+        h.doc_write(0x00 + 28, 0x00); h.doc_write(0x20 + 28, 0x80); h.doc_write(0x40 + 28, 0x00);
+        h.doc_write(0x80 + 28, 0x01); h.doc_write(0xC0 + 28, 0x00); h.doc_write(0xA0 + 28, 0x03);
+        h.tick(16 * 120000); // settle audio level
+        int16_t steady_lvl = (int16_t)h.dut.sound_out_l;
+
+        // Sweep 34 slot alignments to catch reducing $E1 -> 4 oscs while 4 < current_osc < 28
+        int16_t max_lvl = steady_lvl;
+        for (int slot_off = 0; slot_off < 34; slot_off++) {
+            h.doc_write(0xE1, 31 << 1);
+            h.tick(16 * slot_off);
+            h.doc_write(0xE1, 3 << 1); // reduce to 4 oscs mid-round!
+            for (int k = 0; k < 40; k++) {
+                h.tick(16);
+                int16_t cur = (int16_t)h.dut.sound_out_l;
+                if (cur > max_lvl) max_lvl = cur;
+            }
+        }
+        // Must NEVER spike 2x from a missed round_end on 31 -> 0 wrap!
+        CHECK(max_lvl < steady_lvl + 250,
+              "Mid-round $E1 reduction caused amplitude spike! steady=%d max=%d", steady_lvl, max_lvl);
+
+        // Once settled in 4-osc mode (0..3), starting Osc 28 must NOT advance or halt Osc 28
+        h.tick(16 * 40);
+        h.doc_write(0xA0 + 28, 0x02);
+        h.tick(16 * 60);
+        CHECK((h.doc_read(0xA0 + 28) & 1) == 0, "Osc 28 ran while $E1 only enabled 4 oscillators!");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 8: No Refresh-Slot 3x Volume Glitch, $E1-Invariant Voice Loudness,
+    //         and Dynamic Auto-Mono <-> Auto-Stereo Switching
+    // -------------------------------------------------------------------------
+    auto measure_single_voice = [&](int num_oscs, int active_osc) -> int16_t {
+        h.reset();
+        for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0xFF); // +127
+        h.doc_write(0xE1, (num_oscs - 1) << 1);
+        h.dut.audio_mode = 0;
+        h.dut.speaker_state = 0;
+        h.doc_write(0x00 + active_osc, 0x00);
+        h.doc_write(0x20 + active_osc, 0x04);
+        h.doc_write(0x40 + active_osc, 0xC8); // vol = 200
+        h.doc_write(0x80 + active_osc, 0x01);
+        h.doc_write(0xC0 + active_osc, 0x00);
+        h.doc_write(0xA0 + active_osc, 0x00); // free-run
+        h.glu_write(0, 0x0F);                 // master vol 15
+        h.tick(16 * 120000);                  // let RC VCA + IIR reach 100% steady state
+        return (int16_t)h.dut.sound_out_l;
+    };
+
+    // 8A: Osc 0 vs uppermost enabled Osc (num_oscs - 1) MUST have identical gain (NOT 3x!)
+    int16_t lvl_osc0_of8 = measure_single_voice(8, 0);
+    int16_t lvl_osc7_of8 = measure_single_voice(8, 7);
+    CHECK(lvl_osc0_of8 > 10000 && std::abs(lvl_osc0_of8 - lvl_osc7_of8) <= 2,
+          "Refresh-slot 3x volume glitch! Osc0=%d vs LastOsc7=%d", lvl_osc0_of8, lvl_osc7_of8);
+
+    // 8B: $E1-invariant loudness across 2, 8, 16, and 32 enabled oscillators!
+    int16_t lvl_2  = measure_single_voice(2,  0);
+    int16_t lvl_16 = measure_single_voice(16, 0);
+    int16_t lvl_32 = measure_single_voice(32, 0);
+    CHECK(std::abs(lvl_2 - lvl_32) <= 4 && std::abs(lvl_16 - lvl_32) <= 4,
+          "$E1 oscillator count shifted loudness! N=2:%d N=8:%d N=16:%d N=32:%d",
+          lvl_2, lvl_osc0_of8, lvl_16, lvl_32);
+
+    // 8C: Dynamic Auto-Mono <-> Auto-Stereo switching (verifies osc_en_d2 round_end alignment!)
+    // Currently N=32 with Osc 0 active on CA0=0 -> Auto-Mono (L == R == lvl_32)
+    CHECK(std::abs((int16_t)h.dut.sound_out_l - (int16_t)h.dut.sound_out_r) <= 2,
+          "8C initial Auto-Mono failed: L=%d R=%d", (int16_t)h.dut.sound_out_l, (int16_t)h.dut.sound_out_r);
+    // Start Osc 1 on CA0=1 (Left) at half volume (vol=110) -> MUST auto-switch to Stereo (R > L)!
+    h.doc_write(0x01, 0x00); h.doc_write(0x21, 0x04); h.doc_write(0x41, 110);
+    h.doc_write(0x81, 0x01); h.doc_write(0xC1, 0x00); h.doc_write(0xA1, 0x10); // CA0=1!
+    h.tick(16 * 8000);
+    int16_t auto_st_l = (int16_t)h.dut.sound_out_l;
+    int16_t auto_st_r = (int16_t)h.dut.sound_out_r;
+    CHECK(auto_st_r > 10000 && auto_st_l > 3000 && auto_st_r > (auto_st_l + 4000),
+          "8C Auto-Stereo failed to disengage mono_mirror! L=%d R=%d", auto_st_l, auto_st_r);
+    // Halt Osc 1 -> only CA0=0 remains active -> MUST auto-return to Mono (L == R)!
+    h.doc_write(0xA1, 0x11);
+    h.tick(16 * 8000);
+    CHECK(std::abs((int16_t)h.dut.sound_out_l - (int16_t)h.dut.sound_out_r) <= 2,
+          "8C Auto-Mono failed to re-engage after CA0=1 halted! L=%d R=%d",
+          (int16_t)h.dut.sound_out_l, (int16_t)h.dut.sound_out_r);
+
+    // -------------------------------------------------------------------------
+    // Test 9: ES5503 Analog Volume Knee & $C030 Speaker AC High-Pass Filter
+    // -------------------------------------------------------------------------
+    // 9A: ES5503 IIgs-measured analog volume curve (vol=0 exact 0, knee <=20 attenuated, monotonic above)
+    h.doc_write(0x40, 0);
+    h.tick(16 * 8000);
+    CHECK(std::abs((int16_t)h.dut.sound_out_l) <= 1, "vol=0 expected 0, got %d", (int16_t)h.dut.sound_out_l);
+    h.doc_write(0x40, 16);
+    h.tick(16 * 8000);
+    int16_t lvl_v16 = (int16_t)h.dut.sound_out_l;
+    CHECK(std::abs(lvl_v16) < 150, "Analog volume knee at vol=16 expected near-zero (<150), got %d", lvl_v16);
+    h.doc_write(0x40, 64);
+    h.tick(16 * 8000);
+    int16_t lvl_v64 = (int16_t)h.dut.sound_out_l;
+    h.doc_write(0x40, 128);
+    h.tick(16 * 8000);
+    int16_t lvl_v128 = (int16_t)h.dut.sound_out_l;
+    CHECK(lvl_v64 > 1500 && lvl_v128 > (lvl_v64 * 2),
+          "Analog volume curve non-monotonic: v64=%d v128=%d", lvl_v64, lvl_v128);
+
+    // 9B: $C030 Speaker AC High-Pass Filter (transient pulse + 1 kHz tone + exact 0 DC decay at both 0 and 1!)
+    h.doc_write(0xA0, 0x01); // halt DOC voice
+    h.tick(16 * 10000);
+    CHECK((int16_t)h.dut.sound_out_l == 0, "Idle speaker=0 expected 0 DC, got %d", (int16_t)h.dut.sound_out_l);
+    // Toggle speaker 0 -> 1: immediate positive step!
+    h.dut.speaker_state = 1;
+    h.tick(16 * 4);
+    int16_t spk_pos = (int16_t)h.dut.sound_out_l;
+    CHECK(spk_pos > 3000, "Speaker 0->1 step failed to produce positive pulse: %d", spk_pos);
+    // Hold speaker_state = 1 steady for ~120 ms -> MUST decay back to exact 0 DC!
+    h.tick(16 * 110000);
+    CHECK((int16_t)h.dut.sound_out_l == 0 && (int16_t)h.dut.sound_out_r == 0,
+          "Steady speaker=1 failed to decay to 0 DC! L=%d R=%d",
+          (int16_t)h.dut.sound_out_l, (int16_t)h.dut.sound_out_r);
+    // Toggle speaker 1 -> 0 from zeroed DC: immediate negative step, then decay back to 0 DC!
+    h.dut.speaker_state = 0;
+    h.tick(16 * 4);
+    int16_t spk_neg = (int16_t)h.dut.sound_out_l;
+    CHECK(spk_neg < -3000, "Speaker 1->0 step failed to produce negative pulse: %d", spk_neg);
+    h.tick(16 * 110000);
+    CHECK((int16_t)h.dut.sound_out_l == 0, "Steady speaker=0 failed to decay to 0 DC: %d", (int16_t)h.dut.sound_out_l);
 
     if (g_failures == 0) {
         std::printf("audio_tb: ALL TESTS PASSED (0 failures)\n");
