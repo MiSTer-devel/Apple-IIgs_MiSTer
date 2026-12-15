@@ -1,5 +1,8 @@
 `timescale 1ns/1ns
 
+// Apple IIgs Audio Subsystem: connects SoundGLU ($C03C-$C03F), ES5503 DOC,
+// 64 KB DOC wave RAM, per-round sample-and-hold stereo/auto-mono TDM mixer,
+// 18 ms RC VCA master volume glide, and $C030 speaker 1-pole AC high-pass filter.
 module sound
    (input             CLK_14M,
     input             clk_7M_en,
@@ -14,48 +17,194 @@ module sound
     output [15:0]     sound_out_r,
     output [3:0]      ca,
     output            irq,
-    // Apple II speaker input
-    input             speaker_state);
+    output            busy,
+    input             speaker_state,
+    input [1:0]       audio_mode);
 
    wire [16:0]       doc_addr_out;
    wire [15:0]       ram_addr;
    wire [15:0]       glu_addr_out;
+   wire [15:0]       glu_exec_addr;
    wire [7:0]        glu_data_in;
    wire [7:0]        glu_data_out;
    wire [7:0]        ram_data_out;
    wire [7:0]        doc_data_out;
    wire              doc_host_en;
-   wire              sound_wr;
    wire              ram_wr;
    wire              doc_wr;
    wire              ram_select;
+   wire              exec_ram_select;
    wire              osc_en;
+   wire              glu_en;
    wire [15:0]       doc_sound_out;
+   wire              doc_voice_active;
+   wire              doc_round_end;
+   wire [3:0]        glu_volume;
    wire [15:0]       iir_sound_out_l;
    wire [15:0]       iir_sound_out_r;
 
-   assign glu_data_in = ram_select ? ram_data_out : doc_data_out;
-   assign ram_addr    = osc_en ? doc_addr_out[15:0] : glu_addr_out;
+   assign glu_data_in = exec_ram_select ? ram_data_out : doc_data_out;
+   assign ram_addr    = osc_en ? doc_addr_out[15:0] : glu_exec_addr;
 
-   wire signed [15:0] iir_boosted_l = iir_sound_out_l <<< 2;
-   wire signed [15:0] iir_boosted_r = iir_sound_out_r <<< 2;
-
-   // TODO: Better speaker click modeling; for now just toggle a bit like the IIe core
-   wire signed [15:0] speaker_audio = speaker_state ? 16'sh0800 : -16'h0800;
-
-   assign sound_out_l = iir_boosted_l + speaker_audio;
-   assign sound_out_r = iir_boosted_r + speaker_audio;
-
-   reg [15:0] doc_sound_l;
-   reg [15:0] doc_sound_r;
-
-   // Demux stereo
-   always @(posedge CLK_14M) if (osc_en) begin
-      doc_sound_l <= ca[0] ? doc_sound_out : 16'd0;
-      doc_sound_r <= ca[0] ? 16'd0 : doc_sound_out;
+   reg osc_en_d, osc_en_d2, osc_en_d3, osc_en_d4;
+   always @(posedge CLK_14M) begin
+      osc_en_d  <= osc_en;
+      osc_en_d2 <= osc_en_d;
+      osc_en_d3 <= osc_en_d2;
+      osc_en_d4 <= osc_en_d3;
    end
 
-   // BUGFIX: forward ph0_en into soundglu so doc_enable is clocked correctly
+   // Per-round / per-channel sample-and-hold accumulation:
+   // Eliminates the up to 11.3x (21 dB) loudness swing across $E1 oscillator counts
+   // and removes zero-stuffed TDM pulse-train carrier energy above the round rate.
+   // Note: es5503 registers sound_out, ca, voice_active, and round_end on osc_en_d,
+   // so all four outputs are valid and aligned on osc_en_d2.
+   reg signed [21:0] acc_ch0;
+   reg signed [21:0] acc_ch1;
+   reg signed [21:0] held_ch0;
+   reg signed [21:0] held_ch1;
+   reg               round_ca0_seen;
+   reg               round_ca1_seen;
+   reg               mono_mirror;
+
+   wire signed [21:0] slot_sample = {{6{doc_sound_out[15]}}, doc_sound_out};
+   wire               slot_is_ch1 = doc_voice_active &&  ca[0];
+   wire               slot_is_ch0 = doc_voice_active && !ca[0];
+   wire signed [21:0] next_ch1    = acc_ch1 + (slot_is_ch1 ? slot_sample : 22'sd0);
+   wire signed [21:0] next_ch0    = acc_ch0 + (slot_is_ch0 ? slot_sample : 22'sd0);
+   wire               next_seen1  = round_ca1_seen | slot_is_ch1;
+   wire               next_seen0  = round_ca0_seen | slot_is_ch0;
+
+   always @(posedge CLK_14M) begin
+      if (reset) begin
+         acc_ch0        <= 22'sd0;
+         acc_ch1        <= 22'sd0;
+         held_ch0       <= 22'sd0;
+         held_ch1       <= 22'sd0;
+         round_ca0_seen <= 1'b0;
+         round_ca1_seen <= 1'b0;
+         mono_mirror    <= 1'b1;
+      end else if (osc_en_d2) begin
+         if (doc_round_end) begin
+            held_ch0       <= next_ch0;
+            held_ch1       <= next_ch1;
+            acc_ch0        <= 22'sd0;
+            acc_ch1        <= 22'sd0;
+            if (next_seen0 | next_seen1)
+               mono_mirror <= (next_seen0 ^ next_seen1);
+            round_ca0_seen <= 1'b0;
+            round_ca1_seen <= 1'b0;
+         end else begin
+            acc_ch0        <= next_ch0;
+            acc_ch1        <= next_ch1;
+            round_ca0_seen <= next_seen0;
+            round_ca1_seen <= next_seen1;
+         end
+      end
+   end
+
+   function [15:0] clamp16_shr2(input signed [21:0] v);
+      reg signed [21:0] s;
+      begin
+         s = v >>> 2;
+         if (s > 22'sd32767)       clamp16_shr2 = 16'sh7FFF;
+         else if (s < -22'sd32768) clamp16_shr2 = 16'sh8000;
+         else                      clamp16_shr2 = s[15:0];
+      end
+   endfunction
+
+   // audio_mode: 0 = Auto (Stereo/Mono), 1 = Stereo Card, 2 = Mono (Stock IIgs)
+   wire               use_mono    = (audio_mode == 2'd2) || ((audio_mode == 2'd0) && mono_mirror);
+   wire signed [21:0] mix_l_22    = use_mono ? (held_ch0 + held_ch1) : held_ch1;
+   wire signed [21:0] mix_r_22    = use_mono ? (held_ch0 + held_ch1) : held_ch0;
+   wire [15:0]        doc_sound_l = clamp16_shr2(mix_l_22);
+   wire [15:0]        doc_sound_r = clamp16_shr2(mix_r_22);
+
+   function [15:0] vol_q15(input [3:0] v);
+      begin
+         case (v)
+            4'd0:  vol_q15 = 16'd0;
+            4'd1:  vol_q15 = 16'd1304;
+            4'd2:  vol_q15 = 16'd1642;
+            4'd3:  vol_q15 = 16'd2067;
+            4'd4:  vol_q15 = 16'd2604;
+            4'd5:  vol_q15 = 16'd3277;
+            4'd6:  vol_q15 = 16'd4124;
+            4'd7:  vol_q15 = 16'd5194;
+            4'd8:  vol_q15 = 16'd6539;
+            4'd9:  vol_q15 = 16'd8232;
+            4'd10: vol_q15 = 16'd10370;
+            4'd11: vol_q15 = 16'd13046;
+            4'd12: vol_q15 = 16'd16416;
+            4'd13: vol_q15 = 16'd20662;
+            4'd14: vol_q15 = 16'd26052;
+            4'd15: vol_q15 = 16'd32768;
+         endcase
+      end
+   endfunction
+
+   reg [29:0] vol_rc = {16'd16416, 14'd0};
+   wire [29:0] vol_target = {vol_q15(glu_volume), 14'd0};
+   wire signed [30:0] vol_diff = $signed({1'b0, vol_target}) - $signed({1'b0, vol_rc});
+   wire signed [30:0] vol_step = (vol_diff + ((vol_diff > 0) ? 31'sd16383 : 31'sd0)) >>> 14;
+   wire signed [30:0] vol_next = $signed({1'b0, vol_rc}) + vol_step;
+
+   // $C030 Apple II speaker 1-pole AC high-pass filter (~17.4 Hz @ 894.886 kHz, tau = 9.15 ms):
+   // Passes square waves and PWM speech without tilt while decaying steady DC state (0 or 1) to exact 0.
+   localparam signed [29:0] SPK_STEP_Q13 = 30'sd67108864; // 8192 << 13 (+-4096 square wave swing)
+   localparam signed [29:0] SPK_MAX_Q13  = 30'sd67100672; // 8191 << 13
+   localparam signed [29:0] SPK_MIN_Q13  = -30'sd67108864;
+
+   reg               spk_prev;
+   reg signed [29:0] spk_hp;
+   wire signed [29:0] spk_leak = (spk_hp > 30'sd0) ? ((spk_hp + 30'sd8191) >>> 13) :
+                                 (spk_hp < 30'sd0) ? -(((-spk_hp) + 30'sd8191) >>> 13) : 30'sd0;
+   wire signed [29:0] spk_step = (speaker_state != spk_prev)
+                                 ? (speaker_state ? SPK_STEP_Q13 : -SPK_STEP_Q13) : 30'sd0;
+   wire signed [30:0] spk_sum  = $signed({spk_hp[29], spk_hp}) -
+                                 $signed({spk_leak[29], spk_leak}) +
+                                 $signed({spk_step[29], spk_step});
+
+   always @(posedge CLK_14M) begin
+      if (reset) begin
+         vol_rc   <= {vol_q15(glu_volume), 14'd0};
+         spk_prev <= speaker_state;
+         spk_hp   <= 30'sd0;
+      end else if (osc_en) begin
+         vol_rc   <= vol_next[29:0];
+         spk_prev <= speaker_state;
+         if (spk_sum > $signed({1'b0, SPK_MAX_Q13}))
+            spk_hp <= SPK_MAX_Q13;
+         else if (spk_sum < $signed({1'b1, SPK_MIN_Q13}))
+            spk_hp <= SPK_MIN_Q13;
+         else
+            spk_hp <= spk_sum[29:0];
+      end
+   end
+
+   wire [15:0]        vol_gain   = vol_rc[29:14];
+   wire signed [19:0] speaker_ac = {{3{spk_hp[29]}}, spk_hp[29:13]};
+
+   // Post-IIR gain 2.25x ((x <<< 1) + (x >>> 2)) * pre-IIR 0.25x = 9/16 (0.5625x) per voice,
+   // completely invariant to $E1 oscs_enabled, with zero extra DSP multipliers.
+   wire signed [19:0] iir_l_ext  = $signed({{4{iir_sound_out_l[15]}}, iir_sound_out_l});
+   wire signed [19:0] iir_r_ext  = $signed({{4{iir_sound_out_r[15]}}, iir_sound_out_r});
+   wire signed [19:0] doc_post_l = (iir_l_ext <<< 1) + (iir_l_ext >>> 2);
+   wire signed [19:0] doc_post_r = (iir_r_ext <<< 1) + (iir_r_ext >>> 2);
+
+   wire signed [19:0] raw_l      = doc_post_l + speaker_ac;
+   wire signed [19:0] raw_r      = doc_post_r + speaker_ac;
+
+   wire signed [36:0] scaled_l   = raw_l * $signed({1'b0, vol_gain});
+   wire signed [36:0] scaled_r   = raw_r * $signed({1'b0, vol_gain});
+   wire signed [21:0] post_l     = scaled_l[36:15];
+   wire signed [21:0] post_r     = scaled_r[36:15];
+
+   assign sound_out_l = (post_l > 22'sd32767)  ? 16'sh7FFF :
+                        (post_l < -22'sd32768) ? 16'sh8000 : post_l[15:0];
+   assign sound_out_r = (post_r > 22'sd32767)  ? 16'sh7FFF :
+                        (post_r < -22'sd32768) ? 16'sh8000 : post_r[15:0];
+
    soundglu glu
      (.CLK_14M(CLK_14M),
       .clk_7M_en(clk_7M_en),
@@ -66,14 +215,18 @@ module sound
       .host_addr(host_addr),
       .host_data_in(host_data_in),
       .sound_data_in(glu_data_in),
-      .osc_en(osc_en),
+      .osc_en(glu_en),
       .ram_access(ram_select),
+      .exec_ram(exec_ram_select),
       .host_data_out(host_data_out),
       .sound_addr(glu_addr_out),
+      .exec_addr(glu_exec_addr),
       .sound_data_out(glu_data_out),
+      .volume(glu_volume),
       .ram_wr(ram_wr),
       .doc_wr(doc_wr),
-      .doc_host_en(doc_host_en));
+      .doc_host_en(doc_host_en),
+      .busy(busy));
 
    syncram ram(
       .clk(CLK_14M),
@@ -88,21 +241,20 @@ module sound
       .reset(reset),
       .wr(doc_wr),
       .host_en(doc_host_en),
-      .reg_addr(glu_addr_out[7:0]),
+      .reg_addr(glu_exec_addr[7:0]),
       .reg_data_in(glu_data_out),
       .sample_data_in(ram_data_out),
       .data_out(doc_data_out),
       .addr_out(doc_addr_out),
       .sound_out(doc_sound_out),
       .ca(ca),
+      .voice_active(doc_voice_active),
+      .round_end(doc_round_end),
       .irq(irq),
-      .osc_en(osc_en));
+      .osc_en(osc_en),
+      .glu_en(glu_en));
 
-   // In stereo mode, the filter needs to run two cycles per sample period
-   reg osc_en_d;
-   wire iir_ce = osc_en | osc_en_d;
-
-   always @(posedge CLK_14M) osc_en_d <= osc_en;
+   wire iir_ce = osc_en_d3 | osc_en_d4;
 
    // 10khz 1st + AA, fs=894886
    IIR_filter
@@ -121,10 +273,8 @@ module sound
       .cx(), .cx0(), .cx1(), .cx2(), .cy0(), .cy1(), .cy2(),
       .clk(CLK_14M),
       .reset(reset),
-
       .ce(iir_ce),
-      .sample_ce(1),
-
+      .sample_ce(1'b1),
       .input_l(doc_sound_l),
       .input_r(doc_sound_r),
       .output_l(iir_sound_out_l),

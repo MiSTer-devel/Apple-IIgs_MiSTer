@@ -32,10 +32,9 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
     - On HDMI, leave Scandoubler Fx at None for the biggest integer picture: the scaler sees the doubled 480 lines, so V-Integer at 1080p drops from 4× to 2×, and Vertical crop is off.
     - Vertical crop works on 1080p HDMI. NTSC keeps 216 of the 240 lines, so V-Integer goes from 4× to 5× and only border is removed. PAL keeps 270 of 290 lines (3× to 4×), because 216 lines would cut the picture.
 - **Audio Subsystem**:
-  - Stereo audio output.
-  - Accurate emulation of the Ensoniq ES5503 Digital Oscillator Chip (DOC) sound generator with 32 oscillators and 64KB dedicated sound RAM.
-  - Implements oscillator accumulation logic to prevent channel loss or volume reduction.
-  - Mixed speaker toggle support (classic click sound) scaled dynamically with master volume controls.
+  - Accurate emulation of the Ensoniq ES5503 Digital Oscillator Chip (DOC) with 32 oscillators, 64KB dedicated wave RAM, Apple IIgs analog DAC soft-knee volume curve, and SoundGLU `$C03C` RC master volume control.
+  - Per-round sample-and-hold mixer keeps voice loudness uniform across all `$E1` active-oscillator counts, paired with an AC-coupled `$C030` Apple II speaker circuit.
+  - OSD → System → Audio Output: **Auto (Stereo/Mono)** (plays mono titles centered on both channels and switches automatically to stereo when `CA0` stereo voices play), **Stereo Card** (strict `CA0` left/right routing), or **Mono (Stock IIgs)**.
 - **Input & Peripherals**:
   - Apple Desktop Bus (ADB) controller simulation supporting keyboard and mouse.
   - Caps Lock LED feedback to physical/host keyboard LEDs.
