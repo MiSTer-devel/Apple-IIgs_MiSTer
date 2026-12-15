@@ -2641,8 +2641,16 @@ wire ready_out;
 
   // When MiSTer UART Mode is None (0), keep CTS=0/DCD=1 so unconnected ports
   // never stall ROM/GS/OS serial drivers.
-  wire raw_cts_n = (hps_uart_mode == 8'd0) ? 1'b0 : UART_CTS;
-  wire raw_dcd   = (hps_uart_mode == 8'd0) ? 1'b1 : ~UART_DSR;
+  // UART_CTS/UART_DSR come from the HPS UART asynchronously: synchronize them
+  // before they reach the SCC status latches and interrupt logic.
+  reg [1:0] uart_cts_sync = 2'b00;
+  reg [1:0] uart_dsr_sync = 2'b00;
+  always @(posedge CLK_14M) begin
+    uart_cts_sync <= {uart_cts_sync[0], UART_CTS};
+    uart_dsr_sync <= {uart_dsr_sync[0], UART_DSR};
+  end
+  wire raw_cts_n = (hps_uart_mode == 8'd0) ? 1'b0 : uart_cts_sync[1];
+  wire raw_dcd   = (hps_uart_mode == 8'd0) ? 1'b1 : ~uart_dsr_sync[1];
 
   scc_iigs_wrapper scc_inst(
             .clk_14m(CLK_14M),

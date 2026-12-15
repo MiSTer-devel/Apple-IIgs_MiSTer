@@ -818,9 +818,9 @@ module scc
 
 	assign rr0_a = { 1'b0, /* Break */
 			 eom_latch_a, /* Tx Underrun/EOM */
-			 latch_open_a ? cts_live_a : cts_latch_a, /* CTS */
+			 (latch_open_a | ~wr15_a[5]) ? cts_live_a : cts_latch_a, /* CTS: live unless CTS IE set and latched */
 			 1'b0, /* Sync/Hunt */
-			 latch_open_a ? dcd_live_a : dcd_latch_a, /* DCD */
+			 (latch_open_a | ~wr15_a[3]) ? dcd_live_a : dcd_latch_a, /* DCD: live unless DCD IE set and latched */
 			 tx_empty_latch_a, /* Tx Empty */
 			 zc_status_a, /* Zero Count */
 			 (rx_queue_pos_a > 0)  /* Rx Available */
@@ -837,9 +837,9 @@ module scc
 `endif
 	assign rr0_b = { 1'b0, /* Break */
 			 eom_latch_b, /* Tx Underrun/EOM */
-			 latch_open_b ? cts_live_b : cts_latch_b, /* CTS */
+			 (latch_open_b | ~wr15_b[5]) ? cts_live_b : cts_latch_b, /* CTS: live unless CTS IE set and latched */
 			 1'b0, /* Sync/Hunt */
-			 latch_open_b ? dcd_live_b : dcd_latch_b, /* DCD */
+			 (latch_open_b | ~wr15_b[3]) ? dcd_live_b : dcd_latch_b, /* DCD: live unless DCD IE set and latched */
 			 tx_empty_latch_b, /* Tx Empty */
 			 zc_status_b, /* Zero Count */
 			 (rx_queue_pos_b > 0)  /* Rx Available */
