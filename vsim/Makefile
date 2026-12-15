@@ -202,9 +202,9 @@ vgctest:
 	(cd obj_dir_vgc; make -f Vvgc_top.mk)
 	./obj_dir_vgc/Vvgc_tb
 
-# Standalone ADB + Gameport NE558 + Z8530 SCC + WOZ1/FLUX safety unit test.
+# Standalone ADB + Gameport NE558 + Z8530 SCC + IWM/Flux/WOZ accuracy & format unit test.
 periphtest:
-	$V -cc --exe --top-module periph_top --Mdir ./obj_dir_periph -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/periph_top.sv ../rtl/rom.v ../rtl/bram.sv ../rtl/adb.v ../rtl/prtc.v ../rtl/paddle_timer.v ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/scc8530.v ../rtl/woz_floppy_controller.sv periph_tb.cpp -o Vperiph_tb
+	$V -cc --exe --top-module periph_top --Mdir ./obj_dir_periph -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/periph_top.sv ../rtl/rom.v ../rtl/bram.sv ../rtl/adb.v ../rtl/prtc.v ../rtl/paddle_timer.v ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/scc8530.v ../rtl/woz_floppy_controller.sv ../rtl/flux_drive.v ../rtl/iwm_flux.v ../rtl/smartport_dev.v ../rtl/iwm_woz.v periph_tb.cpp -o Vperiph_tb
 	(cd obj_dir_periph; make -f Vperiph_top.mk)
 	./obj_dir_periph/Vperiph_tb
 

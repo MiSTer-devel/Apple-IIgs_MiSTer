@@ -219,16 +219,6 @@ module iwm_woz (
     wire immediate_q7 = (cpu_access_edge && access_q7) ? bus_addr[0] : q7;
 
     //=========================================================================
-    // Mode Register Write Detection (ROM3 verify loop at FF:4720)
-    //=========================================================================
-    // Detect mode register writes using raw bus signals. The ROM writes the mode value to
-    // $C0EF (Q7=1, odd) while Q6 is already set, then reads back via $C0EE.
-    wire write_mode_q6 = (A[3:1] == 3'b110) ? A[0] : q6;
-    wire write_mode_q7 = (A[3:1] == 3'b111) ? A[0] : q7;
-    wire is_mode_write_access = cpu_access_edge && cpu_wr && !iwm_active &&
-                                (A[3:0] == 4'hF) && write_mode_q6 && write_mode_q7;
-
-    //=========================================================================
     // IWM Active State (Motor Delay Emulation)
     //=========================================================================
 
@@ -239,17 +229,21 @@ module iwm_woz (
     reg        iwm_active;
     reg [23:0] iwm_delay_cnt;
 
-    // Immediate motor value for status register
-    // MAME behavior: When reading $C0E9 (motor on), the status immediately reflects
-    // motor=1. This is critical for the boot ROM which checks status after motor on.
+    // Immediate motor value for status register and mode/data write decode.
+    // MAME behavior (iwm.cpp): control(offset) updates m_active BEFORE read/write
+    // register selection, so accessing $C0E9 immediately sees motor=1, and accessing
+    // $C0E8 with mode[2]=1 immediately sees motor=0.
     wire access_motor = (bus_addr[3:1] == 3'b100);  // $C0E8/$C0E9
+    wire immediate_iwm_active = (cpu_access_edge && access_motor)
+                              ? (bus_addr[0] ? 1'b1 : (mode_reg[2] ? 1'b0 : iwm_active))
+                              : iwm_active;
 
-    // Immediate mode value for status register
-    // MAME behavior: When writing mode register via $C0EF (Q6=1, Q7=1, IWM inactive, odd address),
-    // the status register immediately reflects the new mode value. This is critical because
-    // the ROM writes mode then immediately reads status, expecting to see the new mode bits.
-    // The mode write condition is: cpu_wr && !m_active && immediate_q7 && immediate_q6 && A[0]
-    wire mode_write_active = bus_wr && !iwm_active && immediate_q7 && immediate_q6 && bus_addr[0];
+    // Immediate mode value for status register and mode register write detection.
+    // On real IWM silicon (and MAME iwm.cpp), writing ANY odd offset ($C0E1..$C0EF)
+    // while Q7=1, Q6=1 (after soft-switch touch update) and IWM inactive (!m_active)
+    // writes the 5-bit mode register.
+    wire mode_write_active = bus_wr && !immediate_iwm_active && immediate_q7 && immediate_q6 && bus_addr[0];
+    wire is_mode_write_access = mode_write_active;
     wire [7:0] immediate_mode = mode_write_active ? {3'b000, bus_din[4:0]} : mode_reg;
 
 `ifdef DEBUG_VERBOSE
@@ -323,17 +317,6 @@ module iwm_woz (
             iwm_active <= 1'b0;
             iwm_delay_cnt <= 24'd0;
         end else begin
-            // Robust mode register capture:
-            // The IIgs ROM expects a write to $C0EF (odd, Q7=1) while the IWM is idle to latch the
-            // mode bits, then immediately reads back via $C0EE. Capture the mode write when the
-            // sampled bus indicates a write to offset $F. Repeated captures are harmless.
-            if (cpu_access_edge && bus_wr && !iwm_active && (bus_addr == 4'hF)) begin
-                mode_reg <= {3'b000, bus_din[4:0]};
-`ifdef DEBUG_VERBOSE
-                $display("IWM_WOZ: MODE_REG <= %02h (robust wr, D_IN=%02h A=%01h)", {3'b000, bus_din[4:0]}, bus_din, bus_addr);
-`endif
-            end
-
             // Process soft switch updates once per IWM bus cycle (PH2 pulse).
             if (cpu_access_edge) begin
                 // IWM soft switches are "touch" switches: any access (read or write) updates state.
@@ -370,13 +353,13 @@ module iwm_woz (
 `endif
             end
 
-            // Mode register write: see `is_mode_write_access` above.
+            // Mode register write: any odd offset ($C0E1..$C0EF) with Q7=1, Q6=1, !immediate_iwm_active.
             if (is_mode_write_access) begin
                 mode_reg <= {3'b000, D_IN[4:0]};
 `ifndef SYNTHESIS
                 // Always log mode writes: smartport_mode_sense (= !mode[3] && mode[1])
                 // suppresses ALL 5.25" flux at the mux — a wrong value here wedges boots.
-                $display("IWM_WOZ: MODE_REG <= %02h (D_IN=%02h q6=%0d q7=%0d)", {3'b000, D_IN[4:0]}, D_IN, write_mode_q6, write_mode_q7);
+                $display("IWM_WOZ: MODE_REG <= %02h (D_IN=%02h q6=%0d q7=%0d A=%04h)", {3'b000, D_IN[4:0]}, D_IN, immediate_q6, immediate_q7, A);
 `endif
             end
 
@@ -621,13 +604,16 @@ module iwm_woz (
     wire force_q7_data_read;
     reg stable_side_reg;
 
-    // Detect IWM data register reads: CPU accessing $C0EC (offset 0xC, Q6←0) while Q7=0
-    // CRITICAL: Use flux_is_35_inch (based on which motor is spinning) instead of
-    // is_35_inch (software register). The ROM temporarily clears DISK35 ($C031[6])
-    // during SmartPort dispatch, which zeroes is_35_inch even while the 3.5" drive
-    // is still spinning and being read. Using the motor-based detection ensures
-    // stable_side keeps updating when the firmware switches sides via HDSEL.
-    wire iwm_data_reg_read = cpu_access_edge && (bus_addr == 4'hC) && !q7 && flux_is_35_inch;
+    // Detect IWM data register reads ($C0EC while Q7=0) AND active 3.5" disk data writes
+    // ($C0E1..$C0EF odd write while Q7=1, Q6=1, active, and not in SmartPort mode).
+    // During track-format passes (e.g. formatting Side 0 then Side 1 of the same cylinder
+    // without reading Side 1 first), Q7 stays 1 throughout the write stream so $C0EC data
+    // reads never occur; capturing diskreg_sel on write-data writes ensures Side 1 formats
+    // and writes route to Side 1 BRAM instead of clobbering Side 0.
+    wire iwm_data_reg_read  = cpu_access_edge && (bus_addr == 4'hC) && !q7 && flux_is_35_inch;
+    wire iwm_data_reg_write = cpu_access_edge && bus_wr && bus_addr[0] && immediate_q7 && immediate_q6 &&
+                              immediate_iwm_active && !((!immediate_mode[3]) && immediate_mode[1]) && flux_is_35_inch;
+    wire iwm_side_latch_en  = iwm_data_reg_read || iwm_data_reg_write;
 
     always @(posedge CLK_14M or posedge RESET) begin
         if (RESET) begin
@@ -635,13 +621,12 @@ module iwm_woz (
         end else if (!DISK_READY[2]) begin
             stable_side_reg <= 1'b0;
         end else begin
-            // Capture HDSEL only when the CPU reads the IWM data register.
-            // This precisely targets the moment the ROM expects data from
-            // the selected side, filtering all command-sequence HDSEL toggles.
-            if (iwm_data_reg_read && !drive_sel && (stable_side_reg != diskreg_sel)) begin
+            // Capture HDSEL when the CPU reads or writes the 3.5" IWM data stream,
+            // filtering all command-sequence HDSEL toggles.
+            if (iwm_side_latch_en && !drive_sel && (stable_side_reg != diskreg_sel)) begin
                 stable_side_reg <= diskreg_sel;
 `ifdef DEBUG_VERBOSE
-                $display("IWM_WOZ: HEAD_SELECT update (data-read gated) old=%0d new=%0d bitpos=%0d",
+                $display("IWM_WOZ: HEAD_SELECT update (data-rw gated) old=%0d new=%0d bitpos=%0d",
                          stable_side_reg, diskreg_sel, drive35_bit_position);
 `endif
             end
@@ -770,7 +755,7 @@ module iwm_woz (
             stable_side2_reg <= 1'b0;
         else if (!DISK_READY[3])
             stable_side2_reg <= 1'b0;
-        else if (iwm_data_reg_read && drive_sel && (stable_side2_reg != diskreg_sel))
+        else if (iwm_side_latch_en && drive_sel && (stable_side2_reg != diskreg_sel))
             stable_side2_reg <= diskreg_sel;
     end
     assign WOZ_TRACK4_STABLE_SIDE = stable_side2_reg;
@@ -1148,7 +1133,7 @@ module iwm_woz (
             4'h5, 4'h7, 4'hD, 4'hF:
                   drive35_computed_sense = smartport_mode_sense;  // DD GCR drive present
             4'h6: drive35_computed_sense = smartport_mode_sense || (DISK_READY[2] && !WOZ_TRACK3_WP);
-            4'h8: drive35_computed_sense = smartport_mode_sense || !is_35_inch || !iwm_active ||
+            4'h8: drive35_computed_sense = smartport_mode_sense || !is_35_inch || !immediate_iwm_active ||
                                           !drive35_motor_on_sense;
             4'hA: drive35_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_at_track0;
             4'hB: drive35_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_ready;
@@ -1169,7 +1154,7 @@ module iwm_woz (
             4'h5, 4'h7, 4'hD, 4'hF:
                   drive35_2_computed_sense = smartport_mode_sense;   // DD GCR drive present
             4'h6: drive35_2_computed_sense = smartport_mode_sense || (DISK_READY[3] && !WOZ_TRACK4_WP);
-            4'h8: drive35_2_computed_sense = smartport_mode_sense || !is_35_inch || !iwm_active ||
+            4'h8: drive35_2_computed_sense = smartport_mode_sense || !is_35_inch || !immediate_iwm_active ||
                                             !drive35_2_motor_on_sense;
             4'hA: drive35_2_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_2_at_track0;
             4'hB: drive35_2_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_2_ready;
@@ -1389,7 +1374,7 @@ module iwm_woz (
         // polls this bit after touching `DeSelect` ($C0E8) and expects it to drop
         // immediately when mode bit2 is set (ROM uses mode=0x0F).
         // MAME-style active/delay behavior (not just raw motor soft switch).
-        .MOTOR_ACTIVE(iwm_active),
+        .MOTOR_ACTIVE(immediate_iwm_active),
         .MOTOR_SPINNING(current_motor_spinning),  // Physical spinning for the selected active drive
         .DISK_READY(iwm_disk_ready),
         .DISK_MOUNTED(disk_mounted),
