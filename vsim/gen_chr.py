@@ -340,13 +340,81 @@ for char_code in range(256):
 
         chr_mem[addr] = byte_val
 
-# Also fill second half (alternate charset) - for now, copy same data
-for i in range(2048):
-    chr_mem[2048 + i] = chr_mem[i]
+# Populate upper half (0x800-0xFFF) with Apple IIgs international character sets
+# ($C02B LANGSEL bits 7:5, Table C-1 of Apple IIGS Hardware Reference):
+#   Address = {1'b1, lang[2:0], polarity, intl_idx[3:0], row[2:0]}
+#     lang:     0=US, 1=UK, 2=French, 3=Danish, 4=Spanish, 5=Italian, 6=German, 7=Swedish
+#     polarity: 0=Inverse, 1=Normal
+#     intl_idx: 0=# ($23), 1=@ ($40), 2=[ ($5B), 3=\ ($5C), 4=] ($5D),
+#               5=` ($60), 6={ ($7B), 7=| ($7C), 8=} ($7D), 9=~ ($7E)
+intl_glyphs = {
+    '#':      kegsfont[0xa3],
+    '@':      kegsfont[0xc0],
+    '[':      kegsfont[0xdb],
+    '\\':     kegsfont[0xdc],
+    ']':      kegsfont[0xdd],
+    '`':      kegsfont[0xe0],
+    '{':      kegsfont[0xfb],
+    '|':      kegsfont[0xfc],
+    '}':      kegsfont[0xfd],
+    '~':      kegsfont[0xfe],
+    'pound':  [0x1c, 0x22, 0x20, 0x78, 0x20, 0x20, 0x7e, 0x00],  # £
+    'sect':   [0x38, 0x44, 0x30, 0x48, 0x30, 0x44, 0x38, 0x00],  # §
+    'deg':    [0x10, 0x28, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00],  # °
+    'umlaut': [0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],  # ¨
+    'iexcl':  [0x10, 0x00, 0x10, 0x10, 0x10, 0x10, 0x10, 0x00],  # ¡
+    'iquest': [0x10, 0x00, 0x10, 0x20, 0x40, 0x44, 0x38, 0x00],  # ¿
+    'eszett': [0x38, 0x44, 0x48, 0x58, 0x44, 0x58, 0x40, 0x40],  # ß
+    'agrave': [0x20, 0x10, 0x38, 0x04, 0x3c, 0x44, 0x3c, 0x00],  # à
+    'ccedil': [0x00, 0x00, 0x3c, 0x40, 0x40, 0x40, 0x3c, 0x18],  # ç
+    'eacute': [0x08, 0x10, 0x38, 0x44, 0x7c, 0x40, 0x3c, 0x00],  # é
+    'egrave': [0x20, 0x10, 0x38, 0x44, 0x7c, 0x40, 0x3c, 0x00],  # è
+    'igrave': [0x20, 0x10, 0x30, 0x10, 0x10, 0x10, 0x38, 0x00],  # ì
+    'ntilde': [0x2c, 0x34, 0x00, 0x78, 0x44, 0x44, 0x44, 0x00],  # ñ
+    'ograve': [0x20, 0x10, 0x38, 0x44, 0x44, 0x44, 0x38, 0x00],  # ò
+    'ugrave': [0x20, 0x10, 0x44, 0x44, 0x44, 0x4c, 0x34, 0x00],  # ù
+    'Auml':   [0x28, 0x10, 0x28, 0x44, 0x7c, 0x44, 0x44, 0x00],  # Ä
+    'Ouml':   [0x28, 0x00, 0x38, 0x44, 0x44, 0x44, 0x38, 0x00],  # Ö
+    'Uuml':   [0x28, 0x00, 0x44, 0x44, 0x44, 0x44, 0x38, 0x00],  # Ü
+    'Aring':  [0x10, 0x28, 0x10, 0x28, 0x44, 0x7c, 0x44, 0x00],  # Å
+    'AE':     [0x3e, 0x48, 0x48, 0x7e, 0x48, 0x48, 0x4e, 0x00],  # Æ
+    'Oslash': [0x3c, 0x44, 0x4c, 0x54, 0x64, 0x44, 0x78, 0x00],  # Ø
+    'Ntilde': [0x2c, 0x34, 0x44, 0x64, 0x54, 0x4c, 0x44, 0x00],  # Ñ
+    'auml':   [0x28, 0x00, 0x38, 0x04, 0x3c, 0x44, 0x3c, 0x00],  # ä
+    'ouml':   [0x28, 0x00, 0x38, 0x44, 0x44, 0x44, 0x38, 0x00],  # ö
+    'uuml':   [0x28, 0x00, 0x44, 0x44, 0x44, 0x4c, 0x34, 0x00],  # ü
+    'aring':  [0x10, 0x00, 0x38, 0x04, 0x3c, 0x44, 0x3c, 0x00],  # å
+    'ae':     [0x00, 0x00, 0x6c, 0x12, 0x3e, 0x50, 0x3e, 0x00],  # æ
+    'oslash': [0x00, 0x04, 0x38, 0x4c, 0x54, 0x64, 0x38, 0x40],  # ø
+}
 
-# Write chr.mem file
+# Table C-1 per language (slots 0..9: # @ [ \ ] ` { | } ~)
+intl_tables = [
+    ['#',     '@',      '[',      '\\',     ']',      '`',      '{',      '|',      '}',      '~'     ],  # 0 US
+    ['pound', '@',      '[',      '\\',     ']',      '`',      '{',      '|',      '}',      '~'     ],  # 1 UK
+    ['pound', 'agrave', 'deg',    'ccedil', 'sect',   '`',      'eacute', 'ugrave', 'egrave', 'umlaut'],  # 2 French
+    ['#',     '@',      'AE',     'Oslash', 'Aring',  '`',      'ae',     'oslash', 'aring',  '~'     ],  # 3 Danish
+    ['pound', 'sect',   'iexcl',  'Ntilde', 'iquest', '`',      'deg',    'ntilde', 'ccedil', '~'     ],  # 4 Spanish
+    ['pound', 'sect',   'deg',    'ccedil', 'eacute', 'ugrave', 'agrave', 'ograve', 'egrave', 'igrave'],  # 5 Italian
+    ['#',     'sect',   'Auml',   'Ouml',   'Uuml',   '`',      'auml',   'ouml',   'uuml',   'eszett'],  # 6 German
+    ['#',     '@',      'Auml',   'Ouml',   'Aring',  '`',      'auml',   'ouml',   'aring',  '~'     ],  # 7 Swedish
+]
+
+for lang_id, tbl in enumerate(intl_tables):
+    for slot_id in range(16):
+        gname = tbl[slot_id] if slot_id < len(tbl) else '#'
+        gdata = intl_glyphs[gname]
+        for row in range(8):
+            norm_val = reverse_bits_7(gdata[row])
+            inv_val = norm_val ^ 0x7F
+            addr_inv  = 0x800 | (lang_id << 8) | (0 << 7) | (slot_id << 3) | row
+            addr_norm = 0x800 | (lang_id << 8) | (1 << 7) | (slot_id << 3) | row
+            chr_mem[addr_inv]  = inv_val
+            chr_mem[addr_norm] = norm_val
+
+# Write chr_iigs.mem (consumed by roms/Makefile to install ../chr.mem and ../vsim/chr.mem)
 with open('chr_iigs.mem', 'w') as f:
     for byte in chr_mem:
         f.write(f'{byte:02X}\n')
 
-print("Generated chr_iigs.mem with 4096 bytes")
+print("Generated chr_iigs.mem with 4096 bytes (8 international character sets)")

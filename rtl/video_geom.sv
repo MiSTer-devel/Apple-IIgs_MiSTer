@@ -68,13 +68,17 @@ reg [23:0] lbuf [0:1023];
 reg  [9:0] wx;
 reg        hb_in_d;
 reg        line_shr_w;
+reg        shr_seen;
 wire [9:0] wx_now = (hb_in_d & ~hb_in) ? 10'd0 : wx + 10'd1;
 
 always @(posedge clk) if (ce_in) begin
 	hb_in_d <= hb_in;
 	wx      <= wx_now;
 	lbuf[wx_now] <= rgb_in;
-	if (wx_now == 10'd0) line_shr_w <= shr_in;
+	// Sample NEWVIDEO[7] up through wx=44 (before SHR_X0=52 and before delayed
+	// rx_start at L=48) so HBL / early-left-border raster splits take effect
+	// on the very scanline where NEWVIDEO[7] is toggled.
+	if (wx_now <= 10'd44) line_shr_w <= shr_in;
 end
 
 // ---------------- sync / blank delay, L machine pixels ----------------
@@ -125,6 +129,15 @@ wire  [9:0] shr_a = (n_emit < SHR_PL) ? ((t_x < SHR_X0) ? t_x : SHR_X0 - 10'd1) 
                                         ((t_x >= SHR_END) ? t_x : SHR_END);
 wire  [9:0] line_a = line_shr_r ? shr_a : t_x;
 
+// Transitional 1-frame SHR-in-Apple-II-frame mapping (before vsync promotes
+// shr_frame to 1 when an Apple-II-top / SHR-bottom split screen begins):
+// registered 9.9 fixed-point accumulator stepped on ce_in (zero DSP/multiplier)
+// compresses the 640 SHR pixels (52..691) into the 560-dot IIe window (92..651).
+reg  [18:0] iie_shr_acc;
+wire  [9:0] shr_in_iie_a = (rx_now < 10'd92)  ? ((rx_now < SHR_X0) ? rx_now : SHR_X0 - 10'd1) :
+                           (rx_now < 10'd652) ? iie_shr_acc[18:9] :
+                                                ((rx_now >= SHR_END) ? rx_now : SHR_END);
+
 always @(posedge clk) begin
 	s1_fire <= 1'b0;
 	cc <= ce_in ? 3'd0 : cc + 3'd1;
@@ -133,16 +146,28 @@ always @(posedge clk) begin
 		d_hb_prev <= d_hb;
 		d_vs_prev <= d_vs;
 		rx        <= rx_now;
+		if (rx_now < 10'd92)
+			iie_shr_acc <= {SHR_X0, 9'd0};
+		else if (rx_now < 10'd652)
+			iie_shr_acc <= iie_shr_acc + 19'd585; // 585/512 ~= 8/7 (559 -> 638)
 		if (rx_now == 10'd0) line_shr_r <= line_shr_w;
-		shr_req   <= stretch_en & shr_in;
-		if (d_vs & ~d_vs_prev) shr_frame <= shr_req;   // frame type changes in vsync
+		shr_req   <= stretch_en & (shr_in | shr_seen);
+		if (d_vs & ~d_vs_prev) begin
+			// Promote frame to 16.36 MHz (832 px) whenever ANY visible scanline
+			// in the frame uses SHR, so Apple-II-top / SHR-bottom split screens
+			// (where NEWVIDEO[7]==0 during VBL/vsync) get 1:1 SHR pixels too.
+			shr_frame <= shr_req;
+			shr_seen  <= ~vb_in & shr_in;
+		end else if (~vb_in & shr_in) begin
+			shr_seen  <= 1'b1;
+		end
 	end
 
 	if (!shr_frame) begin
 		// Apple II frames: 1:1, one output pixel per machine pixel
 		if (ce_in) begin
 			s1_fire  <= 1'b1;
-			s1_addr  <= rx_now;
+			s1_addr  <= (stretch_en & line_shr_r) ? shr_in_iie_a : rx_now;
 			s1_sync  <= {d_hs, d_vs, d_hb, d_vb};
 			s1_blank <= (rx_now < WIN_L) || (rx_now >= WIN_R);
 		end
