@@ -281,6 +281,9 @@ module iigs
     input  [31:0] hps_uart_speed,
     input  [1:0]  audio_mode,
     input  [2:0]  monitor_type,
+    input  [1:0]  phasor_mode,
+    input         phasor_slot_sel,
+    input  [1:0]  phasor_vol,
 
     // Sim-only: cross-wire SCC channel A<->B (TXD<->RXD) to emulate an
     // external serial loopback cable (for the diagnostic External Serial test).
@@ -355,6 +358,10 @@ module iigs
    logic slow/*verilator public_flat*/;
    logic slowMem/*verilator public_flat*/;
    logic ph0_state;
+   wire  ph0_en;
+   wire  ph2_en;
+   wire  clk_7M_en;
+   wire  q3_en;
 
    parameter RAMSIZE = 128; // 16x64k = 1MB, max = 127x64k = 8MB
 
@@ -1982,9 +1989,17 @@ wire [7:0] floating_bus = ((bank_bef >= RAMSIZE && bank_bef < 8'hE0) ||
                            (bank_bef >= 8'hE2 && bank_bef <= 8'hFB) ||
                            (rom_select && (bank_bef == 8'hFC || bank_bef == 8'hFD))) ? bank_bef : 8'h80;
 
+wire [7:0]  phasor_dout;
+wire        phasor_dout_oe;
+wire        phasor_irq;
+wire signed [15:0] phasor_audio_l;
+wire signed [15:0] phasor_audio_r;
+
 wire [7:0] din =
   (io_select[7] == 1'b1 | device_select[7] == 1'b1 | (hdd_dma & hdd_dma_we)) ? HDD_DO :
   (ssc_enable & io_select[2]) ? ssc_card_dout :
+  phasor_dout_oe ? phasor_dout :
+  EXTERNAL_IO ? mega2_float :
   (fastram_ce | rom_ce) ?  top_din :
   slowram_ce ? slowram_dout :
   slot_ce ? mega2_float :
@@ -2401,7 +2416,8 @@ wire ready_out;
                              |(irq_pending[2:1])        |  // bits 2-1: VGC interrupts (bit 0 is aggregator)
                              snd_irq                    |  // sound/DOC interrupt (not in C046 INTFLAG)
                              adb_irq                    |  // ADB mouse/kbd/SRQ/DeskMgr interrupt
-                             ssc_card_irq;                 // Slot 2 Super Serial Card 6551 ACIA /IRQ
+                             ssc_card_irq               |  // Slot 2 Super Serial Card 6551 ACIA /IRQ
+                             phasor_irq;                   // Slot 4/5 Phasor / Mockingboard / Echo+ /IRQ
 
 
   always @(posedge CLK_14M)
@@ -2689,6 +2705,8 @@ wire ready_out;
         .ram_we(HDD_RAM_WE)
     );
 */
+  wire [15:0] snd_out_l;
+  wire [15:0] snd_out_r;
   sound snd(
             .ca(),
             .CLK_14M(CLK_14M),
@@ -2700,13 +2718,54 @@ wire ready_out;
             .host_addr(snd_addr),
             .host_data_in(snd_din),
             .host_data_out(snd_dout),
-            .sound_out_l(AUDIO_L),
-            .sound_out_r(AUDIO_R),
+            .sound_out_l(snd_out_l),
+            .sound_out_r(snd_out_r),
             .irq(snd_irq),
             .busy(snd_busy),
             .speaker_state(speaker_state),
             .audio_mode(audio_mode)
             );
+
+  wire [2:0] phasor_slot    = phasor_slot_sel ? 3'd5 : 3'd4;
+  wire       phasor_en      = (phasor_mode != 2'd0);
+  wire       phasor_io_sel  = phasor_en & ~hdd_dma & (valid | slow) &
+                              slot_ce & (addr_bef[10:8] == phasor_slot);
+  wire       phasor_dev_sel = phasor_en & ~uth_sel &
+                              (device_select[phasor_slot] |
+                               (IO & valid & ~hdd_dma &
+                                (addr_bef[7:4] == {1'b1, phasor_slot}) &
+                                (SLTROMSEL[phasor_slot] | ~phasor_slot_sel)));
+  wire       phasor_bus_ce  = phi2 & (valid | slow) &
+                              ~hdd_dma & ~mem_stall & ~uth_stall & ~snd_busy_stall;
+
+  phasor phasor_inst (
+      .clk        (CLK_14M),
+      .reset      (reset),
+      .cold_reset (cold_reset),
+      .ph0_en     (ph0_en),
+      .q3_en      (q3_en),
+      .bus_ce     (phasor_bus_ce),
+      .card_mode  (phasor_mode),
+      .vol_sel    (phasor_vol),
+      .io_sel     (phasor_io_sel),
+      .dev_sel    (phasor_dev_sel),
+      .we         (we),
+      .addr       (addr_bef[7:0]),
+      .din        (dout),
+      .float_bus  (mega2_float),
+      .dout       (phasor_dout),
+      .dout_oe    (phasor_dout_oe),
+      .irq        (phasor_irq),
+      .audio_l    (phasor_audio_l),
+      .audio_r    (phasor_audio_r)
+  );
+
+  wire signed [16:0] mix_audio_l = $signed({snd_out_l[15], snd_out_l}) + $signed({phasor_audio_l[15], phasor_audio_l});
+  wire signed [16:0] mix_audio_r = $signed({snd_out_r[15], snd_out_r}) + $signed({phasor_audio_r[15], phasor_audio_r});
+  assign AUDIO_L = (mix_audio_l > 17'sd32767)  ? 16'h7FFF :
+                   (mix_audio_l < -17'sd32768) ? 16'h8000 : mix_audio_l[15:0];
+  assign AUDIO_R = (mix_audio_r > 17'sd32767)  ? 16'h7FFF :
+                   (mix_audio_r < -17'sd32768) ? 16'h8000 : mix_audio_r[15:0];
 
   // =========================================================================
   // SCC (Serial Communications Controller) - Zilog Z8530
@@ -3404,10 +3463,6 @@ clock_divider clk_div_inst (
 // Map clock enables to Apple IIgs standard names
 assign phi2 = ph2_en;
 assign phi0 = ph0_en;
-wire ph0_en;
-wire ph2_en;
-wire clk_7M_en;
 assign clk_7M = clk_7M_en;
-wire q3_en;
 
 endmodule
