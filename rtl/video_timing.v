@@ -162,7 +162,7 @@ always @(posedge clk_vid) if (ce_pix) begin
     // its whole capture phase from this edge.
     if (vcount == V_M2_VBL) mega2_vbl <= 1;
     if (vcount == V_SCAN - 1) mega2_vbl <= 0;
-  end else if (hsub == 4'd13) begin
+  end else if (hsub == ((hidx == 7'd64) ? 4'd15 : 4'd13)) begin
     hsub <= 4'd0;
     hidx <= (hidx == 7'd64) ? 7'd0 : hidx + 7'd1;
   end else begin

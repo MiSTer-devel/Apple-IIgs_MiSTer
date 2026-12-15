@@ -65,6 +65,7 @@ module mmu #(
     input  wire        bank_latch,    // NEWVIDEO[0]: 1 = E1 distinct from E0
     input  wire        shadow_all,    // CYAREG[4]: shadow video pages in all banks
     input  wire [7:0]  SLTROMSEL,     // $C02D slot ROM select
+    input  wire        SLOTC3ROM,     // $C00B: external slot 3 ROM at $C300-$C3FF
     input  wire        INTCXROM,      // $C007: internal ROM for all of $C100-$CFFF
     input  wire        INTC8ROM,      // internal ROM owns $C800-$CFFF (set by $C3xx, cleared by $CFFF)
 
@@ -182,11 +183,12 @@ module mmu #(
   // - Banks E0/E1: I/O always accessible (no shadow register check)
   // - Banks 00/01: I/O accessible only when shadow[6]=0
   // - All-bank shadow: When CYAREG[4]=1, I/O space appears in banks 02-7F too
-  wire all_bank_io = shadow_all && (bank_log >= 8'h02 && bank_log <= 8'h7f);
+  wire all_bank_io = shadow_all && !shadow[6] && (bank_log >= 8'h02 && bank_log <= 8'h7f);
   assign IO = ~EXTERNAL_IO & addr_log[15:8] == 8'hC0 &
               (((bank_log == 8'h00 | bank_log == 8'h01) && !shadow[6]) | bank_log == 8'he0 | bank_log == 8'he1 | all_bank_io);
 
-  assign is_internal = ~SLTROMSEL[addr_phys[10:8]];
+  wire slot_ext_sel = (addr_phys[10:8] == 3'd3) ? SLOTC3ROM : SLTROMSEL[addr_phys[10:8]];
+  assign is_internal = INTCXROM | ~slot_ext_sel;
   assign slot_ce             = (bank_phys == 8'h0 || bank_phys == 8'h1 || bank_phys == 8'he0 || bank_phys == 8'he1) && addr_phys >= 'hc100 && addr_phys < 'hc800 && ~is_internal && ~inhibit_cxxx;
   assign slot_internalrom_ce = (bank_phys == 8'h0 || bank_phys == 8'h1 || bank_phys == 8'he0 || bank_phys == 8'he1) && addr_phys >= 'hc100 && addr_phys < 'hc800 &&  is_internal && ~inhibit_cxxx;
 
