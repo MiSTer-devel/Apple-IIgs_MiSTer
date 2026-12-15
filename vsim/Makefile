@@ -191,6 +191,13 @@ scctest:
 	(cd obj_dir_scc8530; make -f Vscc_top.mk)
 	./obj_dir_scc8530/Vscc_tb
 
+
+# Standalone ES5503 DOC + SoundGLU + Audio mixer hardware accuracy unit test.
+audiotest:
+	$V -cc --exe --top-module sound --Mdir ./obj_dir_audio -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-REALCVT -Wno-fatal -CFLAGS "-O2" ../sys/iir_filter.v ../rtl/syncram.v ../rtl/soundglu.v ../rtl/es5503.v ../rtl/sound.v audio_tb.cpp -o Vaudio_tb
+	(cd obj_dir_audio; make -f Vsound.mk)
+	./obj_dir_audio/Vaudio_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_scc8530
+	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_audio
