@@ -26,7 +26,7 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
   - Color-accurate 16-color Double Hi-Res (DHR) decoding with AppleColor RGB decode, honoring the NEWVIDEO[5] monochrome toggle.
   - Fixed horizontal first-byte truncation for pixel-perfect Double Hi-Res rendering.
   - PAL (50Hz) and NTSC (60Hz) display timing (PAL scanline timings selected via LANGSEL register bit 4; see "50 Hz (PAL)" below).
-  - OSD → Video: Aspect ratio (Original, Full Screen, ARC1/ARC2), Scale (Normal, V-Integer, Narrower/Wider HV-Integer), Vertical crop (Off, 216p(5x)) and Scandoubler Fx (None, HQ2x, CRT 25/50/75%). These change the picture at once, with no reset.
+  - OSD → Video: Monitor (Color RGB, Composite `$C021`, Mono White, Mono Green, Mono Amber), Aspect ratio (Original, Full Screen, ARC1/ARC2), Scale (Normal, V-Integer, Narrower/Wider HV-Integer), Vertical crop (Off, 216p(5x)) and Scandoubler Fx (None, HQ2x, CRT 25/50/75%). These change the picture at once, with no reset.
     - The picture has the real IIgs border: 6 Mega II cycles each side of the 40-cycle picture, the same in every mode. The Apple II modes are sent as 728 × 240 (NTSC) or 728 × 290 (PAL) at 14.318 MHz; Super Hi-Res as 832 × 240/290 at 16.36 MHz (16 pixels per cycle, as on hardware), so the border doesn't change width when a program switches modes. Original is the true shape: 13:10 for NTSC and 481:372 for PAL.
     - The scandoubler also turns on with `forced_scandoubler=1` in MiSTer.ini (31 kHz VGA monitors), and MiSTer.ini / OSD gamma tables apply.
     - On HDMI, leave Scandoubler Fx at None for the biggest integer picture: the scaler sees the doubled 480 lines, so V-Integer at 1080p drops from 4× to 2×, and Vertical crop is off.
