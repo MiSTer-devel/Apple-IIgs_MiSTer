@@ -40,7 +40,11 @@ module AddrGen
    input [7:0]         DR,
    input [7:0]         DBR,
    input               e6502,
+   input               AbortInhibit,
+   input               AbortLoadPC,
+   input [15:0]        AbortPC,
    output logic [15:0] PC,
+   output logic [7:0]  OldPCH,
    output logic [16:0] AA,
    output logic [7:0]  AB,
    output logic [15:0] DX,
@@ -75,32 +79,38 @@ module AddrGen
    assign NewPCWithOffset = PCr + { {8{DR[7]}}, DR };
 
   always_comb begin
-    case (LOAD_PC)
-      3'b000 :
-        NextPC = PCr;
-      3'b001 :
-        if (GotInterrupt == 1'b0)
-          NextPC = (PCr + 16'd1);
-        else
+    if (AbortLoadPC == 1'b1) begin
+      NextPC = AbortPC;
+    end else if (AbortInhibit == 1'b1) begin
+      NextPC = PCr;
+    end else begin
+      case (LOAD_PC)
+        3'b000 :
           NextPC = PCr;
-      3'b010 :
-        NextPC = {D_IN, DR};
-      3'b011 :
-        NextPC = NewPCWithOffset16;
-      3'b100 :
-        NextPC = NewPCWithOffset;
-      3'b101 :
-        NextPC = NewPCWithOffset16;
-      3'b110 :
-        NextPC = {AAH, AAL};
-      3'b111 :
-        if (PCDec == 1'b1)
-          NextPC = (PCr - 16'd3);
-        else
+        3'b001 :
+          if (GotInterrupt == 1'b0)
+            NextPC = (PCr + 16'd1);
+          else
+            NextPC = PCr;
+        3'b010 :
+          NextPC = {D_IN, DR};
+        3'b011 :
+          NextPC = NewPCWithOffset16;
+        3'b100 :
+          NextPC = NewPCWithOffset;
+        3'b101 :
+          NextPC = NewPCWithOffset16;
+        3'b110 :
+          NextPC = {AAH, AAL};
+        3'b111 :
+          if (PCDec == 1'b1)
+            NextPC = (PCr - 16'd3);
+          else
+            NextPC = PCr;
+        default :
           NextPC = PCr;
-      default :
-        NextPC = PCr;
-    endcase
+      endcase
+    end
   end
 
    always @(posedge CLK, negedge RST_N)
@@ -109,12 +119,15 @@ module AddrGen
       begin
          PCr <= 16'b0;
          PCOffset <= 16'b0;
+         OldPCH <= 8'b0;
       end
       else
       begin
          if (EN == 1'b1)
          begin
             PCOffset <= ({D_IN, DR});
+            if (LOAD_PC == 3'b100)
+               OldPCH <= PCr[15:8];
             PCr <= NextPC;
          end
       end
