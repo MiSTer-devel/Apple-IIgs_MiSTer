@@ -125,9 +125,9 @@ localparam CONF_STR = {
 
 	"R0,Warm Reset;",
 	"R1,Cold Reset;",
-	"JA,Fire 1,Fire 2,Fire 3;",
-	"jn,A|P,B,Y;",
-	"jp,Y|P,B,Y;",
+	"JA,Fire 1,Fire 2,Fire 3,Fire 4;",
+	"jn,A|P,B,Y,X;",
+	"jp,Y|P,B,Y,X;",
 	"V,v",`BUILD_DATE
 };
 
@@ -153,11 +153,14 @@ wire [63:0] img_size;
 
 
 wire [32:0] TIMESTAMP;
-wire [15:0] joystick_0;
-//wire [15:0] joystick_a0;
+wire [31:0] joystick_0;
+wire [31:0] joystick_1;
 wire [15:0] joystick_l_analog_0;
 wire [15:0] joystick_l_analog_1;
 wire  [7:0] paddle_0;
+wire  [7:0] paddle_1;
+wire  [7:0] paddle_2;
+wire  [7:0] paddle_3;
 
 wire [10:0] ps2_key;
 wire [24:0] ps2_mouse;
@@ -213,9 +216,13 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.ps2_kbd_led_use(3'b001),
 
 	.joystick_0(joystick_0),
+	.joystick_1(joystick_1),
 	.joystick_l_analog_0(joystick_l_analog_0),
 	.joystick_l_analog_1(joystick_l_analog_1),
 	.paddle_0(paddle_0),
+	.paddle_1(paddle_1),
+	.paddle_2(paddle_2),
+	.paddle_3(paddle_3),
 
 	.ioctl_download(ioctl_download),
 	.ioctl_wr(ioctl_wr),
@@ -532,13 +539,13 @@ iigs iigs (
 
 	// Joystick and paddle inputs
 	.joystick_0(joystick_0),
-	// .joystick_1(joystick_1),
-	 .joystick_l_analog_0(joystick_l_analog_0),
-	 .joystick_l_analog_1(joystick_l_analog_1),
+	.joystick_1(joystick_1),
+	.joystick_l_analog_0(joystick_l_analog_0),
+	.joystick_l_analog_1(joystick_l_analog_1),
 	.paddle_0(paddle_0),
-	// .paddle_1(paddle_1),
-	// .paddle_2(paddle_2),
-	// .paddle_3(paddle_3)
+	.paddle_1(paddle_1),
+	.paddle_2(paddle_2),
+	.paddle_3(paddle_3),
 
 	.UART_TXD(UART_TXD),
 	.UART_RXD(UART_RXD),

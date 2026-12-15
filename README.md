@@ -39,7 +39,7 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
 - **Input & Peripherals**:
   - Apple Desktop Bus (ADB) controller simulation supporting keyboard and mouse.
   - Caps Lock LED feedback to physical/host keyboard LEDs.
-  - Flexible game port joystick/gamepad controller mapping (Fire 1, 2, 3 and A|P, B, Y layouts) via OSD.
+  - Two-player game port support across all four axes (`PDL0–PDL3`) and four switch inputs (`SW0–SW2` active-high at `$C061–$C063`, `SW3` active-low at `$C060`), supporting digital D-pads, analog sticks, and paddle dials (Fire 1–4 / A|P, B, Y, X layouts).
   - RS-232/UART serial communication ports.
 - **System Configuration**:
   - Dynamically selectable ROM versions (ROM Version 1 vs. ROM Version 3) via the OSD menu, triggering a clean automatic cold reset on change.

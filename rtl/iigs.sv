@@ -750,9 +750,11 @@ module iigs
     // byte of the current column (aux/main interleave is invisible at
     // 1MHz), but our text80 sub-fetch pipeline does not expose it at the
     // CPU sample point -- FLOATBUS mode 9 (TXT2+COL80) trips on this.
+    wire [7:0] mega2_float = !m2_bus_driven ? cpu_last_bus :
+                             (NEWVIDEO[7] && shr_pix_win) ? shr_bus_byte : video_data;
+
     always_comb begin: io_read
-        io_dout = !m2_bus_driven               ? cpu_last_bus :
-                  (NEWVIDEO[7] && shr_pix_win) ? shr_bus_byte : video_data;
+        io_dout = mega2_float;
         case (addr[11:0])
           12'h011: io_dout = {LCRAM2, 7'h00};
           12'h012: io_dout = {~RDROM, 7'h00};
@@ -810,15 +812,17 @@ module iigs
           12'h038, 12'h039, 12'h03a, 12'h03b:
             io_dout = scc_dout_reg;
           12'h041: io_dout = INTEN;
-          12'h046: io_dout = irq_pending[7:0];
+          12'h044, 12'h045: io_dout = 8'h00; // MMDELTAX/Y (read by AppleTalk)
+          12'h046: io_dout = {irq_pending[7:6], AN3, irq_pending[4:0]};
           12'h047: io_dout = 8'h00;
-          12'h061: io_dout = {sw0, video_data[6:0]};
-          12'h062: io_dout = {sw1, video_data[6:0]};
-          12'h063: io_dout = {sw2, video_data[6:0]};
-          12'h064: io_dout = {~paddle_timer_expired[0], video_data[6:0]};
-          12'h065: io_dout = {~paddle_timer_expired[1], video_data[6:0]};
-          12'h066: io_dout = {~paddle_timer_expired[2], video_data[6:0]};
-          12'h067: io_dout = {~paddle_timer_expired[3], video_data[6:0]};
+          12'h060: io_dout = {sw3_n, mega2_float[6:0]};
+          12'h061: io_dout = {sw0,   mega2_float[6:0]};
+          12'h062: io_dout = {sw1,   mega2_float[6:0]};
+          12'h063: io_dout = {sw2,   mega2_float[6:0]};
+          12'h064: io_dout = {~paddle_timer_expired[0], mega2_float[6:0]};
+          12'h065: io_dout = {~paddle_timer_expired[1], mega2_float[6:0]};
+          12'h066: io_dout = {~paddle_timer_expired[2], mega2_float[6:0]};
+          12'h067: io_dout = {~paddle_timer_expired[3], mega2_float[6:0]};
           12'h068: io_dout = {ALTZP,PAGE2,RAMRD,RAMWRT,
                                RDROM,LCRAM2,ROMBANK,INTCXROM};
           default: ;
@@ -1912,8 +1916,6 @@ vgc vgc(
 wire c8_slot_bank = ((bank_bef == 8'h00 || bank_bef == 8'h01) && !shadow[6]) ||
                     bank_bef == 8'he0 || bank_bef == 8'he1;
 wire c800_float = ~we && c8_slot_bank && addr_bef >= 16'hc800 && addr_bef <= 16'hcfff && ~rom_ce;
-wire [7:0] mega2_float = !m2_bus_driven ? cpu_last_bus :
-                         (NEWVIDEO[7] && shr_pix_win) ? shr_bus_byte : video_data;
 
 // Floating bus: reads from non-existent RAM banks return the bank number.
 // On ROM 01, banks FC/FD are unpopulated and read the same way (physical capture).
@@ -2332,7 +2334,7 @@ wire ready_out;
                              (irq_pending[3] & INTEN[3]) |  // bit 3: VBL (gated by enable)
                              |(irq_pending[2:1])        |  // bits 2-1: VGC interrupts (bit 0 is aggregator)
                              snd_irq                    |  // sound/DOC interrupt (not in C046 INTFLAG)
-                             adb_kbd_srq_irq;              // ADB keyboard SRQ (autopoll-off; cleared by TALK-R0 drain)
+                             adb_irq;                      // ADB mouse/kbd/SRQ interrupt
 
 
   always @(posedge CLK_14M)
@@ -2362,6 +2364,7 @@ wire ready_out;
 `endif
 
   wire adb_capslock;
+  wire adb_irq;           // Combined ADB interrupt (mouse_irq | kbd_irq | kbd_srq_irq)
   wire adb_kbd_srq_irq;   // ADB keyboard SRQ interrupt (cleared via TALK-R0 drain in adb.v, not C047)
   assign capslock = adb_capslock;
   wire adb_open_apple, adb_closed_apple, adb_shift, adb_ctrl;
@@ -2393,7 +2396,7 @@ wire ready_out;
           .din(adb_din),
           .dout(),  // Unused - using dout_comb for same-cycle reads
           .dout_comb(adb_dout),  // Combinational output for CPU reads
-          .irq(/* unused - ADB IRQ handled via registers */),
+          .irq(adb_irq),
           .kbd_srq_irq(adb_kbd_srq_irq),   // keyboard Service Request IRQ (autopoll-off raw events)
           .strobe(adb_strobe_mux),
           .capslock(adb_capslock),
@@ -2717,11 +2720,32 @@ wire ready_out;
   //   Paddle 0 = X (0=left, 255=right)
   //   Paddle 1 = Y (0=up, 255=down)
   // Conversion: unsigned = signed XOR 0x80 (flip sign bit)
+  // Activate MiSTer paddle_0..3 dial override only after actual dial movement
+  reg [3:0] paddle_dial_active = 4'b0000;
+  reg [7:0] paddle_prev_0 = 8'd0, paddle_prev_1 = 8'd0, paddle_prev_2 = 8'd0, paddle_prev_3 = 8'd0;
+  always @(posedge CLK_14M) begin
+    if (reset) begin
+      paddle_dial_active <= 4'b0000;
+      paddle_prev_0 <= paddle_0; paddle_prev_1 <= paddle_1;
+      paddle_prev_2 <= paddle_2; paddle_prev_3 <= paddle_3;
+    end else begin
+      if (paddle_0 != paddle_prev_0) begin paddle_dial_active[0] <= 1'b1; paddle_prev_0 <= paddle_0; end
+      if (paddle_1 != paddle_prev_1) begin paddle_dial_active[1] <= 1'b1; paddle_prev_1 <= paddle_1; end
+      if (paddle_2 != paddle_prev_2) begin paddle_dial_active[2] <= 1'b1; paddle_prev_2 <= paddle_2; end
+      if (paddle_3 != paddle_prev_3) begin paddle_dial_active[3] <= 1'b1; paddle_prev_3 <= paddle_3; end
+    end
+  end
+
+  // Priority per axis: D-pad digital [3:0] ([1]=Left,[0]=Right,[3]=Up,[2]=Down) -> analog stick -> paddle dial
   wire [7:0] paddle_input[3:0];
-  assign paddle_input[0] = joystick_l_analog_0[7:0] ^ 8'h80;   // P1 X
-  assign paddle_input[1] = joystick_l_analog_0[15:8] ^ 8'h80;  // P1 Y
-  assign paddle_input[2] = joystick_l_analog_1[7:0] ^ 8'h80;   // P2 X
-  assign paddle_input[3] = joystick_l_analog_1[15:8] ^ 8'h80;  // P2 Y
+  assign paddle_input[0] = joystick_0[1] ? 8'd0 : joystick_0[0] ? 8'd255 :
+                           (joystick_l_analog_0[7:0]  != 8'd0 || !paddle_dial_active[0]) ? (joystick_l_analog_0[7:0]  ^ 8'h80) : paddle_0;
+  assign paddle_input[1] = joystick_0[3] ? 8'd0 : joystick_0[2] ? 8'd255 :
+                           (joystick_l_analog_0[15:8] != 8'd0 || !paddle_dial_active[1]) ? (joystick_l_analog_0[15:8] ^ 8'h80) : paddle_1;
+  assign paddle_input[2] = joystick_1[1] ? 8'd0 : joystick_1[0] ? 8'd255 :
+                           (joystick_l_analog_1[7:0]  != 8'd0 || !paddle_dial_active[2]) ? (joystick_l_analog_1[7:0]  ^ 8'h80) : paddle_2;
+  assign paddle_input[3] = joystick_1[3] ? 8'd0 : joystick_1[2] ? 8'd255 :
+                           (joystick_l_analog_1[15:8] != 8'd0 || !paddle_dial_active[3]) ? (joystick_l_analog_1[15:8] ^ 8'h80) : paddle_3;
 
   // Paddle timing simulation
   wire [3:0] paddle_timer_expired;
@@ -2750,12 +2774,14 @@ wire ready_out;
     end
   endgenerate
 
-  // Button merging (physical joystick buttons override keyboard Apple keys)
+  // Button merging (physical joystick buttons + Player 2 buttons + keyboard Apple keys)
   // MiSTer joystick bits: [3:0]=directions, [31:4]=action buttons
-  wire sw0 = joystick_0[4] | open_apple;    // Open Apple (Button 0)
-  wire sw1 = joystick_0[5] | closed_apple;  // Closed Apple (Button 1)
-  wire sw2 = joystick_0[6];                 // Button 2  
-  //wire sw3 = joystick_0[7];                 // Button 3
+  // $C061 (SW0), $C062 (SW1), $C063 (SW2) are active-high (1=pressed);
+  // $C060 (SW3) is active-low on Apple IIgs hardware (0=pressed, 1=not pressed).
+  wire sw0   = joystick_0[4] | open_apple;                  // Open Apple / P1 Fire 1
+  wire sw1   = joystick_0[5] | closed_apple;                // Closed Apple / P1 Fire 2
+  wire sw2   = joystick_0[6] | joystick_1[4];               // P1 Fire 3 / P2 Fire 1
+  wire sw3_n = ~(joystick_0[7] | joystick_1[5]);            // P1 Fire 4 / P2 Fire 2 (inverted)
 
 // ROM access signal: refresh penalty is hidden during ROM reads
 assign rom_ce = rom1_ce | rom2_ce | romc_ce | romd_ce | slot_internalrom_ce;
