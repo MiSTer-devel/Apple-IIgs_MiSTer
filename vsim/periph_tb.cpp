@@ -108,14 +108,43 @@ static void send_ps2_key(uint16_t scancode9, bool down) {
 }
 
 static bool ps2_ms_tgl = false;
-static void send_ps2_mouse(int8_t dx, int8_t dy, bool btn) {
+static void send_ps2_mouse(int8_t dx, int8_t dy, bool btn0, bool btn1 = false) {
     ps2_ms_tgl = !ps2_ms_tgl;
     uint32_t pkt = (ps2_ms_tgl ? (1u << 24) : 0u)
                  | (uint32_t(uint8_t(dy)) << 16)
                  | (uint32_t(uint8_t(dx)) << 8)
-                 | (btn ? 1u : 0u);
+                 | (btn1 ? 2u : 0u)
+                 | (btn0 ? 1u : 0u);
     dut->ps2_mouse = pkt;
     tick();
+    tick();
+}
+
+// --- PRTC bus helpers (addr=0 -> $C033 CLOCKDATA, addr=1 -> $C034 CLOCKCTL) ---
+static uint8_t prtc_rd(uint8_t addr) {
+    dut->prtc_addr = addr & 1;
+    dut->prtc_rw = 1;
+    dut->prtc_strobe = 1;
+    dut->prtc_cen = 1;
+    dut->eval();
+    uint8_t v = dut->prtc_dout;
+    tick();
+    dut->prtc_cen = 0;
+    dut->prtc_strobe = 0;
+    tick();
+    return v;
+}
+
+static void prtc_wr(uint8_t addr, uint8_t val) {
+    dut->prtc_addr = addr & 1;
+    dut->prtc_din = val;
+    dut->prtc_rw = 0;
+    dut->prtc_strobe = 1;
+    dut->prtc_cen = 1;
+    tick();
+    dut->prtc_cen = 0;
+    dut->prtc_strobe = 0;
+    dut->prtc_rw = 1;
     tick();
 }
 
@@ -257,7 +286,118 @@ static void test_adb() {
     send_ps2_key(0x011, false);
     send_ps2_key(0x11F, false);
 
-    std::printf("  PASS: ADB keypad ASCII/$C025[4], ROM1 checksum $AAEA, mouse accum, IRQs & reset modifiers\n");
+    // (e) Project 4A: 2nd mouse button (~btn1 in X[7] of $C024 and TALK Mouse R0 LSB[7])
+    send_ps2_mouse(+12, -7, false, true); // btn0=up, btn1=down!
+    mx = adb_rd(0x24); // X: bit7 = ~btn1 = 0, dx = +12 (0x0C)
+    my = adb_rd(0x24); // Y: bit7 = ~btn0 = 1, dy_iigs = +7 (0x87)
+    CHECK(mx == 0x0C, "2nd mouse button down: $C024 X=%02X (exp 0C)", mx);
+    CHECK(my == 0x87, "2nd mouse button down (btn0 up): $C024 Y=%02X (exp 87)", my);
+    // Idle $C024 read after valid_mouse_data cleared retains live ~btn1 / ~btn0 bits
+    CHECK(adb_rd(0x24) == 0x00 && adb_rd(0x24) == 0x80, "Idle $C024 button1/button0 state mismatch");
+    send_ps2_mouse(0, 0, false, false);
+    (void)adb_rd(0x24); (void)adb_rd(0x24);
+
+    // (f) Project 4A: Ctrl+OpenApple+Esc Desk Manager ($C026=0x20, NO ESC leak into $C000!)
+    //     + $C027[4] (data_int) gating on ALL $C026 data/SRQ/DeskMgr/Flush interrupts!
+    adb_wr(0x27, 0x00); // data_int = 0!
+    send_ps2_key(0x014, true); // Ctrl down
+    send_ps2_key(0x011, true); // Command (Open-Apple) down
+    send_ps2_key(0x076, true); // Esc down -> Desk Manager!
+    CHECK((adb_rd(0x00) & 0x80) == 0x00, "Ctrl+OA+Esc leaked ESC into $C000 (%02X)!", adb_rd(0x00));
+    CHECK((adb_rd(0x27) & 0x20) == 0x20, "Ctrl+OA+Esc must set $C027[5] DATA_VALID");
+    CHECK(dut->adb_irq == 0, "DeskMgr must NOT assert adb_irq when $C027[4] data_int == 0!");
+    adb_wr(0x27, 0x10); // Enable data_int ($C027[4] = 1)
+    CHECK(dut->adb_irq == 1, "DeskMgr must assert adb_irq when $C027[4] data_int == 1");
+    CHECK(adb_rd(0x26) == 0x20, "Ctrl+OA+Esc $C026 status=%02X (exp 20)", adb_rd(0x26));
+    CHECK(dut->adb_irq == 0, "DeskMgr adb_irq must clear after $C026 read");
+    send_ps2_key(0x076, false);
+
+    // (g) Project 4A: Ctrl+OpenApple+Delete Flush Buffer ($C026=0x10, flushes queued $C000 FIFO!)
+    send_ps2_key(0x014, false);
+    send_ps2_key(0x011, false);
+    send_ps2_key(0x01C, true); send_ps2_key(0x01C, false); // Type 'a' into $C000 FIFO
+    CHECK((adb_rd(0x00) & 0x80) == 0x80, "'a' should set $C000 strobe before flush combo");
+    send_ps2_key(0x014, true);  // Ctrl down
+    send_ps2_key(0x011, true);  // Command down
+    send_ps2_key(0x066, true);  // Delete (Backspace $33) down -> Flush Buffer!
+    CHECK((adb_rd(0x00) & 0x80) == 0x00, "Ctrl+OA+Delete must immediately flush $C000 strobe!");
+    CHECK(dut->adb_irq == 1, "Ctrl+OA+Delete must assert adb_irq when data_int == 1");
+    CHECK(adb_rd(0x26) == 0x10, "Ctrl+OA+Delete $C026 status=%02X (exp 10)", adb_rd(0x26));
+    CHECK(dut->adb_irq == 0, "Flush Buffer adb_irq must clear after $C026 read");
+    send_ps2_key(0x066, false);
+    send_ps2_key(0x014, false);
+    send_ps2_key(0x011, false);
+
+    // (h) Project 4A: Explicit ADB Commands — LISTEN ($80-$BF), TALK R1/R2/R3 ($D0-$FF),
+    //     SRQ Enable/Disable/Flush ($50-$7F), kbd_srq_irq $C027[4] gating, DATA preemption, and $10 resetSys
+    //   1) TALK Kbd R2 ($E2): active-low modifiers
+    send_ps2_key(0x012, true); // Shift down (bit 3 -> 0)
+    send_ps2_key(0x011, true); // Command down (bit 1 -> 0)
+    adb_wr(0x26, 0xE2);        // TALK Kbd (addr 2) Register 2
+    CHECK(adb_rd(0x26) == 0x81, "TALK Kbd R2 header expected 81 (2 bytes)");
+    uint8_t r2_lo = adb_rd(0x26);
+    uint8_t r2_hi = adb_rd(0x26);
+    CHECK((r2_hi & 0x0A) == 0x00 && (r2_hi & 0x15) == 0x15,
+          "TALK Kbd R2 modifier MSB=%02X (Shift+Cmd should be 0, Ctrl+Opt 1) lo=%02X", r2_hi, r2_lo);
+    send_ps2_key(0x012, false);
+    send_ps2_key(0x011, false);
+
+    //   2) TALK Kbd R1 ($D2): empty 0-byte response ($80) without desyncing command stream!
+    adb_wr(0x26, 0xD2);
+    CHECK(adb_rd(0x26) == 0x80, "TALK Kbd R1 expected empty $80 response");
+
+    //   3) LISTEN Kbd R3 ($B2): relocate keyboard from addr 2 -> addr 8 & handler $03, then TALK $F8!
+    adb_wr(0x26, 0xB2); // LISTEN dev 2 R3 (+2 bytes: MSB={00,srq=1,0,addr=8}=0x28, LSB=handler 0x03)
+    adb_wr(0x26, 0x28);
+    adb_wr(0x26, 0x03);
+    tick(); tick(); tick();
+    // Old address 2 must now return $80 (absent), new address 8 ($F8) returns $81 + LSB=$03, MSB=$28!
+    adb_wr(0x26, 0xF2);
+    CHECK(adb_rd(0x26) == 0x80, "Old kbd addr 2 should report absent ($80) after LISTEN R3 move");
+    adb_wr(0x26, 0xF8);
+    CHECK(adb_rd(0x26) == 0x81, "Moved kbd addr 8 TALK R3 expected $81");
+    uint8_t r3_lo = adb_rd(0x26);
+    uint8_t r3_hi = adb_rd(0x26);
+    CHECK(r3_lo == 0x03 && r3_hi == 0x28, "Moved kbd R3 got %02X %02X (exp 03 28)", r3_lo, r3_hi);
+
+    //   4) Disable SRQ ($78), Enable SRQ ($58), Flush ($68), and $C027[4] gating in autopoll-off mode
+    adb_wr(0x26, 0x04); adb_wr(0x26, 0x01); tick(); tick(); // Set Modes bit 0 (kbd autopoll OFF)
+    adb_wr(0x26, 0x78); // Disable SRQ on kbd (addr 8) -> NO spurious $80 response!
+    CHECK((adb_rd(0x27) & 0x20) == 0x00, "$78 Disable SRQ must not set spurious response in $C027[5]");
+    send_ps2_key(0x01C, true); // Press 'a' while SRQ disabled on kbd
+    CHECK(dut->adb_irq == 0, "SRQ disabled ($78) must prevent kbd_srq_pending");
+    adb_wr(0x26, 0x68);        // Flush device 8 R0 buffer
+    send_ps2_key(0x01C, false);
+    adb_wr(0x26, 0x68);
+    adb_wr(0x26, 0x58);        // Enable SRQ on device 8!
+    adb_wr(0x27, 0x00);        // Disable $C027[4] data_int!
+    send_ps2_key(0x01C, true); // Press 'a' -> kbd_srq_pending=1, but data_int=0!
+    CHECK((adb_rd(0x27) & 0x20) == 0x20 && dut->adb_irq == 0,
+          "kbd_srq_pending must set $C027[5] but NOT assert adb_irq while $C027[4]==0!");
+    adb_wr(0x27, 0x10);        // Enable $C027[4] data_int -> IRQ asserts immediately!
+    CHECK(dut->adb_irq == 1, "Enabling $C027[4] with pending SRQ must assert adb_irq");
+    adb_wr(0x26, 0xC8);        // TALK R0 on moved kbd addr 8!
+    CHECK(adb_rd(0x26) == 0x81, "TALK R0 on addr 8 expected $81");
+    (void)adb_rd(0x26);
+    CHECK(adb_rd(0x26) == 0x00, "TALK R0 keycode for 'a' expected 0x00");
+    send_ps2_key(0x01C, false);
+    adb_wr(0x26, 0x40);        // $40 Reset ADB bus -> restores kbd to addr 2, mouse to addr 3!
+
+    //   5) DATA-state command preemption: start 4-byte $0B Read Config, read only 1 byte, preempt with $0D Version!
+    adb_wr(0x26, 0x0B);
+    (void)adb_rd(0x26); // read only 1 of 4 bytes (still in DATA state!)
+    adb_wr(0x26, 0x0D); // preempt mid-DATA with $0D Read Version!
+    CHECK(adb_rd(0x26) == 0x06, "DATA-state preemption by $0D failed: got %02X (exp 06)", adb_rd(0x26));
+
+    //   6) Command $10 (resetSys): pulses adb_sys_reset warm reset output!
+    CHECK(dut->adb_sys_reset == 0, "adb_sys_reset should be 0 before $10");
+    adb_wr(0x26, 0x10);
+    CHECK(dut->adb_sys_reset == 1, "Command $10 (resetSys) failed to assert adb_sys_reset!");
+    for (int i = 0; i < 40; i++) tick();
+    CHECK(dut->adb_sys_reset == 0, "adb_sys_reset failed to self-clear after pulse");
+    adb_wr(0x27, 0x00);
+
+    std::printf("  PASS: ADB Project 4A (LISTEN/TALK R0-R3, SRQ/FLUSH, DATA preemption, $10 reset, 2nd btn, DeskMgr/Flush combos & $C027[4] gating)\n");
 }
 
 // ============================================================================
@@ -581,6 +721,115 @@ static void test_woz_safety() {
     std::printf("  PASS: WOZ1 256B-offset save, img_readonly, FLUX write guard & 35KB 2x8KB FLUX ping-pong streaming\n");
 }
 
+// ============================================================================
+// 5. PRTC (Apple 343-0042-B) Real-Time Clock & Battery RAM Accuracy Tests
+// ============================================================================
+static void test_prtc() {
+    dut->reset = 1;
+    dut->prtc_timestamp = 0x12345678ULL;
+    for (int i = 0; i < 8; i++) tick();
+    dut->reset = 0;
+    for (int i = 0; i < 8; i++) tick();
+
+    // Helper matching Apple IIgs ROM $FF:BAA3..BABF serial transaction protocol
+    auto rtc_shift = [](uint8_t data_in, bool is_read, bool keep_ce = true) -> uint8_t {
+        if (!is_read) prtc_wr(0, data_in); // $C033
+        uint8_t ctl = 0x80 | (is_read ? 0x40 : 0x00) | (keep_ce ? 0x20 : 0x00) | 0x06;
+        prtc_wr(1, ctl);                   // $C034
+        return prtc_rd(0);                 // $C033
+    };
+    auto rtc_end = []() {
+        prtc_wr(1, 0x06); // Clear bit 5 (~CE) to end transaction
+    };
+
+    // (a) $C033[7:0] direct R/W validation & $C034 reserved bit 4 forced to 0 (MAME #15626)
+    prtc_wr(0, 0x85);
+    CHECK(prtc_rd(0) == 0x85, "$C033 bit-7 R/W failed: got %02X (exp 85)", prtc_rd(0));
+    prtc_wr(0, 0x7A);
+    CHECK(prtc_rd(0) == 0x7A, "$C033 R/W failed: got %02X (exp 7A)", prtc_rd(0));
+    prtc_wr(1, 0x7F); // bit 7=0 (no shift), bit 6=1, bit 5=1, bit 4=1 (reserved->0!), border=0xF
+    CHECK(prtc_rd(1) == 0x6F, "$C034 reserved bit 4 must read 0: got %02X (exp 6F)", prtc_rd(1));
+    rtc_end();
+
+    // (b) 32-bit Seconds counter read/write via BOTH $0x/$8x AND $1x/$9x alias!
+    const uint32_t expected_init = 0x12345678u + 2082844800u;
+    for (int b = 0; b < 4; b++) {
+        rtc_shift(uint8_t(0x81 | (b << 2)), false); // Standard $81/$85/$89/$8D
+        uint8_t v0 = rtc_shift(0x00, true);
+        rtc_end();
+        rtc_shift(uint8_t(0x91 | (b << 2)), false); // Alias $91/$95/$99/$9D (bit 4 = 1!)
+        uint8_t v1 = rtc_shift(0x00, true);
+        rtc_end();
+        uint8_t exp_b = (expected_init >> (b * 8)) & 0xFF;
+        CHECK(v0 == exp_b && v1 == exp_b, "Seconds byte %d mismatch: $8x=%02X $9x=%02X exp=%02X", b, v0, v1, exp_b);
+    }
+
+    // Write new 32-bit seconds via $1x alias ($11/$15/$19/$1D) and read back via $8x!
+    const uint8_t new_sec[4] = {0xEF, 0xBE, 0xAD, 0xDE};
+    for (int b = 0; b < 4; b++) {
+        rtc_shift(uint8_t(0x11 | (b << 2)), false);
+        rtc_shift(new_sec[b], false);
+        rtc_end();
+    }
+    for (int b = 0; b < 4; b++) {
+        rtc_shift(uint8_t(0x81 | (b << 2)), false);
+        uint8_t got = rtc_shift(0x00, true);
+        rtc_end();
+        CHECK(got == new_sec[b], "$1x clock write -> $8x read byte %d: got %02X exp %02X", b, got, new_sec[b]);
+    }
+
+    // (c) $C034 bit 5 (~CE = 0) mid-transaction abort resets state to IDLE
+    rtc_shift(0x38, false); // Start Extended BRAM write (enters WAIT)
+    rtc_end();              // Deassert bit 5 (~CE) mid-transaction -> MUST abort back to IDLE!
+    rtc_shift(0x91, false); // Now issue normal clock byte 0 read
+    CHECK(rtc_shift(0x00, true) == 0xEF, "Mid-transaction $C034[5]=0 abort failed to return PRTC to IDLE!");
+    rtc_end();
+
+    // (d) $35 Write-Protect Register: locks Extended BRAM, Standard BRAM, and Seconds writes; unlocks cleanly!
+    auto ext_bram_wr = [&](uint8_t addr, uint8_t val) {
+        rtc_shift(0x38 | ((addr >> 5) & 7), false);
+        rtc_shift((addr & 0x1F) << 2, false);
+        rtc_shift(val, false);
+        rtc_end();
+    };
+    auto ext_bram_rd = [&](uint8_t addr) -> uint8_t {
+        rtc_shift(0xB8 | ((addr >> 5) & 7), false);
+        rtc_shift((addr & 0x1F) << 2, false);
+        uint8_t v = rtc_shift(0x00, true);
+        rtc_end();
+        return v;
+    };
+
+    ext_bram_wr(0x42, 0x5A);
+    CHECK(ext_bram_rd(0x42) == 0x5A, "Writable Extended BRAM[0x42] got %02X (exp 5A)", ext_bram_rd(0x42));
+
+    // Enable write-protect ($35 <- $80)
+    rtc_shift(0x35, false);
+    rtc_shift(0x80, false);
+    rtc_end();
+
+    // Attempt writes to Extended BRAM[0x42], Standard BRAM[0x03] ($4C), and Seconds[0] ($01) -> ALL must be blocked!
+    uint8_t orig_bram03 = ext_bram_rd(0x03);
+    ext_bram_wr(0x42, 0xA5);
+    rtc_shift(0x4C, false); rtc_shift(orig_bram03 ^ 0xFF, false); rtc_end();
+    rtc_shift(0x01, false); rtc_shift(0x00, false); rtc_end();
+
+    CHECK(ext_bram_rd(0x42) == 0x5A, "Write-protect ($35=$80) failed to protect Extended BRAM!");
+    CHECK(ext_bram_rd(0x03) == orig_bram03, "Write-protect ($35=$80) failed to protect Standard BRAM!");
+    rtc_shift(0x81, false);
+    CHECK(rtc_shift(0x00, true) == 0xEF, "Write-protect ($35=$80) failed to protect Seconds counter!");
+    rtc_end();
+
+    // Unlock write-protect ($35 <- $00) -> writes work again!
+    rtc_shift(0x35, false);
+    rtc_shift(0x00, false);
+    rtc_end();
+    ext_bram_wr(0x42, 0xC3);
+    CHECK(ext_bram_rd(0x42) == 0xC3, "Unlocking write-protect ($35=$00) failed to re-enable BRAM writes!");
+
+    std::printf("  PASS: PRTC $1x/$9x clock alias, $35 write-protect, $C033[7] R/W & $C034[5:4] CE/reserved accuracy\n");
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     dut = new Vperiph_top;
@@ -596,9 +845,12 @@ int main(int argc, char** argv) {
     dut->woz_img_mounted = 0; dut->woz_img_readonly = 0; dut->woz_img_size = 0;
     dut->woz_track_id = 0; dut->woz_active = 0; dut->woz_bit_addr = 0;
     dut->woz_bit_data_in = 0; dut->woz_bit_we = 0; dut->woz_bit_wr_addr = 0;
+    dut->prtc_cen = 0; dut->prtc_addr = 0; dut->prtc_rw = 1;
+    dut->prtc_din = 0; dut->prtc_strobe = 0; dut->prtc_timestamp = 0;
 
-    std::printf("=== Running Phase 1D Peripherals & Floppy Safety Unit Tests ===\n");
+    std::printf("=== Running Peripherals, ADB, PRTC & Floppy Safety Unit Tests ===\n");
     test_adb();
+    test_prtc();
     test_paddle_timer();
     test_scc();
     test_woz_safety();

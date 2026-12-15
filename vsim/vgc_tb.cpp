@@ -771,6 +771,37 @@ static void test_video_geom_split_screen() {
     std::printf("  PASS: video_geom 114.55 MHz per-scanline IIe/SHR split-screen auto-promotion & 96+640+96 alignment\n");
 }
 
+static void test_mega2_vbl_irq_phase() {
+    init_defaults();
+    // Advance into active frame before V=447
+    int guard = 0;
+    while (!(dut->V == 440 && dut->H == 0) && guard < 300000) { step_pix(); guard++; }
+    int pulses = 0;
+    int pulse_v = -1, pulse_h = -1;
+    bool prev_m2 = dut->mega2_vbl != 0;
+    int m2_rise_v = -1, m2_rise_h = -1;
+    // Sweep across one full NTSC frame (262 * 912 = 238,944 pixel clocks)
+    for (int i = 0; i < 262 * 912; i++) {
+        step_pix();
+        bool cur_m2 = dut->mega2_vbl != 0;
+        if (cur_m2 && !prev_m2) {
+            m2_rise_v = dut->V;
+            m2_rise_h = dut->H;
+        }
+        prev_m2 = cur_m2;
+        if (dut->vbl_irq) {
+            pulses++;
+            pulse_v = dut->V;
+            pulse_h = dut->H;
+        }
+    }
+    CHECK(pulses == 1, "Expected exactly 1 vbl_irq pulse per frame, got %d", pulses);
+    CHECK(pulse_v == 447 && pulse_h == 646 && pulse_v == m2_rise_v && pulse_h == m2_rise_h,
+          "vbl_irq phase (%d,%d) != H_M2_WRAP mega2_vbl rising edge (%d,%d)!",
+          pulse_v, pulse_h, m2_rise_v, m2_rise_h);
+    std::printf("  PASS: Mega II VBL IRQ phase-locked to H_M2_WRAP ($C019 mega2_vbl rising edge V=447 H=646)\n");
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     dut = new Vvgc_top;
@@ -787,6 +818,7 @@ int main(int argc, char** argv) {
     test_monocolor_and_monitors();
     test_hires40_halfpix_rgb_ntsc_and_rev0();
     test_video_geom_split_screen();
+    test_mega2_vbl_irq_phase();
 
     delete dut;
     if (failures == 0) {

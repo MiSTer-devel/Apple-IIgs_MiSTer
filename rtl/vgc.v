@@ -1365,9 +1365,9 @@ end
 
 
 // VBL Pulse Generation
-// Generate a single-cycle pulse at the start of the vertical blanking interval
-// to avoid IRQ storms.
-wire v_blank = (V >= BBE); // V=208 is scanline 192 (V-16), where VBL begins per TN.IIGS.040
+// Fire on the authentic Mega II VBL rising edge (V == BBE-1, H > H_M2_WRAP=645),
+// matching $C019 (mega2_vbl) and $C02E/$C02F line-192 entry in video_timing.v.
+wire v_blank = ((V == (BBE - 9'd1)) && (H > 10'd645)) || (V >= BBE);
 reg v_blank_d;
 always @(posedge clk_vid) if(ce_pix) v_blank_d <= v_blank;
 assign vbl_irq = v_blank & ~v_blank_d;
