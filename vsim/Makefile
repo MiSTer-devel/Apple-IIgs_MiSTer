@@ -127,6 +127,10 @@ V_SRC = \
 	$(RTL)/soundglu.v \
 	$(RTL)/syncram.v \
 	$(RTL)/es5503.v \
+	$(RTL)/via6522.sv \
+	$(RTL)/ay8913.sv \
+	$(RTL)/ssi263.sv \
+	$(RTL)/phasor.sv \
 	$(RTL)/paddle_timer.v \
 	$(RTL)/iwm_woz.v \
 	$(RTL)/iwm_flux.v \
@@ -233,6 +237,19 @@ ssctest:
 	(cd obj_dir_ssc; make -f Vssc_modem_top.mk)
 	./obj_dir_ssc/Vssc_modem_tb
 
+# Standalone TransWarp GS 0-BRAM diagnostic windows + WOZ 16KB/ping-pong unit test.
+woztest:
+	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl --top-module woz_top --Mdir ./obj_dir_woz -CFLAGS "-O2" \
+		rtl/woz_top.sv ../rtl/bram.sv ../rtl/twgs_regs.sv ../rtl/twgs_nvram.sv ../rtl/twgs_rom.sv ../rtl/twgs_card.sv ../rtl/woz_floppy_controller.sv woz_tb.cpp -o Vwoz_tb
+	(cd obj_dir_woz; make -f Vwoz_top.mk)
+	./obj_dir_woz/Vwoz_tb
+
+# Standalone Applied Engineering / ReActiveMicro Phasor (2x R6522 + 4x AY-3-8913 + SSI-263) unit test.
+phasortest:
+	$V -cc --exe --top-module phasor --Mdir ./obj_dir_phasor -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" ../rtl/via6522.sv ../rtl/ay8913.sv ../rtl/ssi263.sv ../rtl/phasor.sv phasor_tb.cpp -o Vphasor_tb
+	(cd obj_dir_phasor; make -f Vphasor.mk)
+	./obj_dir_phasor/Vphasor_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_audio obj_dir_cpu obj_dir_vgc obj_dir_periph obj_dir_hdd obj_dir_scc8530 obj_dir_modem obj_dir_ssc
+	rm -rf obj_dir_mmu obj_dir_audio obj_dir_cpu obj_dir_vgc obj_dir_periph obj_dir_hdd obj_dir_scc8530 obj_dir_modem obj_dir_ssc obj_dir_woz obj_dir_phasor

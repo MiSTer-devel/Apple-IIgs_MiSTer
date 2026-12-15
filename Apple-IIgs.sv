@@ -133,6 +133,11 @@ localparam CONF_STR = {
 	"h1P4O[42],SSC Speed,57.6K Turbo,Stock (19.2K);",
 	"P4O[37],Modem,USR Courier HST,Direct UART;",
 	"h2P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
+	"P5,Sound Card;",
+	"P5-;",
+	"P5O[49:48],Sound Card,Off,Phasor (12-Voice),Mockingboard,Echo+;",
+	"h3P5O[50],Card Slot,Slot 4,Slot 5;",
+	"h3P5O[52:51],Card Volume,100%,75%,50%,25%;",
 	"-;",
 
 	"R0,Warm Reset;",
@@ -216,7 +221,8 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(9)) hps_io
 	// TWGS's slowdowns are automatic and always on; the RTL forces them).
 	// bit1: 1 = Super Serial S2 selected -> show SSC Speed option.
 	// bit2: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
-	.status_menumask({13'd0, ~status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
+	// bit3: 1 = Sound Card enabled -> show Card Slot and Card Volume options.
+	.status_menumask({12'd0, status[49:48] != 2'd0, ~status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -629,6 +635,9 @@ iigs iigs (
 	.hps_uart_speed(hps_uart_speed),
 	.audio_mode(status[44:43]),
 	.monitor_type(status[47:45]),
+	.phasor_mode(status[49:48]),
+	.phasor_slot_sel(status[50]),
+	.phasor_vol(status[52:51]),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),

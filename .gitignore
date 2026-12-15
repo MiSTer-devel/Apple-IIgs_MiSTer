@@ -132,6 +132,7 @@ vsim/*
 !vsim/woz_classify_platform.py
 !vsim/woz_detect_13sector.py
 !vsim/dhr_validate.py
+!vsim/check_timing.sh
 
 # ...but the ignores above still apply inside the allowlisted dirs
 vsim/sdram_tb/*.vvp

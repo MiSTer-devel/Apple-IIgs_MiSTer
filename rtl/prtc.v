@@ -23,7 +23,9 @@ module prtc(
   output [7:0] bk_q
 );
 
-reg [7:0]  pram [255:0];
+(* ramstyle = "M10K, no_rw_check" *) reg [7:0] pram [0:255];
+reg [7:0]  pram_q;
+reg [7:0]  bk_q_reg;
 reg [31:0] clock_data;
 reg [7:0]  c033;
 reg [7:0]  c034;
@@ -56,13 +58,23 @@ reg [2:0]  state;
 reg        cmd_rw;          // Latched c033[7] of command byte (1=read, 0=write)
 reg        internal_is_wp;  // 1 = $34-$37 Write-Protect reg, 0 = $30-$33 Test reg
 reg        write_protect;   // Apple 343-0042-B Write-Protect latch (bit 7 of reg $35)
-reg [1:0]  checksum_state;
-reg [1:0]  checksum_writes;
-reg [31:0] checksum;
-reg [7:0]  counter;
 reg [7:0]  clk_reg1;
 
-assign bk_q = pram[bk_addr];
+assign bk_q = bk_q_reg;
+
+// Dedicated M10K BRAM inference block for 256-byte battery-backed PRAM
+wire       pram_cpu_we = (!reset) && strobe && cen && (addr == 1'b1) && (!rw) &&
+                         din[7] && (state == PRAM) && (!din[6]) && (!cmd_rw) && (!write_protect);
+wire       pram_we     = bk_wr | pram_cpu_we;
+wire [7:0] pram_a_addr = bk_wr ? bk_addr : clk_reg1;
+wire [7:0] pram_wdata  = bk_wr ? bk_data : c033;
+
+always @(posedge CLK_14M) begin
+  if (pram_we)
+    pram[pram_a_addr] <= pram_wdata;
+  pram_q   <= pram[pram_a_addr];
+  bk_q_reg <= pram[bk_addr];
+end
 
 always @(*) begin
   if (rw) begin
@@ -88,10 +100,6 @@ always @(posedge CLK_14M) begin
     cmd_rw            <= 1'b0;
     internal_is_wp    <= 1'b0;
     write_protect     <= 1'b0;
-    checksum_state    <= 2'd0;
-    checksum_writes   <= 2'd0;
-    checksum          <= 32'd0;
-    counter           <= 8'd0;
     clk_reg1          <= 8'd0;
     clock_counter     <= 25'd0;
     clock_counter2    <= 25'd0;
@@ -122,30 +130,6 @@ always @(posedge CLK_14M) begin
       clock_counter2 <= 25'd0;
       qtrsecond_irq  <= 1'b1;
     end
-
-    case (checksum_state)
-      2'd1: begin
-        checksum_state  <= 2'd2;
-        checksum        <= 32'd0;
-        counter         <= 8'd250;
-        checksum_writes <= 2'd0;
-      end
-      2'd2: begin
-        checksum <= {16'd0, checksum[31:16]} + {16'd0, checksum[14:0], 1'b0} + {16'd0, pram[counter+1], pram[counter]};
-        if (counter == 8'd0) begin
-          checksum       <= {checksum[15:0] ^ 16'haaaa, checksum[15:0]};
-          checksum_state <= 2'd3;
-        end else begin
-          counter <= counter - 8'd1;
-        end
-      end
-      2'd3: begin
-        pram[8'd252 + {6'd0, checksum_writes}] <= checksum[({3'd0, checksum_writes}*8)-1+:8];
-        checksum_writes <= checksum_writes + 2'd1;
-        if (checksum_writes == 2'd3) checksum_state <= 2'd0;
-      end
-      default: ;
-    endcase
 
     if (strobe && cen) begin
 `ifdef DEBUG_PRTC
@@ -216,11 +200,9 @@ always @(posedge CLK_14M) begin
                 state <= IDLE;
                 if (din[6]) begin
                   if (cmd_rw)
-                    c033 <= pram[clk_reg1];
+                    c033 <= pram_q;
                   else
                     c033 <= 8'h00;
-                end else if (!cmd_rw && !write_protect) begin
-                  pram[clk_reg1] <= c033;
                 end
               end
 
@@ -257,9 +239,6 @@ always @(posedge CLK_14M) begin
       end
     end
   end
-
-  // NVRAM backup load (SD -> pram). Last assignment in the block so it wins.
-  if (bk_wr) pram[bk_addr] <= bk_data;
 end
 
 endmodule
