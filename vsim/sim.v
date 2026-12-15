@@ -451,6 +451,7 @@ iigs  iigs(
         // Audio outputs
         .AUDIO_L(AUDIO_L),
         .AUDIO_R(AUDIO_R),
+        .monitor_type(3'd0),
 
         // Serial (SCC Channel B = Modem by default with serial_port_printer=0; Channel A = Printer when 1)
         .UART_TXD(UART_TXD),

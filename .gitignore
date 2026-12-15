@@ -48,7 +48,7 @@ __MACOSX/
 verilator/.vs/
 *.vs
 x64
-*obj_dir
+*obj_dir*
 
 # ---------------------------------------------------------------------------
 # Simulation output

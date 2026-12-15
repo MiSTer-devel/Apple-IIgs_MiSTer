@@ -191,6 +191,13 @@ scctest:
 	(cd obj_dir_scc8530; make -f Vscc_top.mk)
 	./obj_dir_scc8530/Vscc_tb
 
+
+# Standalone VGC + Mega II video & floating-bus hardware accuracy unit test.
+vgctest:
+	$V -cc --exe --top-module vgc_top --Mdir ./obj_dir_vgc -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/vgc_top.sv ../rtl/video_timing.v ../rtl/video_geom.sv ../rtl/dpram.sv ../rtl/rom.v ../rtl/vgc.v vgc_tb.cpp -o Vvgc_tb
+	(cd obj_dir_vgc; make -f Vvgc_top.mk)
+	./obj_dir_vgc/Vvgc_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_scc8530
+	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_vgc
