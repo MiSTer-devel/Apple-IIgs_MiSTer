@@ -68,6 +68,7 @@ struct In {
     bool ALTZP, RAMRD, RAMWRT, STORE80, PAGE2, HIRES;
     bool bank_latch, shadow_all;
     uint8_t SLTROMSEL;
+    bool SLOTC3ROM;
     bool INTCXROM, INTC8ROM;
 };
 
@@ -143,14 +144,15 @@ static Out ref_mmu(const In& s)
 
     // --- I/O and slot decode ------------------------------------------------
     o.is_internal_io = !((s.SLTROMSEL >> ((aphys >> 4) & 7)) & 1);
-    o.is_internal    = !((s.SLTROMSEL >> ((aphys >> 8) & 7)) & 1);
+    const bool slot_ext = (((aphys >> 8) & 7) == 3) ? s.SLOTC3ROM : (((s.SLTROMSEL >> ((aphys >> 8) & 7)) & 1) != 0);
+    o.is_internal    = s.INTCXROM || !slot_ext;
 
     o.EXTERNAL_IO = ((((b == 0x00 || b == 0x01) && !sh6) || b == 0xE0 || b == 0xE1)
                      && a >= 0xC090 && a < 0xC100 && !o.is_internal_io);
 
     o.inhibit_cxxx = o.lcram2_sel || ((b == 0x00 || b == 0x01) && sh6);
 
-    const bool all_bank_io = s.shadow_all && b >= 0x02 && b <= 0x7F;
+    const bool all_bank_io = s.shadow_all && !sh6 && b >= 0x02 && b <= 0x7F;
     o.IO = !o.EXTERNAL_IO && (a >> 8) == 0xC0 &&
            (((b == 0x00 || b == 0x01) && !sh6) || b == 0xE0 || b == 0xE1 || all_bank_io);
 
@@ -266,6 +268,7 @@ static void apply(const In& s, Out& d)
     dut->bank_latch = s.bank_latch;
     dut->shadow_all = s.shadow_all;
     dut->SLTROMSEL  = s.SLTROMSEL;
+    dut->SLOTC3ROM  = s.SLOTC3ROM;
     dut->INTCXROM   = s.INTCXROM;
     dut->INTC8ROM   = s.INTC8ROM;
     dut->dbg_wdata  = 0;
@@ -383,6 +386,7 @@ int main(int argc, char** argv)
                     s.shadow_all = (sw ^ lt) & 1;   // sampled, full coverage in phase 2
                     s.INTCXROM   = (sw >> 1 ^ lt) & 1;  // sampled, full coverage in phase 2
                     s.INTC8ROM   = (sw >> 2 ^ lt) & 1;
+                    s.SLOTC3ROM  = (sw >> 3 ^ lt) & 1;
                     for (uint8_t b : banks) {
                         s.bank = b;
                         for (uint16_t a : addrs) {
@@ -419,6 +423,7 @@ int main(int argc, char** argv)
         t.STORE80   = r2 & 2;    t.PAGE2 = r2 & 4;     t.HIRES = r2 & 8;
         t.bank_latch = r2 & 16;  t.shadow_all = r2 & 32;
         t.SLTROMSEL = (uint8_t)(r1 >> 16);
+        t.SLOTC3ROM = (r1 >> 24) & 1;
         t.INTCXROM  = r2 & 64;   t.INTC8ROM = r2 & 128;
         run_one(t);
     }
