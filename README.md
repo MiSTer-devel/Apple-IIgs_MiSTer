@@ -36,6 +36,7 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
   - Accurate emulation of the Ensoniq ES5503 Digital Oscillator Chip (DOC) sound generator with 32 oscillators and 64KB dedicated sound RAM.
   - Implements oscillator accumulation logic to prevent channel loss or volume reduction.
   - Mixed speaker toggle support (classic click sound) scaled dynamically with master volume controls.
+  - OSD → Sound Card: **Phasor (12-Voice)**, **Mockingboard**, or **Echo+** expansion sound card in **Slot 4** or **Slot 5** (dual R6522 VIAs, four AY-3-8913 PSGs, and Silicon Systems SSI-263 speech synthesizer, with selectable `100%`–`25%` card volume).
 - **Input & Peripherals**:
   - Apple Desktop Bus (ADB) controller simulation supporting keyboard and mouse.
   - Caps Lock LED feedback to physical/host keyboard LEDs.

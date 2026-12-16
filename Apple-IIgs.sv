@@ -121,6 +121,11 @@ localparam CONF_STR = {
 	"P3O[32:31],Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
 	"P3O[33],Vertical crop,Off,216p(5x);",
 	"P3O[36:34],Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	"P4,Sound Card;",
+	"P4-;",
+	"P4O[49:48],Sound Card,Off,Phasor (12-Voice),Mockingboard,Echo+;",
+	"h3P4O[50],Card Slot,Slot 4,Slot 5;",
+	"h3P4O[52:51],Card Volume,100%,75%,50%,25%;",
 	"-;",
 
 	"R0,Warm Reset;",
@@ -197,7 +202,8 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.status(status),
 	// bit0: 1 = TransWarp GS selected -> the delay/CPS toggles hide (a real
 	// TWGS's slowdowns are automatic and always on; the RTL forces them).
-	.status_menumask({15'd0, accel_card == 2'd1}),
+	// bit3: 1 = Sound Card enabled -> show Card Slot and Card Volume options.
+	.status_menumask({12'd0, status[49:48] != 2'd0, 2'b00, accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -548,6 +554,9 @@ iigs iigs (
 	.UART_DSR(UART_DSR),
 	.serial_port_printer(serial_port_printer),
 	.hps_uart_mode(hps_uart_mode),
+	.phasor_mode(status[49:48]),
+	.phasor_slot_sel(status[50]),
+	.phasor_vol(status[52:51]),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),
