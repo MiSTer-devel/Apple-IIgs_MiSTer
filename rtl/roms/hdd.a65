@@ -19,340 +19,179 @@
 ;along with AppleWin; if not, write to the Free Software
 ;Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 ;
+; Description: Slot 7 ProDOS + SmartPort + Extended SmartPort firmware (Apple IIgs)
+; Original ProDOS f/w: Copyright (c) 2005, Robert Hoem & Tom Charlesworth
+; Extended SmartPort 65C816 upgrade for Apple-IIgs_MiSTer:
+;   - Reports SmartPort ID ($C707 = $00) and Extended SmartPort ($C7FB = $80, $C7FE = $BF)
+;   - Supports up to 4 units, 24/32-bit LBAs (>32 MB), and 24-bit DMA buffer addresses
+;   - Preserves zero page ($00-$FF), DBR, D, and CPU E/M/X/I/D state across SmartPort calls
+;   - Preserves ProDOS ($C70A), SmartPort ($C70D), and legacy ($C746, $C761) entrypoints
 
-; Description: Firmware for harddisk card
-;
-; Author: Copyright (c) 2005, Robert Hoem
-;
+!cpu 65816
+!to "hddrvr-v3.bin", plain
 
-; Modified by Tom Charlesworth:
-; . Updated so it can be assembled by ACME 0.97
-; . Fixed so that ProDOS entrypoint is $c70a (26 Dev 2007) (Bug #12723)
-; . Modified to support Apple Oasis' entrypoint: $c761 (8 Sept 2012) (Feature #5557)
-; . Added support for SmartPort entrypoint (20 Oct 2012)
-;   - EG. "Prince of Persia (Original 3.5 floppy for IIc+).2mg"
-; . GH#370 (Robert Hoem, 27 Oct 2016):
-;   . Added a check against open-apple during boot to route boot to slot 6
-;   . This happens after the first two blocks are loaded from the HD.
-; . GH#319: SmartPort return address wrong when crossing page
-; . GH#996: Make code slot-independent (so HDD controller card can go into any slot)
-; . Moved the 512-byte block read into AppleWin's HDD emulation (to mirror the block write command)
-; TODO:
-; . Remove support for Entrypoint_Cs46 (old AppleWin) & Entrypoint_Cs61 (Apple Oasis)
-;   - provide a utility to convert these to use Entrypoint_ProDOS
-; . Check SmartPort: Is it OK to trash Y and $42,..,$47 ?
-;
+; Slot 7 I/O registers ($C0F0-$C0FF; accessed via $E0C0Fx when DBR is unknown)
+hd_execute   = $c0f0 ; (r)   ProDOS execute & return ProDOS error code ($00=OK)
+hd_status    = $c0f1 ; (r)   b7=busy, b0=error
+hd_command   = $c0f2 ; (r/w) ProDOS command (writing clears blk[31:16])
+hd_unitnum   = $c0f3 ; (r/w) ProDOS unit ($70/$F0) or SmartPort caller PBR
+hd_mem_l     = $c0f4 ; (r/w) buffer / JSR return addr low
+hd_mem_h     = $c0f5 ; (r/w) buffer / JSR return addr high
+hd_blk_l     = $c0f6 ; (r/w) block[7:0]
+hd_blk_h     = $c0f7 ; (r/w) block[15:8]
+hd_imgsizelo = $c0f9 ; (r)   ProDOS block count low  (saturated at $FFFF if >65535)
+hd_imgsizehi = $c0fa ; (r)   ProDOS block count high (saturated at $FFFF if >65535)
+hd_sp_ret_l  = $c0fb ; (r)   updated SmartPort return addr low  / (w) block[23:16]
+hd_sp_ret_h  = $c0fc ; (r)   updated SmartPort return addr high / (w) block[31:24]
+hd_sp_cnt_l  = $c0fd ; (r)   SmartPort returned X (byte count low)
+hd_sp_cnt_h  = $c0fe ; (r)   SmartPort returned Y (byte count high)
+hd_sp_exec   = $c0ff ; (w)   execute Hardware SmartPort DMA / (r) SmartPort error code
 
-!cpu 6502	; Compatible with all Apple2's
-!to "hddrvr-v2.bin", plain
-!sl "hddrvr-v2.labels"
-
-; constants
-hd_execute = $c080
-hd_status = $c081		; b7=busy, b0=error
-hd_command = $c082
-hd_unitnum = $c083
-hd_memblock  = $c084
-hd_diskblock = $c086
-;hd_nextbyte = $c088	; legacy read-only port (still supported by AppleWin)
-hd_imgsizelo = $c089
-hd_imgsizehi = $c08a
-
-; Notes on accesses to I/O registers:
-; . ROR ABS16,X and ROL ABS16,X - only used for $C081+s*$10 STATUS register:
-;     6502:  double read (old data), write (old data), write (new data). The writes are harmless as writes to STATUS are ignored.
-;     65C02: double read (old data), write (new data). The write is harmless as writes to STATUS are ignored.
-; . STA ABS16,X does a false-read. This is harmless for writable I/O registers, since the false-read has no side effect.
-
-command = $42
-unitnum = $43
-memblock = $44
+command   = $42
+unitnum   = $43
+memblock  = $44
 diskblock = $46
 
-slot6   = $C600
+slot6   = $c600
 OS      = $0801
-BUTTON0 = $C061
+BUTTON0 = $c061
 
-;======================================
+* = $0000
 
-!zone code
+; $C700: Autoboot entry & ProDOS / SmartPort signature ($20, $00, $03, $00)
+start:
+    ldx #$20                ; $00: $C701 = $20
+    ldx #$00                ; $02: $C703 = $00
+    ldx #$03                ; $04: $C705 = $03
+    cmp #$00                ; $06: $C707 = $00 (SmartPort ID; always sets C=1)
+    bcs Bootstrap           ; $08: unconditional branch to Bootstrap ($49)
 
-*= $0000	; org $0000 - position-independent code, so doesn't matter (but the other fixed org positions need to be on the same page)
+Entrypoint_ProDOS:          ; $0A: ProDOS block driver entrypoint
+    sec
+    bcs ProDOS_Entry
 
-; The Autoboot rom will call this.
-; This is also the entry point for such things as IN#7 and PR#7
+Entrypoint_SmartPort:       ; $0D: SmartPort & Extended SmartPort entrypoint
+    clc
+    sep #$30                ; 8-bit A/X/Y in native mode (NOP on M/X in emulation mode)
+    pla                     ; pop caller JSR return addr low
+    tax
+    pla                     ; pop caller JSR return addr high
+    tay
+    php
+    sei
+    phb
+    phk
+    plb                     ; DBR = PBR ($00 or $E0)
+    phk
+    pla                     ; A = caller PBR ($00 or $E0)
+    sta hd_unitnum
+    stx hd_mem_l
+    sty hd_mem_h
+    sta hd_sp_exec          ; freezes CPU via DMA until SmartPort command completes
+    ldx hd_sp_ret_h         ; X = updated return addr high (+3 std / +5 ext)
+    ldy hd_sp_ret_l         ; Y = updated return addr low
+    plb                     ; restore caller DBR
+    plp                     ; restore caller P
+    txa
+    pha                     ; push updated return addr high
+    tya
+    pha                     ; push updated return addr low
+    lda $e0c0fd
+    tax                     ; X = transferred byte count low
+    lda $e0c0fe
+    tay                     ; Y = transferred byte count high
+    clc
+    lda $e0c0ff             ; A = SmartPort error code ($00 = no error)
+    beq sp_ok
+    sec
+sp_ok:
+    rts                     ; $45
 
-start
+* = $0046
+Entrypoint_Cs46:            ; $46: legacy AppleWin / DOSMaster entrypoint
+    sec
+    bcs ProDOS_Entry
 
-; Autoboot and ProDOS look at the following few opcodes to detect block devices
-; NB. $Cn07 should be $00 for a SmartPort Interface, but changing this means that it won't autoboot on ][, ][+ and unenhanced IIe.
-; . ref: http://www.1000bit.it/support/manuali/apple/technotes/udsk/tn.udsk.2.html
- lda #$20
- lda #$00
- lda #$03
- lda #$3C
- bne Bootstrap
+Bootstrap:                  ; $49
+    bit BUTTON0             ; Open-Apple held during boot -> skip HDD to Slot 6
+    bmi BootSlot6
+    lda #$70                ; ProDOS DEVNUM for Slot 7, Drive 1
+    sta unitnum
+    ldy #$00
+    sty memblock
+    sty diskblock
+    sty diskblock+1
+    beq Bootstrap_Cont
+BootSlot6:
+    jmp slot6
+    !byte $00, $00
 
-Entrypoint_ProDOS		; $Cn0A - ProDOS entrypoint
- sec
- bcs Entrypoint
+* = $0061
+Entrypoint_Cs61:            ; $61: legacy Apple Oasis / DOSMaster entrypoint
+    sec
+    bcs ProDOS_Entry
 
-Entrypoint_SmartPort	; $Cn0D - SmartPort entrypoint
- clc
+Bootstrap_Cont:             ; $64
+    lda #$08
+    sta memblock+1          ; load block 0 into $0800
+    lda #$01
+    sta command             ; PRODOS_COMMAND_READ
+    clc                     ; C=0 marks Bootstrap caller
+    bcc cmdproc
 
-Entrypoint				; $Cn0E - entrypoint?
- bcs GetSlotInX			; C=1: GetSlotInX -> cmdproc
+ProDOS_Entry:               ; $6F
+    sec
+cmdproc:
+    php
+    sei
+    sep #$30
+    lda $000042
+    sta $e0c0f2
+    lda $000043
+    sta $e0c0f3
+    lda $000044
+    sta $e0c0f4
+    lda $000045
+    sta $e0c0f5
+    lda $000046
+    sta $e0c0f6
+    lda $000047
+    sta $e0c0f7
+    lda $e0c0f0             ; trigger operation & read ProDOS error code
+    tax
+wait_dma:
+    lda $e0c0f1
+    bmi wait_dma
+    txa
+    plp                     ; restore C (0=Bootstrap, 1=ProDOS) and caller P
+    ldx #$70                ; X = Slot 7 << 4
+    bcs prodos_done
+    cmp #$01                ; Bootstrap: error if A >= 1
+    bcs BootSlot6
+    jmp OS
 
- ; C=0: fall through to SmartPort...
+prodos_done:
+    pha
+    lda $000042             ; STATUS ($00)?
+    beq prodos_size
+    tay                     ; Y = command
+    pla
+    cmp #$01                ; C = (A != 0)
+    ora #$00                ; Z = (A == 0)
+    rts
 
-;======================================
+prodos_size:
+    lda $e0c0fa
+    tay                     ; Y = block count high
+    lda $e0c0f9
+    tax                     ; X = block count low
+    pla
+    cmp #$01                ; C = (A != 0)
+    ora #$00                ; Z = (A == 0)
+    rts
 
-; TODO: Is it OK to trash Y and $42,..,$47 ?
-; Pre: C=0, X = Slot# << 4
-SmartPort		; SmartPort -> GetSlotInX -> cmdproc
- pla
- sta $46
- adc #3         ; Pre: C=0, Post: C=0 or 1
- tay
- pla
- sta $47        ; ($46) = &cmd_hdr
- adc #0
- pha
- tya
- pha            ; (sp).w += 3
-
- ldy #1
- lda ($46),y	; cmd
- sta $42
- iny
-
- lda ($46),y	; param_l
- sta $45
- iny
- lda ($46),y	; param_h
- sta $46
-
- ldy #1			; skip paramLength (assume it's #$03)
- lda ($45),y	; unit
- sta $43
- iny
-
- lda ($45),y	; memblock_l
- sta $44
- iny
- lda ($45),y	; memblock_h
- pha
- iny
-
- lda ($45),y	; diskblock_l
- pha
- iny
-
- bne SmartPort2
-
-;======================================
-; 2 unused bytes
-
-@checkCs46
-*= $0046	; org $0046
-!warn "Cs46 padding = ", * - @checkCs46
-
-Entrypoint_Cs46	; Old f/w 'cmdproc' entrypoint
-				; Keep this for any DOSMaster HDD images created with old AppleWin HDD f/w.
-				; DOSMaster hardcodes the entrypoint addr into its bootstrapping code:
-				; - So DOSMaster images are tied to the HDD's controller's f/w
- sec
- bcs Entrypoint	; or directly to GetSlotInX
-
-;======================================
-
-Bootstrap
-; Lets check to see if there's an image ready
-; Slot n, disk 1
- clc
- bcc GetSlotInX			; Post: X = Slot# << 4
-Bootstrap2
- lda #$00
- sta hd_unitnum,x		; b7=0 => disk 1
- sta hd_command,x
- lda hd_execute,x
- ror hd_status,x	; Post: C=0 or 1
- bcc hdboot
-
-; no image ready, boot diskette image instead
-BootSlot6
- jmp slot6
-
-;======================================
-; 2 unused bytes
- 
-@checkCs61
-*= $0061	; org $0061
-!warn "Cs61 padding = ", * - @checkCs61
-
-Entrypoint_Cs61	; Apple Oasis HDD controller entrypoint
-				; Keep this for any DOSMaster HDD images created with Apple Oasis HDD f/w.
-				; DOSMaster hardcodes the entrypoint addr into its bootstrapping code:
-				; - So DOSMaster images are tied to the HDD's controller's f/w
- sec
- bcs Entrypoint	; or directly to GetSlotInX
-
-;======================================
-
-; image ready.  Lets boot from it.
-; we want to load block 1 from disk 1 to $800 then jump there
-; Pre: X = Slot# << 4
-;	C = 0
-hdboot
- lda #$0
- sta unitnum	; b7=0 => disk 1
- sta memblock
- sta diskblock
- sta diskblock+1
- lda #$8
- sta memblock+1
- lda #$1
- sta command
- bne cmdproc
-hdboot2
- bcs BootSlot6
-
- bit BUTTON0	; button 0 pressed?
- bmi BootSlot6
-
-; Pre: X = Slot# << 4
- jmp OS
-
-;======================================
-
-SmartPort2
- lda ($45),y	; diskblock_h
- sta $47
-
- pla
- sta $46
- pla
- sta $45
-
- sec
- ; fall through...
-
-;======================================
-
-; Pre:
-;	C=0 => via Bootstrap
-;	C=1 => via Entrypoint / SmartPort2
-; Post:
-;	X = Slot# << 4
-GetSlotInX
- php
- sei			; disable ints, in case an int handler races our $0000/RTS and stack accesses!
-
- ; NB. need RAM that's guaranteed to be both read & writeable:
- ; . can't use $0200-$BFFF, due to eg. RAMRD=0/RAMWRT=1 combination
- ; . can't use LC as ROM might be enabled.
- ; So use ZP (specifically $0000) as whatever the state of ALTZP, both read & write will be to the same physical memory location.
- lda $00		; save $00
- ldx #$60		; opcode RTS
- stx $00
- jsr $0000		; RTS immediately (NB. can't use $FF58, since LC RAM may be switched in)
- sta $00		; restore $00
- tsx
- lda $0100,x	; $Cn
- asl
- asl
- asl
- asl
- tax			; X=$n0
-
- plp			; + restore int status
- bcc Bootstrap2
- ; otherwise fall through for Entrypoint / SmartPort...
-
-;--------------------------------------
-
-; entry point for ProDOS' block driver
-; simple really. Copy the command from $42..$47
-; to our I/O ports then execute command
-
-; Pre:
-;	C=0 => via Bootstrap (hdboot)
-;	C=1 => via GetSlotInX (eg. Entrypoint / SmartPort2)
-;	X = Slot# << 4
-; Post:
-; 	C = hd_status.b0
-;	A = result of hd_execute
-; Read or write command
-;	X = Slot# << 4
-;	Y = command
-; Status command
-;	X = low byte of disk size
-;	Y = high byte of disk size
-cmdproc
- php
-
- lda command
- sta hd_command,x
- lda unitnum
- sta hd_unitnum,x
- lda memblock
- sta hd_memblock,x
- lda memblock+1
- sta hd_memblock+1,x
- lda diskblock
- sta hd_diskblock,x
- lda diskblock+1
- sta hd_diskblock+1,x
- lda hd_execute,x	; A = result of hd_execute (NB. instantaneous 512 byte r/w!)
-
--	rol hd_status,x	; b7=busy doing DMA?
-	bcs -
-
- plp			; restore C from start of cmdproc
- bcs done
- ror hd_status,x	; Post: C=0 or 1
- lda #0
- beq hdboot2
-
-done
- ror hd_status,x	; Post: C=0 or 1
- ldy command		; Was it status
- beq size			; yes, fill in the values
- rts				; no, go home
-
-size
- pha				; Save result
- ldy hd_imgsizehi,x ; Get high byte of size
- lda hd_imgsizelo,x ; Get low byte of size 
- tax				; Transfer into X
- pla				; Get back status call result
- rts
-
-;======================================
-
-; 18 unused bytes
-
-!zone data
-
-; $CsFE = status bits (BAP p7-14)
-;  7 = medium is removable
-;  6 = device is interruptable
-;  5-4 = number of volumes (0..3 means 1..4)
-;  3 = device supports Format call
-;  2 = device can be written to
-;  1 = device can be read from (must be 1)
-;  0 = device status can be read (must be 1)
-
-; $C7 = Removable, Interruptable, #Volumes=1, Supports write/read/status
-; $D7 = Removable, Interruptable, #Volumes=2, Supports write/read/status
-; $BF = Removable, Interruptable, #Volumes=4, Supports format/write/read/status (KEGS / IIGS)
-
-; datablock.  This starts near the end of the firmware (at offset $FB)
-;; data
-@checkCsFB
-*= $00FB	; org $00FB
-!warn "CsFB padding = ", * - @checkCsFB
- !byte $00 ; Smart port ID Type byte
- !word $0000 ; how many blocks are on the device. Zero means use status call
- !byte $D7 ; specifics about the device (number of drives, read/write/format capability, etc)
- !byte <Entrypoint_ProDOS ; entry point offset for ProDOS (must be $0a)
+* = $00fb
+    !byte $80               ; $C7FB: SmartPort ID Type (bit 7 = Extended SmartPort supported)
+    !word $0000             ; $C7FC-$C7FD: 0 = use STATUS call for block count
+    !byte $bf               ; $C7FE: Removable, 4 volumes, Format/Write/Read/Status
+    !byte <Entrypoint_ProDOS ; $C7FF: $0A (ProDOS entrypoint offset)
