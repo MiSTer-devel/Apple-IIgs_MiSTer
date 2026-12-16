@@ -191,9 +191,9 @@ scctest:
 	(cd obj_dir_scc8530; make -f Vscc_top.mk)
 	./obj_dir_scc8530/Vscc_tb
 
-# Standalone ADB + Gameport NE558 hardware accuracy unit test.
+# Standalone ADB + PRTC (343-0042-B) + Gameport NE558 hardware accuracy unit test.
 periphtest:
-	$V -cc --exe --top-module periph_top --Mdir ./obj_dir_periph -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/periph_top.sv ../rtl/rom.v ../rtl/bram.sv ../rtl/adb.v ../rtl/paddle_timer.v periph_tb.cpp -o Vperiph_tb
+	$V -cc --exe --top-module periph_top --Mdir ./obj_dir_periph -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/periph_top.sv ../rtl/rom.v ../rtl/bram.sv ../rtl/adb.v ../rtl/prtc.v ../rtl/paddle_timer.v periph_tb.cpp -o Vperiph_tb
 	(cd obj_dir_periph; make -f Vperiph_top.mk)
 	./obj_dir_periph/Vperiph_tb
 
