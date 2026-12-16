@@ -277,7 +277,7 @@ module iigs
    logic [7:0]       bank;
    logic [15:0]      addr;
    logic [7:0]       dout;
-   logic       slowram_ce;
+   logic       slowram_ce/*verilator public_flat*/;
    logic       rom1_ce/*verilator public_flat*/;
    logic       rom2_ce/*verilator public_flat*/;
    logic       romc_ce/*verilator public_flat*/;

@@ -57,9 +57,9 @@ module P65C816
   logic [15:0]   PC/*verilator public_flat*/;
 
   logic [7:0]    DR;
-  logic          EF;
-  logic          XF;
-  logic          MF;
+  logic          EF/*verilator public_flat*/;
+  logic          XF/*verilator public_flat*/;
+  logic          MF/*verilator public_flat*/;
   logic          oldXF;
   logic [15:0]   SB;
   logic [15:0]   DB;
