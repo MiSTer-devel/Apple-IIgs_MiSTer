@@ -645,8 +645,55 @@ static void test_phasor_gal_and_gh1192(PhasorHarness& h) {
     h.dev_read(0x08); // Ignored when locked to Echo+!
     CHECK(h.ay_read_reg(0x00, CS2, 0) == 0x44, "Locked Echo+ mode must ignore $C0n8");
 
+    // 6. Ultima V MUDI/MUDR Native Phasor 4-AY + $C0n5 write + VIA1 $Cn10 60 Hz T1 sequence
     h.dut->card_mode = 1;
-    printf("  PASS: PH1/PH2 GAL modes, broadcast/OR decode, DIP locks & GH#1192 sequences A-F\n");
+    h.cold_reset_card();
+    h.dev_write(0x05, 0xC5); // MUDI: STA ($A6),Y to $C0C5 (000 | 101 -> 101 MODE_PHASOR)
+    for (uint8_t base : {uint8_t(0x10), uint8_t(0x80)}) {
+        h.io_write(base + 0x03, 0xFF); // DDRA = $FF
+        h.io_write(base + 0x02, 0x1F); // DDRB = $1F
+    }
+    const uint8_t u5_bases[4] = {0x10, 0x80, 0x10, 0x80};
+    const uint8_t u5_masks[4] = {0xF7, 0xF7, 0xEF, 0xEF};
+    const uint8_t u5_tones[4] = {0x31, 0x43, 0x57, 0x6B};
+    // MUDI reset sequence across all 4 chips (reverse order 3..0 like MUDI $623E)
+    for (int ch = 3; ch >= 0; --ch) {
+        uint8_t b = u5_bases[ch], m = u5_masks[ch];
+        h.io_write(b + 0x00, 0xFC & m);
+        h.io_write(b + 0x00, 0xF8 & m);
+        h.io_write(b + 0x00, 0xFC & m);
+        h.io_write(b + 0x00, 0xFC);
+    }
+    // MUDR $7B99 register write sequence (reverse order 3..0: AY4, AY2, AY3, AY1 so CS2 precedes CS1!)
+    auto u5_write_ay = [&](int ch, uint8_t reg, uint8_t val) {
+        uint8_t b = u5_bases[ch], m = u5_masks[ch];
+        h.io_write(b + 0x01, reg);
+        h.io_write(b + 0x00, 0xFC & m);
+        h.io_write(b + 0x00, 0xFF & m);
+        h.io_write(b + 0x00, 0xFC & m);
+        h.io_write(b + 0x01, val);
+        h.io_write(b + 0x00, 0xFE & m);
+        h.io_write(b + 0x00, 0xFC & m);
+        h.io_write(b + 0x00, 0xFC);
+    };
+    for (int ch = 3; ch >= 0; --ch) {
+        u5_write_ay(ch, 0, u5_tones[ch]);
+        u5_write_ay(ch, 7, 0x3E);
+        u5_write_ay(ch, 8, 0x0D);
+    }
+    CHECK(h.ay_read_reg(0x10, CS2, 0) == u5_tones[0], "Ultima V AY2 (ch0 mask $F7) R0 mismatch");
+    CHECK(h.ay_read_reg(0x10, CS1, 0) == u5_tones[2], "Ultima V AY1 (ch2 mask $EF) R0 mismatch");
+    CHECK(h.ay_read_reg(0x80, CS2, 0) == u5_tones[1], "Ultima V AY4 (ch1 mask $F7) R0 mismatch");
+    CHECK(h.ay_read_reg(0x80, CS1, 0) == u5_tones[3], "Ultima V AY3 (ch3 mask $EF) R0 mismatch");
+    // Arm VIA1 ($Cn10) T1 free-running at $429A (~60 Hz) as MUDR $7336 does
+    h.io_write(0x1B, 0x40);
+    h.io_write(0x14, 0x9A);
+    h.io_write(0x15, 0x42);
+    h.io_write(0x1E, 0xC0);
+    for (int i = 0; i < 0x429C; ++i) h.step_ph0_idle();
+    CHECK(h.dut->irq == 1 && (h.io_read(0x1D) & 0x40) != 0, "Ultima V VIA1 T1 $429A must fire IRQ");
+
+    printf("  PASS: PH1/PH2 GAL modes, broadcast/OR decode, DIP locks, GH#1192 A-F & Ultima V 4-AY sequence\n");
 }
 
 // =============================================================================
@@ -888,6 +935,18 @@ static void test_ssi263_timing_irq_and_handoff(PhasorHarness& h) {
     h.dev_read(0x0D);
     CHECK((h.io_read(0x40, nullptr, 0x00) & 0x80) != 0 && h.dut->irq == 1,
           "SSI-263P phoneme/IRQ state must survive warm /RESET when re-entering Phasor mode");
+
+    h.cold_reset_card();
+    h.dev_read(0x0D);
+    h.io_write(0x50, 0xC1);
+    h.io_write(0x53, 0x0F);
+    h.io_write(0x70, 0xC1);
+    h.io_write(0x73, 0x0F);
+    h.io_write(0xC0, 0xC1);
+    h.io_write(0xC3, 0x0F);
+    for (int i = 0; i < 4500; ++i) h.step_ph0_idle();
+    CHECK((h.io_read(0x40, nullptr, 0x00) & 0x80) == 0 && h.dut->irq == 0,
+          "Phasor mode VIA1 ($Cn5x/$Cn7x) & VIA2 ($CnCx) writes must NOT select SSI-263!");
 
     printf("  PASS: SSI-263 DR1:0 timing, D7/R0-R7 clear semantics, MB/Phasor/Echo+ IRQ handoff & warm reset\n");
 }

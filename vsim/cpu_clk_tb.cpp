@@ -323,6 +323,29 @@ int main(int argc, char** argv) {
     measure_cycle_ticks(); // transition cycle
     CHECK(h.dut.cd_slow == 0 && measure_cycle_ticks() == 5, "External-slot $C0E8 failed to restore 2.8 MHz");
 
+    for (int phase = 0; phase < 28; phase++) {
+        h.dut.cd_cyareg = 0x84;
+        h.dut.cd_addr = 0xC036;
+        h.dut.cd_rom = 1;
+        for (int n = 0; n <= (phase % 14); n++) {
+            int tf = measure_cycle_ticks();
+            CHECK(tf == 5, "Pre-transition fast $C036 cycle expected 5 ticks, got %d", tf);
+        }
+        h.dut.cd_cyareg = 0x04;
+        h.dut.cd_addr = 0xFCB2;
+        int t_trans = measure_cycle_ticks();
+        CHECK(t_trans >= 8 && t_trans <= 23,
+              "Fast->Slow CYAREG[7] transition emitted runt/out-of-range %d-tick cycle at phase %d!",
+              t_trans, phase);
+        int t_steady = measure_cycle_ticks();
+        CHECK(t_steady == 14 || t_steady == 16,
+              "Steady 1 MHz cycle after Fast->Slow transition expected 14/16 ticks, got %d", t_steady);
+        h.dut.cd_cyareg = 0x84;
+        int t_back = measure_cycle_ticks();
+        CHECK(t_back >= 5, "Slow->Fast CYAREG[7] transition emitted runt %d-tick cycle!", t_back);
+        h.dut.cd_rom = 0;
+    }
+
     // -------------------------------------------------------------------------
     // Test 5: 65C816 Exact Cycle-Level Bus Behavior (WDC W65C816S Table 5-7)
     //   - RTI ($40) in E=1 (6 cycles: 11, 00, 00, 10, 10, 10) & E=0 (7 cycles: 11, 00, 00, 10, 10, 10, 10)

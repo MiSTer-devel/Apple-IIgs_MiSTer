@@ -93,8 +93,8 @@ module phasor (
     // -------------------------------------------------------------------------
     // Primary SSI-263P Speech Synthesizer Socket ($Cn40, centered L+R speech)
     // -------------------------------------------------------------------------
-    wire               ssi_wr_sel     = card_en && io_sel && we && addr[6] &&
-                                        ((eff_mode == MODE_MB) || (eff_mode == MODE_PHASOR));
+    wire               ssi_wr_sel     = card_en && io_sel && we && !addr[7] && addr[6] &&
+                                        ((eff_mode == MODE_MB) || ((eff_mode == MODE_PHASOR) && !addr[4]));
     wire               ssi_rd_sel     = card_en && io_sel && !we &&
                                         (eff_mode == MODE_PHASOR) &&
                                         !addr[7] && !addr[4] && addr[6];

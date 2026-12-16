@@ -510,9 +510,7 @@ always @(posedge clk_14M) begin
             ph2_gap_count <= ph2_gap_count + 4'd1;
 
 	if (slow==1'b1) begin
-		// Pure slow mode (C036[7]=0): every cycle runs at PHI0 rate (1.023 MHz);
-		// Fast-RAM DRAM refresh is hidden in the unused portion of PH0.
-		if (ph0_counter_next == 4'd0) begin
+		if (ph0_counter_next == 4'd0 && ph2_gap_count >= 4'd6) begin
 			ph2_en_r <= 1'b1;
 			ph2_counter <= 4'd0;
 			refresh_pending <= ref_tick_wrap;
