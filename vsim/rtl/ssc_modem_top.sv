@@ -13,6 +13,8 @@ module ssc_modem_top (
     // CPU bus to Slot 2 Super Serial Card
     input  wire        io_sel,
     input  wire        rom_sel,
+    input  wire        c8_sel,
+    input  wire [10:0] addr11,
     input  wire  [7:0] addr,
     input  wire        we,
     input  wire  [7:0] din,
@@ -35,7 +37,15 @@ module ssc_modem_top (
     input  wire        hps_cts_n,
     output wire        hps_dtr_n,
     input  wire        hps_dsr_n,
-    input  wire [31:0] hps_uart_speed
+    input  wire [31:0] hps_uart_speed,
+
+    // Passport 6850 + 6840 MIDI Card test interface (MIDI TX looped back to MIDI RX)
+    input  wire        pm_enable,
+    input  wire        pm_ph0_en,
+    input  wire        pm_dev_sel,
+    output wire  [7:0] pm_dout,
+    output wire        pm_irq,
+    output wire [23:0] ssc_baud_div_out
 );
 
     wire        ssc_txd;
@@ -77,6 +87,8 @@ module ssc_modem_top (
         .turbo_57k6 (turbo_57k6),
         .io_sel     (io_sel),
         .rom_sel    (rom_sel),
+        .c8_sel     (c8_sel),
+        .addr11     (addr11),
         .addr       (addr),
         .we         (we),
         .din        (din),
@@ -94,6 +106,24 @@ module ssc_modem_top (
         .dsr_n      (1'b0),
         .baud_div   (ssc_div),
         .uart_setup (ssc_setup)
+    );
+    assign ssc_baud_div_out = ssc_div;
+
+    wire pm_midi_wire;
+    passport_midi pm_inst (
+        .clk     (clk),
+        .reset   (reset),
+        .enable  (pm_enable),
+        .ph0_en  (pm_ph0_en),
+        .bus_ce  (cycle_end),
+        .dev_sel (pm_dev_sel),
+        .addr    (addr[3:0]),
+        .we      (we),
+        .din     (din),
+        .dout    (pm_dout),
+        .irq     (pm_irq),
+        .midi_tx (pm_midi_wire),
+        .midi_rx (pm_midi_wire)
     );
 
 endmodule

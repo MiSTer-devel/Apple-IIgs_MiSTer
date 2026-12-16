@@ -37,7 +37,6 @@ module emu
 ///////// Default values for ports not used in this core /////////
 
 assign ADC_BUS  = 'Z;
-assign USER_OUT = '1;
 
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 `ifdef DEBUG_DDR_TRACE
@@ -90,9 +89,9 @@ localparam CONF_STR = {
 	"S0,HDVPO 2MG;",
 	"S1,HDVPO 2MG;",
 	"S2,WOZPO 2MG,WOZ 3.5 D1;",
-	"S5,WOZ,WOZ 3.5 D2;",
+	"S5,WOZPO 2MG,WOZ 3.5 D2;",
 	"S3,WOZDSKDO PO NIB2MG,WOZ 5.25 D1;",
-	"S6,WOZ,WOZ 5.25 D2;",
+	"S6,WOZDSKDO PO NIB2MG,WOZ 5.25 D2;",
 	"-;",
 	"O[14:12],CPU Speed,2.8 MHz (Std),3.6 MHz,4.8 MHz,7.2 MHz,14.3 MHz;",
 	"P1,Accelerator;",
@@ -108,6 +107,7 @@ localparam CONF_STR = {
 	"P2,System;",
 	"P2-;",
 	"P2O[11],ROM Version,ROM1,ROM3;",
+	"P2O[55:53],Fast RAM,8 MB (Std),4 MB,1.25 MB,1 MB (ROM3),256 KB (ROM1);",
 	"P2O[10],Force Self Test,OFF,ON;",
 	"P2O[44:43],Audio Output,Auto (Stereo/Mono),Stereo Card,Mono (Stock IIgs);",
 	"P2-;",
@@ -118,7 +118,7 @@ localparam CONF_STR = {
 	"P2R[21],Save NVRAM;",
 	"P2R[22],Load NVRAM;",
 	"P2-;",
-	"P2O[28:27],Uthernet II,Off,Slot 3,Slot 4;",
+	"P2O[61:59],Uthernet II,Off,Slot 3,Slot 4,Slot 1,Slot 2,Slot 5;",
 	"P2O[30:29],Network,eth0,macvlan,tap0,eth1;",
 	"P3,Video;",
 	"P3-;",
@@ -133,11 +133,13 @@ localparam CONF_STR = {
 	"h1P4O[42],SSC Speed,57.6K Turbo,Stock (19.2K);",
 	"P4O[37],Modem,USR Courier HST,Direct UART;",
 	"h2P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
-	"P5,Sound Card;",
+	"P5,Sound & MIDI;",
 	"P5-;",
 	"P5O[49:48],Sound Card,Off,Phasor (12-Voice),Mockingboard,Echo+;",
 	"h3P5O[50],Card Slot,Slot 4,Slot 5;",
 	"h3P5O[52:51],Card Volume,100%,75%,50%,25%;",
+	"P5-;",
+	"P5O[58:56],MIDI Interface,Off,Apple MIDI (Modem S2),Apple MIDI (Printer S1),Passport MIDI (Slot 2),Passport MIDI (Slot 4);",
 	"-;",
 
 	"R0,Warm Reset;",
@@ -302,17 +304,32 @@ wire capslock_led;
 
 // Combine all reset sources
 // Include ~locked to hold reset until PLL is stable (critical for FPGA)
+// Note: Ctrl+OpenApple+Reset (keyboard_cold_reset) asserts /RESET + Open-Apple ($C061)
+// without setting power-on CYAREG[6], matching real Apple IIgs hardware.
 wire warm_reset_trigger = status[0] | keyboard_reset | nv_load_reset;
 // ioctl_download: hold the machine in cold reset while ROM is uploading so
 // CPU SDRAM traffic can't collide with the upload channel
-wire cold_reset_trigger = status[1] | keyboard_cold_reset | rom_switch_reset | ioctl_download;
+wire cold_reset_trigger = status[1] | rom_switch_reset | ioctl_download;
 wire reset = RESET | ~locked | warm_reset_trigger | cold_reset_trigger | buttons[1];
 
-// cold_reset is 1 for power-on (RESET/~locked) or explicit cold reset or ROM switch, 0 for warm reset
+// cold_reset is 1 for power-on (RESET/~locked) or explicit OSD cold reset or ROM switch, 0 for warm reset
 wire cold_reset = RESET | ~locked | cold_reset_trigger;
 
-
-wire selftest_override = status[10];
+// Auto-release Force Self Test (~1.5s after reset deasserts or OSD toggle) so the
+// diagnostic pass doesn't loop forever or see stuck joystick buttons 0 & 1.
+reg [24:0] selftest_hold_cnt = 25'd0;
+reg        status10_prev = 1'b0;
+always @(posedge clk_sys) begin
+	status10_prev <= status[10];
+	if (!status[10]) begin
+		selftest_hold_cnt <= 25'd0;
+	end else if (reset || (status[10] && !status10_prev)) begin
+		selftest_hold_cnt <= 25'd21_477_272; // ~1.50 s at 14.318 MHz
+	end else if (selftest_hold_cnt != 25'd0) begin
+		selftest_hold_cnt <= selftest_hold_cnt - 25'd1;
+	end
+end
+wire selftest_override = status[10] && (reset || (selftest_hold_cnt != 25'd0));
 wire rom_select = ~status[11];  // iigs.sv: 0=ROM3, 1=ROM1 (status=0 default -> ROM1)
 
 // OSD CPU speed (shares state with the ZipGS $C058-$C05F software interface):
@@ -335,8 +352,12 @@ wire        uth_ddr_busy = 1'b1;
 wire [63:0] uth_ddr_dout = 64'd0;
 wire        uth_ddr_dout_ready = 1'b0;
 `else
-wire  [2:0] uth_slot = (status[28:27] == 2'd1) ? 3'd3 :
-                       (status[28:27] == 2'd2) ? 3'd4 : 3'd0;
+wire [2:0] uth_opt  = (status[61:59] != 3'd0) ? status[61:59] : {1'b0, status[28:27]};
+wire [2:0] uth_slot = (uth_opt == 3'd1) ? 3'd3 :
+                      (uth_opt == 3'd2) ? 3'd4 :
+                      (uth_opt == 3'd3) ? 3'd1 :
+                      (uth_opt == 3'd4) ? 3'd2 :
+                      (uth_opt == 3'd5) ? 3'd5 : 3'd0;
 wire        uth_ddr_busy = DDRAM_BUSY;
 wire [63:0] uth_ddr_dout = DDRAM_DOUT;
 wire        uth_ddr_dout_ready = DDRAM_DOUT_READY;
@@ -449,10 +470,25 @@ always @(posedge clk_sys) begin
 	end
 end
 
-// Detect ROM version change and trigger cold reset
-reg rom_select_prev;
-always @(posedge clk_sys) rom_select_prev <= rom_select;
-wire rom_switch_reset = (rom_select != rom_select_prev);
+// Detect ROM version or Fast RAM size change and trigger cold reset
+wire [7:0] ram_banks = (status[55:53] == 3'd1) ? 8'd64  :
+                       (status[55:53] == 3'd2) ? 8'd20  :
+                       (status[55:53] == 3'd3) ? 8'd16  :
+                       (status[55:53] == 3'd4) ? 8'd4   : 8'd128;
+reg       rom_select_prev;
+reg [7:0] ram_banks_prev = 8'd128;
+reg [4:0] cfg_reset_cnt  = 5'd0;
+always @(posedge clk_sys) begin
+	rom_select_prev <= rom_select;
+	ram_banks_prev  <= ram_banks;
+	if ((rom_select != rom_select_prev) || (ram_banks != ram_banks_prev))
+		cfg_reset_cnt <= 5'd31;
+	else if (cfg_reset_cnt != 5'd0)
+		cfg_reset_cnt <= cfg_reset_cnt - 5'd1;
+end
+wire rom_switch_reset = (rom_select != rom_select_prev) ||
+                        (ram_banks  != ram_banks_prev)  ||
+                        (cfg_reset_cnt != 5'd0);
 
 wire phi2;
 wire phi0;
@@ -461,6 +497,52 @@ wire drive35_eject_req;
 wire drive35_2_eject_req;
 wire [7:0] iigs_r, iigs_g, iigs_b;
 wire       iigs_shrg;
+
+wire [15:0] iigs_audio_l, iigs_audio_r;
+wire [15:0] mt32_i2s_l, mt32_i2s_r;
+wire        mt32_available;
+wire        mt32_midi_rx;
+wire        midi_tx;
+wire  [2:0] midi_mode = status[58:56];
+wire        midi_hps_en = (midi_mode != 3'd0) && (hps_uart_mode == 8'd3);
+wire        midi_rx = mt32_midi_rx & (midi_hps_en ? UART_RXD : 1'b1);
+wire        iigs_uart_txd;
+assign      UART_TXD = midi_hps_en ? midi_tx : iigs_uart_txd;
+
+mt32pi mt32pi_inst (
+	.CLK_AUDIO       (CLK_AUDIO),
+	.CLK_VIDEO       (CLK_VIDEO),
+	.CE_PIXEL        (CE_PIXEL),
+	.VGA_VS          (VGA_VS),
+	.VGA_DE          (VGA_DE),
+	.USER_IN         (USER_IN),
+	.USER_OUT        (USER_OUT),
+	.reset           (reset),
+	.midi_tx         ((midi_mode != 3'd0) ? midi_tx : 1'b1),
+	.midi_rx         (mt32_midi_rx),
+	.mt32_i2s_r      (mt32_i2s_r),
+	.mt32_i2s_l      (mt32_i2s_l),
+	.mt32_available  (mt32_available),
+	.mt32_mode_req   (1'b0),
+	.mt32_rom_req    (2'd0),
+	.mt32_sf_req     (8'd0),
+	.mt32_mode       (),
+	.mt32_rom        (),
+	.mt32_sf         (),
+	.mt32_newmode    (),
+	.mt32_lcd_en     (),
+	.mt32_lcd_pix    (),
+	.mt32_lcd_update ()
+);
+
+wire signed [16:0] final_aud_l = $signed({iigs_audio_l[15], iigs_audio_l}) +
+                                 ((mt32_available && midi_mode != 3'd0) ? $signed({mt32_i2s_l[15], mt32_i2s_l}) : 17'sd0);
+wire signed [16:0] final_aud_r = $signed({iigs_audio_r[15], iigs_audio_r}) +
+                                 ((mt32_available && midi_mode != 3'd0) ? $signed({mt32_i2s_r[15], mt32_i2s_r}) : 17'sd0);
+assign AUDIO_L = (final_aud_l > 17'sd32767)  ? 16'h7FFF :
+                 (final_aud_l < -17'sd32768) ? 16'h8000 : final_aud_l[15:0];
+assign AUDIO_R = (final_aud_r > 17'sd32767)  ? 16'h7FFF :
+                 (final_aud_r < -17'sd32768) ? 16'h8000 : final_aud_r[15:0];
 
 iigs iigs (
 	.reset(reset),
@@ -482,8 +564,8 @@ iigs iigs (
 	.HS(hsync),
 	.VS(vsync),
 	.SHRG(iigs_shrg),
-	.AUDIO_L(AUDIO_L),
-	.AUDIO_R(AUDIO_R),
+	.AUDIO_L(iigs_audio_l),
+	.AUDIO_R(iigs_audio_r),
 	/* hard drive (supports 4 SmartPort / Extended SmartPort units, 32-bit LBA) */
 	.HDD_SECTOR(hdd_sector),
 	.HDD_READ({sd_rd[8:7], sd_rd[1:0]}),
@@ -619,8 +701,8 @@ iigs iigs (
 	.paddle_2(paddle_2),
 	.paddle_3(paddle_3),
 
-	.UART_TXD(UART_TXD),
-	.UART_RXD(UART_RXD),
+	.UART_TXD(iigs_uart_txd),
+	.UART_RXD(midi_hps_en ? 1'b1 : UART_RXD),
 	.UART_RTS(UART_RTS),
 	.UART_CTS(UART_CTS),
 	.UART_DTR(UART_DTR),
@@ -638,6 +720,10 @@ iigs iigs (
 	.phasor_mode(status[49:48]),
 	.phasor_slot_sel(status[50]),
 	.phasor_vol(status[52:51]),
+	.ram_banks(ram_banks),
+	.midi_mode(midi_mode),
+	.midi_tx(midi_tx),
+	.midi_rx(midi_rx),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),
@@ -897,9 +983,15 @@ always @(posedge clk_vid) begin
 	ce_pix <= !div;
 end
 */
-reg ce_pix;
-always @(posedge clk_vid) begin	
-	ce_pix <= ~ce_pix;
+// Deterministically lock ce_pix (14.318 MHz on 28.636 MHz clk_vid) to clk_sys
+// so video_timing/vgc edges always coincide with posedge clk_sys across boots.
+reg sys_tgl_ce = 1'b0;
+reg sys_tgl_v  = 1'b0;
+reg ce_pix     = 1'b0;
+always @(posedge clk_sys) sys_tgl_ce <= ~sys_tgl_ce;
+always @(posedge clk_vid) begin
+	sys_tgl_v <= sys_tgl_ce;
+	ce_pix    <= (sys_tgl_ce != sys_tgl_v);
 end
 
 wire hsync,vsync;

@@ -50,15 +50,17 @@ module es5503
    reg        current_refresh;
    reg        scan_off;
 
-   reg [7:0]  r_freq_low    [31:0];
-   reg [7:0]  r_freq_high   [31:0];
-   reg [7:0]  r_volume      [31:0];
-   reg [7:0]  r_sample_data [31:0];
-   reg [7:0]  r_table_ptr   [31:0];
-   reg [7:0]  r_control     [31:0];
-   reg [7:0]  r_table_size  [31:0];
+   (* ramstyle = "M10K, no_rw_check" *) reg [7:0]  mem_freq_low    [0:31];
+   (* ramstyle = "M10K, no_rw_check" *) reg [7:0]  mem_freq_high   [0:31];
+   (* ramstyle = "M10K, no_rw_check" *) reg [7:0]  mem_volume      [0:31];
+   (* ramstyle = "M10K, no_rw_check" *) reg [7:0]  mem_sample_data [0:31];
+   (* ramstyle = "M10K, no_rw_check" *) reg [7:0]  mem_table_ptr   [0:31];
+   (* ramstyle = "M10K, no_rw_check" *) reg [7:0]  mem_table_size  [0:31];
+   (* ramstyle = "M10K, no_rw_check" *) reg [23:0] mem_accumulator [0:31];
 
-   reg [23:0] accumulator   [31:0];
+   reg [31:0] v_f0, v_f1, v_vol, v_sdata, v_tptr, v_tsize, v_acc;
+   reg [7:0]  r_control [31:0];
+
    reg [31:0] prevhalt;
    reg [31:0] irq_pending;
    reg [4:0]  oir_osc;
@@ -81,10 +83,83 @@ module es5503
          clk_phase <= reset ? 3'b000 : clk_phase + 3'b001;
    end
 
-   wire [23:0] top_mask    = 24'hFF_FFFF >> (3'd7 - r_table_size[current_osc][2:0]);
-   wire [23:0] acc_masked  = accumulator[current_osc] & top_mask;
+   // Time-sliced M10K read port:
+   //   clk_phase < 5 (ticks 0..9, incl. ST_EXEC=8 & ST_FINISHING=9): host readback (reg_addr[4:0])
+   //   clk_phase >= 5 (ticks 10..15): active oscillator prefetch (current_osc)
+   wire       osc_fetch_win = (clk_phase >= 3'b101);
+   wire [4:0] mem_rd_idx    = osc_fetch_win ? current_osc : reg_addr[4:0];
+   reg  [4:0] rd_idx_d;
+
+   reg [7:0]  q_f0, q_f1, q_vol, q_sdata, q_tptr, q_tsize;
+   reg [23:0] q_acc;
+
+   reg        we_f0, we_f1, we_vol, we_sdata, we_tptr, we_tsize, we_acc;
+   reg [4:0]  waddr_vol;
+   reg [7:0]  wdata_vol;
+   reg [23:0] wdata_acc;
+
+   reg        byp_vol_en, byp_sdata_en;
+   reg [7:0]  byp_vol_val, byp_sdata_val;
+
+   always @(posedge CLK_14M) begin
+      if (we_f0)    mem_freq_low[reg_addr[4:0]]    <= reg_data_in;
+      if (we_f1)    mem_freq_high[reg_addr[4:0]]   <= reg_data_in;
+      if (we_vol)   mem_volume[waddr_vol]          <= wdata_vol;
+      if (we_sdata) mem_sample_data[current_osc]   <= sample_data_in;
+      if (we_tptr)  mem_table_ptr[reg_addr[4:0]]   <= reg_data_in;
+      if (we_tsize) mem_table_size[reg_addr[4:0]]  <= reg_data_in;
+      if (we_acc)   mem_accumulator[current_osc]   <= wdata_acc;
+
+      q_f0     <= mem_freq_low[mem_rd_idx];
+      q_f1     <= mem_freq_high[mem_rd_idx];
+      q_vol    <= mem_volume[mem_rd_idx];
+      q_sdata  <= mem_sample_data[mem_rd_idx];
+      q_tptr   <= mem_table_ptr[mem_rd_idx];
+      q_tsize  <= mem_table_size[mem_rd_idx];
+      q_acc    <= mem_accumulator[mem_rd_idx];
+      rd_idx_d <= mem_rd_idx;
+
+      byp_vol_en    <= we_vol   && (waddr_vol   == mem_rd_idx);
+      byp_vol_val   <= wdata_vol;
+      byp_sdata_en  <= we_sdata && (current_osc == mem_rd_idx);
+      byp_sdata_val <= sample_data_in;
+   end
+
+   wire [7:0]  rd_f0    = v_f0[rd_idx_d]    ? q_f0    : 8'h00;
+   wire [7:0]  rd_f1    = v_f1[rd_idx_d]    ? q_f1    : 8'h00;
+   wire [7:0]  rd_vol   = byp_vol_en        ? byp_vol_val   : (v_vol[rd_idx_d]   ? q_vol   : 8'h00);
+   wire [7:0]  rd_sdata = byp_sdata_en      ? byp_sdata_val : (v_sdata[rd_idx_d] ? q_sdata : 8'h80);
+   wire [7:0]  rd_tptr  = v_tptr[rd_idx_d]  ? q_tptr  : 8'h00;
+   wire [7:0]  rd_tsize = v_tsize[rd_idx_d] ? q_tsize : 8'h00;
+   wire [23:0] rd_acc   = v_acc[rd_idx_d]   ? q_acc   : 24'd0;
+
+   // Latched active-oscillator parameters held across osc_en (tick 15) and osc_en_d (tick 0)
+   reg [7:0]  cur_f0, cur_f1, cur_vol, cur_tptr, cur_tsize;
+   reg [23:0] cur_acc;
+
+   always @(posedge CLK_14M) begin
+      if (reset) begin
+         cur_f0    <= 8'h00;
+         cur_f1    <= 8'h00;
+         cur_vol   <= 8'h00;
+         cur_tptr  <= 8'h00;
+         cur_tsize <= 8'h00;
+         cur_acc   <= 24'd0;
+      end else if (osc_fetch_win && (rd_idx_d == current_osc)) begin
+         cur_f0    <= rd_f0;
+         cur_f1    <= rd_f1;
+         cur_vol   <= rd_vol;
+         cur_tptr  <= rd_tptr;
+         cur_tsize <= rd_tsize;
+         cur_acc   <= (osc_prep && !scan_off && !refreshing && prevhalt[current_osc] && r_control[current_osc][1])
+                      ? 24'd0 : rd_acc;
+      end
+   end
+
+   wire [23:0] top_mask    = 24'hFF_FFFF >> (3'd7 - cur_tsize[2:0]);
+   wire [23:0] acc_masked  = cur_acc & top_mask;
    wire [24:0] acc_sum     = {1'b0, acc_masked} +
-                             {9'b0, r_freq_high[current_osc], r_freq_low[current_osc]};
+                             {9'b0, cur_f1, cur_f0};
    wire        acc_wrapped = acc_sum > {1'b0, top_mask};
    wire [23:0] acc_next    = acc_sum[23:0] & top_mask;
 
@@ -178,32 +253,43 @@ module es5503
       end
    endfunction
 
+   (* ramstyle = "M10K" *) reg signed [17:0] vol_rom [0:255];
+   integer vi;
+   initial begin
+      for (vi = 0; vi < 256; vi = vi + 1)
+         vol_rom[vi] = vol_q8(vi[7:0]);
+   end
+
+   reg signed [17:0] osc_vol_s;
+   always @(posedge CLK_14M) begin
+      osc_vol_s <= vol_rom[cur_vol];
+   end
+
    wire signed [7:0]  sample_s   = $signed(sample_data_in ^ 8'h80);
-   wire signed [17:0] osc_vol_s  = vol_q8(r_volume[current_osc]);
    wire signed [25:0] osc_prod_s = (sample_s * osc_vol_s) + 26'sd128;
    wire signed [15:0] osc_out_s  = osc_prod_s[23:8];
 
-   assign addr_out = {r_table_size[current_osc][6],
+   assign addr_out = {cur_tsize[6],
                       mux_addr(acc_masked,
-                               r_table_ptr[current_osc],
-                               r_table_size[current_osc][5:3],
-                               r_table_size[current_osc][2:0])};
+                               cur_tptr,
+                               cur_tsize[5:3],
+                               cur_tsize[2:0])};
 
    always @(*) begin
       case (reg_addr[7:5])
-         3'd0: data_out = r_freq_low[reg_addr[4:0]];
-         3'd1: data_out = r_freq_high[reg_addr[4:0]];
-         3'd2: data_out = r_volume[reg_addr[4:0]];
-         3'd3: data_out = r_sample_data[reg_addr[4:0]];
-         3'd4: data_out = r_table_ptr[reg_addr[4:0]];
+         3'd0: data_out = rd_f0;
+         3'd1: data_out = rd_f1;
+         3'd2: data_out = rd_vol;
+         3'd3: data_out = rd_sdata;
+         3'd4: data_out = rd_tptr;
          3'd5: data_out = r_control[reg_addr[4:0]];
-         3'd6: data_out = {1'b1, r_table_size[reg_addr[4:0]][6:0]};
+         3'd6: data_out = {1'b1, rd_tsize[6:0]};
          3'd7: begin
-            case (reg_addr[1:0])
-               2'd0: data_out = {~oir_active, 1'b1, oir_osc, 1'b1};
-               2'd1: data_out = {2'b11, oscs_enabled, 1'b1};
-               2'd2: data_out = 8'h80;
-               2'd3: data_out = 8'hFF;
+            case (reg_addr[4:0])
+               5'h00:   data_out = {~oir_active, 1'b1, oir_osc, 1'b1};
+               5'h01:   data_out = {2'b11, oscs_enabled, 1'b1};
+               5'h02:   data_out = 8'h80;
+               default: data_out = 8'hFF;
             endcase
          end
       endcase
@@ -213,6 +299,54 @@ module es5503
    wire [1:0] mode            = r_control[current_osc][2:1];
    wire       even_osc        = ~current_osc[0];
    wire       partner_swapped = r_control[partner_osc][0] && (r_control[partner_osc][2:1] == 2'd3);
+
+   wire       am_vol_wr       = osc_en_d && !scan_off && !refreshing && !was_halted &&
+                                (sample_data_in != 8'h00) && (mode == 2'd2) && !even_osc &&
+                                (current_osc != 5'd31) && !r_control[next_osc][0];
+   wire       sync_zero_acc   = osc_en_d && !scan_off && !refreshing && !was_halted &&
+                                (sample_data_in != 8'h00) && acc_wrapped && (mode == 2'd2) && even_osc;
+
+   always @(*) begin
+      we_f0     = 1'b0;
+      we_f1     = 1'b0;
+      we_vol    = 1'b0;
+      we_sdata  = 1'b0;
+      we_tptr   = 1'b0;
+      we_tsize  = 1'b0;
+      we_acc    = 1'b0;
+      waddr_vol = reg_addr[4:0];
+      wdata_vol = reg_data_in;
+      wdata_acc = acc_next;
+
+      if (!reset) begin
+         if (osc_en_d && !scan_off && !refreshing) begin
+            if (sample_data_in != 8'h00)
+               we_sdata = 1'b1;
+            if (!was_halted && !sync_zero_acc)
+               we_acc = 1'b1;
+            if (am_vol_wr) begin
+               we_vol    = 1'b1;
+               waddr_vol = next_osc;
+               wdata_vol = sample_data_in;
+            end
+         end
+
+         if (host_en && wr) begin
+            case (reg_addr[7:5])
+               3'd0: we_f0    = 1'b1;
+               3'd1: we_f1    = 1'b1;
+               3'd2: begin
+                  we_vol    = 1'b1;
+                  waddr_vol = reg_addr[4:0];
+                  wdata_vol = reg_data_in;
+               end
+               3'd4: we_tptr  = 1'b1;
+               3'd6: we_tsize = 1'b1;
+               default: ;
+            endcase
+         end
+      end
+   end
 
    integer i;
    reg     ended;
@@ -224,7 +358,7 @@ module es5503
 
       if (osc_prep && !scan_off && !refreshing) begin
          if (prevhalt[current_osc] && r_control[current_osc][1])
-            accumulator[current_osc] <= 24'd0;
+            v_acc[current_osc] <= 1'b0;
          prevhalt[current_osc] <= r_control[current_osc][0];
       end
 
@@ -236,7 +370,7 @@ module es5503
                ca <= r_control[current_osc][7:4];
 
                if (sample_data_in != 8'h00)
-                  r_sample_data[current_osc] <= sample_data_in;
+                  v_sdata[current_osc] <= 1'b1;
 
                ended = 1'b0;
                will_be_halted = was_halted;
@@ -249,19 +383,19 @@ module es5503
                      sound_out    <= 16'h0000;
                      voice_active <= 1'b0;
                      if (current_osc != 5'd31 && !r_control[next_osc][0])
-                        r_volume[next_osc] <= sample_data_in;
+                        v_vol[next_osc] <= 1'b1;
                   end else begin
                      sound_out    <= osc_out_s;
                      voice_active <= 1'b1;
                   end
 
                   if (sample_data_in == 8'h00) begin
-                     accumulator[current_osc]  <= acc_next;
+                     v_acc[current_osc]        <= 1'b1;
                      r_control[current_osc][0] <= 1'b1;
                      ended          = 1'b1;
                      will_be_halted = 1'b1;
                   end else if (acc_wrapped) begin
-                     accumulator[current_osc] <= acc_next;
+                     v_acc[current_osc] <= 1'b1;
                      ended = 1'b1;
                      case (mode)
                         2'd1: begin
@@ -272,8 +406,8 @@ module es5503
                         end
                         2'd2: begin
                            if (even_osc) begin
-                              accumulator[current_osc] <= 24'd0;
-                              accumulator[partner_osc] <= 24'd0;
+                              v_acc[current_osc] <= 1'b0;
+                              v_acc[partner_osc] <= 1'b0;
                            end
                         end
                         2'd3: begin
@@ -283,7 +417,7 @@ module es5503
                         default: ;
                      endcase
                   end else begin
-                     accumulator[current_osc] <= acc_next;
+                     v_acc[current_osc] <= 1'b1;
                   end
                end else begin
                   sound_out    <= 16'h0000;
@@ -341,18 +475,18 @@ module es5503
       if (host_en) begin
          if (wr) begin
             case (reg_addr[7:5])
-               3'd0: r_freq_low[reg_addr[4:0]]  <= reg_data_in;
-               3'd1: r_freq_high[reg_addr[4:0]] <= reg_data_in;
-               3'd2: r_volume[reg_addr[4:0]]    <= reg_data_in;
+               3'd0: v_f0[reg_addr[4:0]]    <= 1'b1;
+               3'd1: v_f1[reg_addr[4:0]]    <= 1'b1;
+               3'd2: v_vol[reg_addr[4:0]]   <= 1'b1;
                3'd3: ;
-               3'd4: r_table_ptr[reg_addr[4:0]] <= reg_data_in;
+               3'd4: v_tptr[reg_addr[4:0]]  <= 1'b1;
                3'd5: begin
                   r_control[reg_addr[4:0]]   <= reg_data_in;
                   irq_pending[reg_addr[4:0]] <= 1'b0;
                end
-               3'd6: r_table_size[reg_addr[4:0]] <= reg_data_in;
+               3'd6: v_tsize[reg_addr[4:0]] <= 1'b1;
                3'd7: begin
-                  if (reg_addr[1:0] == 2'd1) begin
+                  if (reg_addr[4:0] == 5'h01) begin
                      oscs_enabled <= reg_data_in[5:1];
                      scan_off     <= 1'b0;
                      if (scan_off || refreshing) begin
@@ -372,7 +506,7 @@ module es5503
                end
             endcase
          end else begin
-            if (reg_addr[7:5] == 3'd7 && reg_addr[1:0] == 2'd0 && oir_active && !oir_just_presented) begin
+            if (reg_addr == 8'hE0 && oir_active && !oir_just_presented) begin
                irq_pending[oir_osc] <= 1'b0;
                oir_active           <= 1'b0;
             end
@@ -385,15 +519,15 @@ module es5503
          refreshing         <= 1'b1;
          current_refresh    <= 1'b0;
          scan_off           <= 1'b1;
+         v_f0               <= 32'd0;
+         v_f1               <= 32'd0;
+         v_vol              <= 32'd0;
+         v_sdata            <= 32'd0;
+         v_tptr             <= 32'd0;
+         v_tsize            <= 32'd0;
+         v_acc              <= 32'd0;
          for (i = 0; i < 32; i = i + 1) begin
-            accumulator[i]   <= 24'd0;
-            r_freq_low[i]    <= 8'h00;
-            r_freq_high[i]   <= 8'h00;
-            r_volume[i]      <= 8'h00;
-            r_sample_data[i] <= 8'h80;
-            r_table_ptr[i]   <= 8'h00;
-            r_control[i]     <= 8'h01;
-            r_table_size[i]  <= 8'h00;
+            r_control[i]    <= 8'h01;
          end
          prevhalt           <= 32'hFFFF_FFFF;
          irq_pending        <= 32'd0;

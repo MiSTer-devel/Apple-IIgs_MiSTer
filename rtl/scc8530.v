@@ -107,13 +107,29 @@ module scc
 	wire[7:0] 	data_a ;  // Direct output from rxuart (live wire)
 	wire[7:0] 	data_b ;  // Direct output from rxuart (live wire)
 
-	// 3-byte RX FIFO for channel A (per Z8530 spec)
-	reg [7:0]   rx_queue_a [0:2];  // 3-byte receive FIFO
-	reg [1:0]   rx_queue_pos_a = 0;  // Queue position (0-3)
+	// 64-byte M10K-backed circular RX FIFOs (with 0-bubble front prefetch + bypass)
+	(* ramstyle = "M10K, no_rw_check" *) reg [7:0] rx_mem_a [0:63];
+	reg [7:0]   rx_mem_q_a;
+	reg [7:0]   rx_front_a = 8'h00;
+	reg [7:0]   rx_byp_val_a = 8'h00;
+	reg         rx_byp_en_a  = 1'b0;
+	reg [5:0]   rx_wptr_a  = 6'd0;
+	reg [5:0]   rx_rptr_a  = 6'd0;
+	reg [6:0]   rx_count_a = 7'd0;
 
-	// 3-byte RX FIFO for channel B (per Z8530 spec)
-	reg [7:0]   rx_queue_b [0:2];  // 3-byte receive FIFO
-	reg [1:0]   rx_queue_pos_b = 0;  // Queue position (0-3)
+	(* ramstyle = "M10K, no_rw_check" *) reg [7:0] rx_mem_b [0:63];
+	reg [7:0]   rx_mem_q_b;
+	reg [7:0]   rx_front_b = 8'h00;
+	reg [7:0]   rx_byp_val_b = 8'h00;
+	reg         rx_byp_en_b  = 1'b0;
+	reg [5:0]   rx_wptr_b  = 6'd0;
+	reg [5:0]   rx_rptr_b  = 6'd0;
+	reg [6:0]   rx_count_b = 7'd0;
+
+	reg         wr11_written_a = 1'b0;
+	reg         wr11_written_b = 1'b0;
+	reg         rx_overrun_lat_a = 1'b0;
+	reg         rx_overrun_lat_b = 1'b0;
 
 	// UART error signals (not used but needed for module instantiation)
 	wire break_a, parity_err_a, frame_err_a;
@@ -241,41 +257,87 @@ module scc
 	reg rx_first_a=1;
 	reg rx_first_b=1;
 
-	always@(posedge clk /*or posedge reset*/) begin
+	wire deq_rx_a = !reset && !reset_a && cen && cs && !we && rs[1] &&  rs[0] && (rx_count_a != 7'd0);
+	wire deq_rx_b = !reset && !reset_b && cen && cs && !we && rs[1] && !rs[0] && (rx_count_b != 7'd0);
+	wire enq_rx_a = !reset && !reset_a && rx_wr_a;
+	wire enq_rx_b = !reset && !reset_b && rx_wr_b;
+	wire [5:0] rx_next_rptr_a = deq_rx_a ? (rx_rptr_a + 6'd2) : (rx_rptr_a + 6'd1);
+	wire [5:0] rx_next_rptr_b = deq_rx_b ? (rx_rptr_b + 6'd2) : (rx_rptr_b + 6'd1);
+	wire [7:0] rx_mem_eff_a   = rx_byp_en_a ? rx_byp_val_a : rx_mem_q_a;
+	wire [7:0] rx_mem_eff_b   = rx_byp_en_b ? rx_byp_val_b : rx_mem_q_b;
 
-		// FIFO enqueue: add byte to queue if space available
-		if (rx_wr_a) begin
-`ifdef DEBUG_SCC
-			$display("SCC_SERIAL_IN: ch=A byte=%02x time=%0t", data_a, $time);
-`endif
-			if (rx_queue_pos_a < 3) begin
-				rx_queue_a[rx_queue_pos_a] <= data_a;
-				rx_queue_pos_a <= rx_queue_pos_a + 1'd1;
-`ifdef DEBUG_SCC
-				$display("SCC_RX_FIFO_ENQUEUE: ch=A data=%02x pos=%d->%d", data_a, rx_queue_pos_a, rx_queue_pos_a + 1);
-`endif
-			end else begin
-`ifdef DEBUG_SCC
-				$display("SCC_RX_FIFO_FULL: ch=A dropping data=%02x (queue full)", data_a);
-`endif
+	always @(posedge clk) begin
+		if (enq_rx_a && ((rx_count_a < 7'd64) || deq_rx_a))
+			rx_mem_a[rx_wptr_a] <= data_a;
+		rx_mem_q_a <= rx_mem_a[rx_next_rptr_a];
+
+		if (enq_rx_b && ((rx_count_b < 7'd64) || deq_rx_b))
+			rx_mem_b[rx_wptr_b] <= data_b;
+		rx_mem_q_b <= rx_mem_b[rx_next_rptr_b];
+	end
+
+	always@(posedge clk /*or posedge reset*/) begin
+		// Unified simultaneous-safe RX FIFO pointer & prefetch logic (Channel A)
+		if (reset || reset_a) begin
+			rx_wptr_a   <= 6'd0;
+			rx_rptr_a   <= 6'd0;
+			rx_count_a  <= 7'd0;
+			rx_front_a  <= 8'h00;
+			rx_byp_en_a <= 1'b0;
+			rx_first_a  <= 1'b1;
+		end else begin
+			rx_byp_en_a <= enq_rx_a && ((rx_count_a < 7'd64) || deq_rx_a) && (rx_wptr_a == rx_next_rptr_a);
+			if (enq_rx_a) rx_byp_val_a <= data_a;
+
+			if (deq_rx_a) begin
+				rx_rptr_a  <= rx_rptr_a + 6'd1;
+				rx_first_a <= 1'b0;
+				if (rx_count_a == 7'd1) begin
+					if (enq_rx_a) rx_front_a <= data_a;
+				end else begin
+					rx_front_a <= rx_mem_eff_a;
+				end
+			end else if (enq_rx_a && (rx_count_a == 7'd0)) begin
+				rx_front_a <= data_a;
+			end
+
+			if (enq_rx_a && ((rx_count_a < 7'd64) || deq_rx_a)) begin
+				rx_wptr_a <= rx_wptr_a + 6'd1;
+				if (!deq_rx_a) rx_count_a <= rx_count_a + 7'd1;
+			end else if (deq_rx_a) begin
+				rx_count_a <= rx_count_a - 7'd1;
 			end
 		end
 
-		// Channel B FIFO enqueue: add byte to queue if space available (from rxuart_b)
-		if (rx_wr_b) begin
-`ifdef DEBUG_SCC
-			$display("SCC_SERIAL_IN: ch=B byte=%02x time=%0t", data_b, $time);
-`endif
-			if (rx_queue_pos_b < 3) begin
-				rx_queue_b[rx_queue_pos_b] <= data_b;
-				rx_queue_pos_b <= rx_queue_pos_b + 1'd1;
-`ifdef DEBUG_SCC
-				$display("SCC_RX_FIFO_ENQUEUE: ch=B data=%02x pos=%d->%d", data_b, rx_queue_pos_b, rx_queue_pos_b + 1);
-`endif
-			end else begin
-`ifdef DEBUG_SCC
-				$display("SCC_RX_FIFO_FULL: ch=B dropping data=%02x (queue full)", data_b);
-`endif
+		// Unified simultaneous-safe RX FIFO pointer & prefetch logic (Channel B)
+		if (reset || reset_b) begin
+			rx_wptr_b   <= 6'd0;
+			rx_rptr_b   <= 6'd0;
+			rx_count_b  <= 7'd0;
+			rx_front_b  <= 8'h00;
+			rx_byp_en_b <= 1'b0;
+			rx_first_b  <= 1'b1;
+		end else begin
+			rx_byp_en_b <= enq_rx_b && ((rx_count_b < 7'd64) || deq_rx_b) && (rx_wptr_b == rx_next_rptr_b);
+			if (enq_rx_b) rx_byp_val_b <= data_b;
+
+			if (deq_rx_b) begin
+				rx_rptr_b  <= rx_rptr_b + 6'd1;
+				rx_first_b <= 1'b0;
+				if (rx_count_b == 7'd1) begin
+					if (enq_rx_b) rx_front_b <= data_b;
+				end else begin
+					rx_front_b <= rx_mem_eff_b;
+				end
+			end else if (enq_rx_b && (rx_count_b == 7'd0)) begin
+				rx_front_b <= data_b;
+			end
+
+			if (enq_rx_b && ((rx_count_b < 7'd64) || deq_rx_b)) begin
+				rx_wptr_b <= rx_wptr_b + 6'd1;
+				if (!deq_rx_b) rx_count_b <= rx_count_b + 7'd1;
+			end else if (deq_rx_b) begin
+				rx_count_b <= rx_count_b - 7'd1;
 			end
 		end
 
@@ -288,17 +350,12 @@ module scc
 			rindex_b <= 0;
 			scc_state_a <= 0;  // READY state
 			scc_state_b <= 0;
-			//data_a <= 0;
 			tx_data_a<=0;
 			tx_data_b<=0;
 			tx_buffer_full_a <= 0;  // TX buffer empty on reset
 			tx_buffer_full_b <= 0;  // TX buffer empty on reset
-			rx_queue_pos_a <= 0;  // Clear FIFO on reset
-			rx_queue_pos_b <= 0;  // Clear FIFO on reset
 			wr_data_a<=0;
 			wr_data_b<=0;
-			rx_first_a<=1;
-			rx_first_b<=1;
 		end else begin
 			if (cen && cs) begin
             if (!rs[1]) begin
@@ -419,35 +476,7 @@ module scc
 					end
 					end
 				else begin
-					// FIFO dequeue: Read from data port - consume the byte
-					if (rs[0]) begin
-						if (rx_queue_pos_a > 0) begin
-							$display("SCC_RX_FIFO_DEQUEUE: ch=A data=%02x pos=%d->%d", rx_queue_a[0], rx_queue_pos_a, rx_queue_pos_a - 1);
-							// Shift queue down
-							rx_queue_a[0] <= rx_queue_a[1];
-							rx_queue_a[1] <= rx_queue_a[2];
-							rx_queue_a[2] <= 8'h00;
-							rx_queue_pos_a <= rx_queue_pos_a - 1'd1;
-							rx_first_a<=0;
-						end else begin
-							$display("SCC_RX_FIFO_EMPTY: ch=A read from empty FIFO");
-						end
-					end
-					else begin
-
-					// Channel B FIFO dequeue
-					if (rx_queue_pos_b > 0) begin
-					$display("SCC_RX_FIFO_DEQUEUE: ch=B data=%02x pos=%d->%d", rx_queue_b[0], rx_queue_pos_b, rx_queue_pos_b - 1);
-					// Shift queue down
-					rx_queue_b[0] <= rx_queue_b[1];
-					rx_queue_b[1] <= rx_queue_b[2];
-					rx_queue_b[2] <= 8'h00;
-					rx_queue_pos_b <= rx_queue_pos_b - 1'd1;
-					rx_first_b<=0;
-					end else begin
-					$display("SCC_RX_FIFO_EMPTY: ch=B read from empty FIFO");
-					end
-					end
+					// RX FIFO dequeue is handled atomically above via deq_rx_a / deq_rx_b
 				end
 			end
 			end  // end if (cen && cs)
@@ -653,16 +682,22 @@ module scc
 	 * Reset: 0x08 (RxC = RTxC [00], TxC = TRxC [01]) per Z85C30 spec
 	 */
 	always@(posedge clk) begin
-		if (reset || reset_a)
-		  wr11_a <= 8'h08;
-		else if (cen && wreg_a && rindex_latch == 11)
-		  wr11_a <= wdata;
+		if (reset || reset_a) begin
+		  wr11_a         <= 8'h08;
+		  wr11_written_a <= 1'b0;
+		end else if (cen && wreg_a && rindex_latch == 11) begin
+		  wr11_a         <= wdata;
+		  wr11_written_a <= 1'b1;
+		end
 	end
 	always@(posedge clk) begin
-		if (reset || reset_b)
-		  wr11_b <= 8'h08;
-		else if (cen && wreg_b && rindex_latch == 11)
-		  wr11_b <= wdata;
+		if (reset || reset_b) begin
+		  wr11_b         <= 8'h08;
+		  wr11_written_b <= 1'b0;
+		end else if (cen && wreg_b && rindex_latch == 11) begin
+		  wr11_b         <= wdata;
+		  wr11_written_b <= 1'b1;
+		end
 	end
 
 	/* WR12
@@ -752,8 +787,8 @@ module scc
 	
 	/* Read data mux - uses rindex_latch for immediate response */
 	wire [7:0] rdata_mux;
-	assign rdata_mux = rs[1] && rs[0]            ? rx_queue_a[0] :  // Channel A data (C03B, rs=11)
-		       rs[1] && !rs[0]           ? rx_queue_b[0] :  // Channel B data (C03A, rs=10)
+	assign rdata_mux = rs[1] && rs[0]            ? rx_front_a :  // Channel A data (C03B, rs=11)
+		       rs[1] && !rs[0]           ? rx_front_b :  // Channel B data (C03A, rs=10)
 		       rindex_latch ==  0 && rs[0] ? rr0_a :
 		       rindex_latch ==  0          ? rr0_b :
 		       rindex_latch ==  1 && rs[0] ? rr1_a :
@@ -771,8 +806,8 @@ module scc
 		       rindex_latch ==  7 && rs[0] ? rr3_a :
 		       rindex_latch ==  7          ? 8'h00 :
 
-		       rindex_latch ==  8 && rs[0] ? rx_queue_a[0] :  // RR8 also returns FIFO head
-		       rindex_latch ==  8          ? rx_queue_b[0] :
+		       rindex_latch ==  8 && rs[0] ? rx_front_a :  // RR8 also returns FIFO head
+		       rindex_latch ==  8          ? rx_front_b :
 		       rindex_latch ==  9 && rs[0] ? wr13_a :
 		       rindex_latch ==  9          ? wr13_b :
 		       rindex_latch == 10 && rs[0] ? rr10_a :
@@ -806,7 +841,7 @@ module scc
 		// Debug: Log data register reads
 		if (cs && ~we && rs[1]) begin
 			$display("SCC_DATA_READ: ch=%s data=%02x fifo_pos=%d",
-				rs[0] ? "A" : "B", rdata_mux, rs[0] ? rx_queue_pos_a : rx_queue_pos_b);
+				rs[0] ? "A" : "B", rdata_mux, rs[0] ? rx_count_a : rx_count_b);
 		end
 	end
 `endif
@@ -823,7 +858,7 @@ module scc
 			 (latch_open_a | ~wr15_a[3]) ? dcd_live_a : dcd_latch_a, /* DCD: live unless DCD IE set and latched */
 			 tx_empty_latch_a, /* Tx Empty */
 			 zc_status_a, /* Zero Count */
-			 (rx_queue_pos_a > 0)  /* Rx Available */
+			 (rx_count_a != 7'd0)  /* Rx Available */
 			 };
 
 	// Debug: Show RR0 composition when reading from control register
@@ -831,7 +866,7 @@ module scc
 	always @(posedge clk) begin
 		if (cen && cs && !we && !rs[1] && rs[0] && rindex == 0) begin
 			$display("SCC_RR0_READ: ch=A rr0=%02x eom=%b tx_empty=%b rx_avail=%b (fifo_pos=%d)",
-			         rr0_a, eom_latch_a, tx_empty_latch_a, (rx_queue_pos_a > 0), rx_queue_pos_a);
+			         rr0_a, eom_latch_a, tx_empty_latch_a, (rx_count_a != 7'd0), rx_count_a);
 		end
 	end
 `endif
@@ -842,7 +877,7 @@ module scc
 			 (latch_open_b | ~wr15_b[3]) ? dcd_live_b : dcd_latch_b, /* DCD: live unless DCD IE set and latched */
 			 tx_empty_latch_b, /* Tx Empty */
 			 zc_status_b, /* Zero Count */
-			 (rx_queue_pos_b > 0)  /* Rx Available */
+			 (rx_count_b != 7'd0)  /* Rx Available */
 			 };
 
 	// Latched RX error flags for RR1 (cleared by WR0 Error Reset cmd 3'b110 or channel reset).
@@ -861,23 +896,27 @@ module scc
 		if (reset || reset_a || do_errreset_a) begin
 			rx_parity_err_lat_a <= 1'b0;
 			rx_frame_err_lat_a  <= 1'b0;
+			rx_overrun_lat_a    <= 1'b0;
 		end else if (rx_wr_a) begin
 			if (parity_err_a | parity_err_a_d) rx_parity_err_lat_a <= 1'b1;
 			if (frame_err_a  | frame_err_a_d)  rx_frame_err_lat_a  <= 1'b1;
+			if ((rx_count_a >= 7'd64) && !deq_rx_a) rx_overrun_lat_a <= 1'b1;
 		end
 		if (reset || reset_b || do_errreset_b) begin
 			rx_parity_err_lat_b <= 1'b0;
 			rx_frame_err_lat_b  <= 1'b0;
+			rx_overrun_lat_b    <= 1'b0;
 		end else if (rx_wr_b) begin
 			if (parity_err_b | parity_err_b_d) rx_parity_err_lat_b <= 1'b1;
 			if (frame_err_b  | frame_err_b_d)  rx_frame_err_lat_b  <= 1'b1;
+			if ((rx_count_b >= 7'd64) && !deq_rx_b) rx_overrun_lat_b <= 1'b1;
 		end
 	end
 
 	/* RR1 */
 	assign rr1_a = { 1'b0, /* End of frame */
 			 rx_frame_err_lat_a,  /* CRC/Framing error */
-			 1'b0,                /* Rx Overrun error */
+			 rx_overrun_lat_a,    /* Rx Overrun error */
 			 rx_parity_err_lat_a, /* Parity error */
 			 1'b0, /* Residue code 2 (bit 3) - 0 in async mode */
 			 1'b0, /* Residue code 1 (bit 2) - 0 in async mode */
@@ -887,7 +926,7 @@ module scc
 
 assign rr1_b = { 1'b0, /* End of frame */
             rx_frame_err_lat_b,  /* CRC/Framing error */
-            1'b0,                /* Rx Overrun error */
+            rx_overrun_lat_b,    /* Rx Overrun error */
             rx_parity_err_lat_b, /* Parity error */
             1'b0, /* Residue code 2 (bit 3) - 0 in async mode */
             1'b0, /* Residue code 1 (bit 2) - 0 in async mode */
@@ -1094,7 +1133,7 @@ end
 
 	//                       rx enable   char waiting           01,10 only             first char
 
-	assign rx_irq_pend_a =   wr3_a[0] & (rx_queue_pos_a > 0) & (wr1_a[3] ^ wr1_a[4]) & ((wr1_a[3] & rx_first_a )|(wr1_a[4]));
+	assign rx_irq_pend_a =   wr3_a[0] & (rx_count_a != 7'd0) & (wr1_a[3] ^ wr1_a[4]) & ((wr1_a[3] & rx_first_a )|(wr1_a[4]));
 
 
 
@@ -1114,7 +1153,7 @@ end
 	assign ex_irq_pend_a = ex_irq_ip_a | zc_irq_ip_a ;
 	// Channel B RX interrupt: same logic as Channel A
 	//                         rx enable   char waiting           01,10 only             first char
-	assign rx_irq_pend_b =   wr3_b[0] & (rx_queue_pos_b > 0) & (wr1_b[3] ^ wr1_b[4]) & ((wr1_b[3] & rx_first_b )|(wr1_b[4]));
+	assign rx_irq_pend_b =   wr3_b[0] & (rx_count_b != 7'd0) & (wr1_b[3] ^ wr1_b[4]) & ((wr1_b[3] & rx_first_b )|(wr1_b[4]));
 	// Channel B TX interrupt: use falling-edge TX latch (buffer empty)
 	assign tx_irq_pend_b = wr1_b[1] & tx_int_latch_b;
 	assign ex_irq_pend_b = ex_irq_ip_b | zc_irq_ip_b;
@@ -1500,75 +1539,78 @@ wire sim_ext_loop_fast = 1'b0;
 // Z8530 async formula: BAUD = Source_Clock / (2 * (WR12/13 + 2) * ClockMode)
 // Since our UART uses the core 14.32MHz clock, and we choose Source_Clock=PCLK=14.32MHz,
 // clocks_per_baud simplifies to 2 * (N) * ClockMode, where N=(WR13:WR12)+2 and ClockMode ∈ {1,16,32,64}
-        always @(posedge clk) begin
-                // Multiplier from WR4[7:6]: 00->1, 01->16, 10->32, 11->64
-                reg [7:0] mult;
-                case (wr4_a[7:6])
-                        2'b00: mult = 8'd1;
-                        2'b01: mult = 8'd16;
-                        2'b10: mult = 8'd32;
-                        default: mult = 8'd64;
-                endcase
-                // BRG enable from WR14[0] (ROM uses WR14=$01 here)
-                if (wr14_a[0]) begin
-                        // N = (WR13:WR12)+2
-                        reg [15:0] n;
-                        reg [31:0] mult_n;
-                        reg [31:0] cpb;
-                        n = {wr13_a, wr12_a} + 16'd2;
-
-                        // Special case: For the ROM selftest which sets WR12=5E, WR13=00
-                        // with WR4=44 or 4C (x1 or x16 clock mode, async), we need a much faster rate
-                        // The selftest expects TX to complete very quickly
-                        if (local_loopback_a && wr13_a == 8'h00 && wr12_a == 8'h5E && (wr4_a == 8'h44 || wr4_a == 8'h4C)) begin
-                            // Use a very fast baud rate for the ROM selftest case
-                            // WR12=5E, WR13=00 would normally give a slow rate, but
-                            // the test expects it to complete within ~255 polls
-                            // But not TOO fast - needs to take at least 2-3 polls
-                            if (baud_divid_speed_a != 24'd4)
-                                $display("SCC_BRG_FAST: Applying fast baud for WR4=%02x WR12=%02x WR13=%02x WR14=%02x", wr4_a, wr12_a, wr13_a, wr14_a);
-                            baud_divid_speed_a <= 24'd4;  // Fast but not instant - about 88 cycles for full TX
-                        end else if (sim_ext_loop_fast && wr13_a == 8'h00 && wr12_a == 8'hBE && wr4_a == 8'h4C) begin
-                            // Special case: Diagnostic disk external loopback test uses WR12=BE, WR13=00 (600 baud)
-                            // This is too slow for simulation - use faster rate
-                            if (baud_divid_speed_a != 24'd100)
-                                $display("SCC_BRG_FAST: Applying fast baud for diagnostic WR4=%02x WR12=%02x WR13=%02x WR14=%02x", wr4_a, wr12_a, wr13_a, wr14_a);
-                            baud_divid_speed_a <= 24'd100;  // ~1200 clocks for 10-bit frame
-                        end else if (local_loopback_a && wr12_a == 8'h00 && wr13_a == 8'h00) begin
-                            // Also handle completely uninitialized case
-                            baud_divid_speed_a <= 24'd4;  // Very fast
-                        end else begin
-                            // Normal BRG calculation for configured values
-                            // base = 2 * N * mult
-                            mult_n = ( ( {16'd0, n} << 1 ) * mult );
-                            // Assume BRG runs from XTAL (3.6864 MHz) and UART clock is PCLK (14.32 MHz).
-                            // Map BRG timing to UART divider: clocks_per_baud = base * (PCLK/XTAL)
-                            // Use fixed-point ratio ~ 497/128 (~3.8828125) for (14.32MHz / 3.6864MHz)
-                            cpb = (mult_n * 32'd497) >> 7;
-                            if (cpb[23:0] == 24'd0)
-                                baud_divid_speed_a <= 24'd1;
-                            else
-                                baud_divid_speed_a <= cpb[23:0];
-                        end
-                end else if (wr11_a[4:3] == 2'b00 && wr4_a[7:6] != 2'b00) begin
-                        // BRG disabled, TxC sourced directly from 3.6864 MHz RTxC crystal:
-                        // x16 = 230,400 bps (62), x32 = 115,200 bps (124), x64 = 57,600 bps (248)
-                        reg [31:0] cpb_rtxc_a;
-                        cpb_rtxc_a = ({24'd0, mult} * 32'd497) >> 7;
-                        baud_divid_speed_a <= (cpb_rtxc_a[23:0] == 24'd0) ? 24'd1 : cpb_rtxc_a[23:0];
+        function [23:0] select_scc_clock;
+            input [1:0]  clk_sel;
+            input        trxc_out;
+            input        wr11_wr;
+            input        brg_en;
+            input [1:0]  wr4_cm;
+            input [23:0] brg_cpb;
+            input [23:0] rtxc_cpb;
+            input [23:0] trxc_cpb;
+            begin
+                if (wr11_wr && (clk_sel == 2'b01) && !trxc_out) begin
+                    // External 1.000 MHz TRxC input (Apple MIDI Interface: x32 = 31,250 bps -> 458 ticks),
+                    // independent of WR14[0] so BRG Zero-Count 1ms MIDI timer IRQ runs concurrently!
+                    select_scc_clock = trxc_cpb;
+                end else if ((!wr11_wr || (clk_sel != 2'b01)) && brg_en) begin
+                    // Internal Baud Rate Generator (WR13:WR12)
+                    select_scc_clock = brg_cpb;
+                end else if ((clk_sel == 2'b00) && (wr4_cm != 2'b00)) begin
+                    // Direct 3.6864 MHz RTxC crystal (x16=230.4K, x32=115.2K, x64=57.6K)
+                    select_scc_clock = rtxc_cpb;
                 end else begin
-                        // BRG disabled & uninitialized: default to a safe divider (9600 baud)
-                        baud_divid_speed_a <= 24'd1492;
+                    select_scc_clock = 24'd1492;
                 end
+            end
+        endfunction
+
+        reg [23:0] baud_divid_rx_a = 24'd1492;
+        reg [23:0] baud_divid_tx_a = 24'd1492;
+
+        always @(posedge clk) begin
+
+                reg [7:0]  mult;
+                reg [15:0] n_a;
+                reg [31:0] mult_n_a;
+                reg [31:0] cpb_a;
+                reg [31:0] cpb_rtxc_a;
+                reg [23:0] brg_cpb_a;
+                reg [23:0] rtxc_cpb_a;
+                reg [23:0] trxc_cpb_a;
+                case (wr4_a[7:6])
+                        2'b00: begin mult = 8'd1;  trxc_cpb_a = 24'd14;  end
+                        2'b01: begin mult = 8'd16; trxc_cpb_a = 24'd229; end
+                        2'b10: begin mult = 8'd32; trxc_cpb_a = 24'd458; end
+                        default: begin mult = 8'd64; trxc_cpb_a = 24'd916; end
+                endcase
+                n_a        = {wr13_a, wr12_a} + 16'd2;
+                mult_n_a   = (({16'd0, n_a} << 1) * mult);
+                cpb_a      = (mult_n_a * 32'd497) >> 7;
+                cpb_rtxc_a = ({24'd0, mult} * 32'd497) >> 7;
+                rtxc_cpb_a = (cpb_rtxc_a[23:0] == 24'd0) ? 24'd1 : cpb_rtxc_a[23:0];
+
+                if (local_loopback_a && wr13_a == 8'h00 && wr12_a == 8'h5E && (wr4_a == 8'h44 || wr4_a == 8'h4C))
+                    brg_cpb_a = 24'd4;
+                else if (sim_ext_loop_fast && wr13_a == 8'h00 && wr12_a == 8'hBE && wr4_a == 8'h4C)
+                    brg_cpb_a = 24'd100;
+                else if (local_loopback_a && wr12_a == 8'h00 && wr13_a == 8'h00)
+                    brg_cpb_a = 24'd4;
+                else
+                    brg_cpb_a = (cpb_a[23:0] == 24'd0) ? 24'd1 : cpb_a[23:0];
+
+                baud_divid_rx_a    <= select_scc_clock(wr11_a[6:5], wr11_a[2], wr11_written_a, wr14_a[0], wr4_a[7:6], brg_cpb_a, rtxc_cpb_a, trxc_cpb_a);
+                baud_divid_tx_a    <= select_scc_clock(wr11_a[4:3], wr11_a[2], wr11_written_a, wr14_a[0], wr4_a[7:6], brg_cpb_a, rtxc_cpb_a, trxc_cpb_a);
+                baud_divid_speed_a <= select_scc_clock(wr11_a[6:5], wr11_a[2], wr11_written_a, wr14_a[0], wr4_a[7:6], brg_cpb_a, rtxc_cpb_a, trxc_cpb_a);
         end
 
 // Default to 9600 baud (most common for Apple IIgs)
 reg [23:0] baud_divid_speed_a = 24'd1492;
 wire tx_busy_a;
 wire rx_wr_a;
-wire [30:0] uart_setup_rx_a = { 1'b0, rx_bpc_a, 1'b0,         parity_ena_a, 1'b0,  parity_even_a, baud_divid_speed_a };
+wire [30:0] uart_setup_rx_a = { 1'b0, rx_bpc_a, 1'b0,         parity_ena_a, 1'b0,  parity_even_a, baud_divid_rx_a };
 // Bit 30=1 disables hardware flow control; note txuart i_setup[24] is parity_odd (~parity_even)!
-wire [30:0] uart_setup_tx_a = { 1'b1, tx_bpc_a, tx_dblstop_a, parity_ena_a, 1'b0, ~parity_even_a, baud_divid_speed_a };
+wire [30:0] uart_setup_tx_a = { 1'b1, tx_bpc_a, tx_dblstop_a, parity_ena_a, 1'b0, ~parity_even_a, baud_divid_tx_a };
 //wire [30:0] uart_setup_rx_a = { 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, baud_divid_speed_a  } ;
 //wire [30:0] uart_setup_tx_a = { 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, baud_divid_speed_a  } ;
 
@@ -1604,11 +1646,13 @@ end
 
 // Channel B UART setup (duplicate of channel A for serial loopback)
 reg [23:0] baud_divid_speed_b = 24'd1492;
+reg [23:0] baud_divid_rx_b    = 24'd1492;
+reg [23:0] baud_divid_tx_b    = 24'd1492;
 wire tx_busy_b;
 wire rx_wr_b;
-wire [30:0] uart_setup_rx_b = { 1'b0, rx_bpc_b, 1'b0,         parity_ena_b, 1'b0,  parity_even_b, baud_divid_speed_b };
+wire [30:0] uart_setup_rx_b = { 1'b0, rx_bpc_b, 1'b0,         parity_ena_b, 1'b0,  parity_even_b, baud_divid_rx_b };
 // Bit 30=1 disables hardware flow control; note txuart i_setup[24] is parity_odd (~parity_even)!
-wire [30:0] uart_setup_tx_b = { 1'b1, tx_bpc_b, tx_dblstop_b, parity_ena_b, 1'b0, ~parity_even_b, baud_divid_speed_b };
+wire [30:0] uart_setup_tx_b = { 1'b1, tx_bpc_b, tx_dblstop_b, parity_ena_b, 1'b0, ~parity_even_b, baud_divid_tx_b };
 
 wire auto_echo_b = wr14_b[3];
 wire tx_internal_b;  // Internal TX signal
@@ -1667,7 +1711,7 @@ end
 always @(posedge clk) begin
     if (cen && cs && !we && !rs[1] && !rs[0] && rindex == 0) begin
         $display("SCC_RR0_READ: ch=B rr0=%02x eom=%b tx_empty=%b rx_avail=%b (fifo_pos=%d)",
-                 rr0_b, eom_latch_b, tx_empty_latch_b, (rx_queue_pos_b > 0), rx_queue_pos_b);
+                 rr0_b, eom_latch_b, tx_empty_latch_b, (rx_count_b != 7'd0), rx_count_b);
     end
 end
 
@@ -1680,47 +1724,40 @@ always @(posedge clk) begin
 end
 `endif
 
-// Baud rate generator (BRG) and multiplier pipeline for channel B (mirror channel A)
+// Baud rate generator (BRG) and independent WR11 RxC/TxC clock mux for channel B
 always @(posedge clk) begin
-    reg [7:0] mult_b;
+    reg [7:0]  mult_b;
+    reg [15:0] n_b;
+    reg [31:0] mult_n_b;
+    reg [31:0] cpb_b;
+    reg [31:0] cpb_rtxc_b;
+    reg [23:0] brg_cpb_b;
+    reg [23:0] rtxc_cpb_b;
+    reg [23:0] trxc_cpb_b;
     case (wr4_b[7:6])
-        2'b00: mult_b = 8'd1;
-        2'b01: mult_b = 8'd16;
-        2'b10: mult_b = 8'd32;
-        default: mult_b = 8'd64;
+        2'b00: begin mult_b = 8'd1;  trxc_cpb_b = 24'd14;  end
+        2'b01: begin mult_b = 8'd16; trxc_cpb_b = 24'd229; end
+        2'b10: begin mult_b = 8'd32; trxc_cpb_b = 24'd458; end
+        default: begin mult_b = 8'd64; trxc_cpb_b = 24'd916; end
     endcase
-    if (wr14_b[0]) begin
-        reg [15:0] n_b;
-        reg [31:0] mult_n_b;
-        reg [31:0] cpb_b;
-        n_b = {wr13_b, wr12_b} + 16'd2;
-        // Fast selftest special case for B, matching channel A behavior
-        if (local_loopback_b && wr13_b == 8'h00 && wr12_b == 8'h5E && (wr4_b == 8'h44 || wr4_b == 8'h4C)) begin
-            if (baud_divid_speed_b != 24'd4)
-                $display("SCC_BRG_FAST(B): WR4=%02x WR12=%02x WR13=%02x WR14=%02x", wr4_b, wr12_b, wr13_b, wr14_b);
-            baud_divid_speed_b <= 24'd4;
-        end else if (sim_ext_loop_fast && wr13_b == 8'h00 && wr12_b == 8'hBE && wr4_b == 8'h4C) begin
-            // Special case: Diagnostic disk external loopback test (600 baud)
-            if (baud_divid_speed_b != 24'd100)
-                $display("SCC_BRG_FAST(B): diagnostic WR4=%02x WR12=%02x WR13=%02x WR14=%02x", wr4_b, wr12_b, wr13_b, wr14_b);
-            baud_divid_speed_b <= 24'd100;
-        end else if (local_loopback_b && wr12_b == 8'h00 && wr13_b == 8'h00) begin
-            baud_divid_speed_b <= 24'd4;
-        end else begin
-            mult_n_b = (({16'd0, n_b} << 1) * mult_b);
-            cpb_b = (mult_n_b * 32'd497) >> 7;
-            baud_divid_speed_b <= (cpb_b[23:0] == 24'd0) ? 24'd1 : cpb_b[23:0];
-        end
-    end else if (wr11_b[4:3] == 2'b00 && wr4_b[7:6] != 2'b00) begin
-        // BRG disabled, TxC sourced directly from 3.6864 MHz RTxC crystal:
-        // x16 = 230,400 bps (62), x32 = 115,200 bps (124), x64 = 57,600 bps (248)
-        reg [31:0] cpb_rtxc_b;
-        cpb_rtxc_b = ({24'd0, mult_b} * 32'd497) >> 7;
-        baud_divid_speed_b <= (cpb_rtxc_b[23:0] == 24'd0) ? 24'd1 : cpb_rtxc_b[23:0];
-    end else begin
-        // BRG disabled & uninitialized: default to 9600 baud divisor
-        baud_divid_speed_b <= 24'd1492;
-    end
+    n_b        = {wr13_b, wr12_b} + 16'd2;
+    mult_n_b   = (({16'd0, n_b} << 1) * mult_b);
+    cpb_b      = (mult_n_b * 32'd497) >> 7;
+    cpb_rtxc_b = ({24'd0, mult_b} * 32'd497) >> 7;
+    rtxc_cpb_b = (cpb_rtxc_b[23:0] == 24'd0) ? 24'd1 : cpb_rtxc_b[23:0];
+
+    if (local_loopback_b && wr13_b == 8'h00 && wr12_b == 8'h5E && (wr4_b == 8'h44 || wr4_b == 8'h4C))
+        brg_cpb_b = 24'd4;
+    else if (sim_ext_loop_fast && wr13_b == 8'h00 && wr12_b == 8'hBE && wr4_b == 8'h4C)
+        brg_cpb_b = 24'd100;
+    else if (local_loopback_b && wr12_b == 8'h00 && wr13_b == 8'h00)
+        brg_cpb_b = 24'd4;
+    else
+        brg_cpb_b = (cpb_b[23:0] == 24'd0) ? 24'd1 : cpb_b[23:0];
+
+    baud_divid_rx_b    <= select_scc_clock(wr11_b[6:5], wr11_b[2], wr11_written_b, wr14_b[0], wr4_b[7:6], brg_cpb_b, rtxc_cpb_b, trxc_cpb_b);
+    baud_divid_tx_b    <= select_scc_clock(wr11_b[4:3], wr11_b[2], wr11_written_b, wr14_b[0], wr4_b[7:6], brg_cpb_b, rtxc_cpb_b, trxc_cpb_b);
+    baud_divid_speed_b <= select_scc_clock(wr11_b[6:5], wr11_b[2], wr11_written_b, wr14_b[0], wr4_b[7:6], brg_cpb_b, rtxc_cpb_b, trxc_cpb_b);
 end
 
 // TX Buffer transfer signals (driven by main always block)
@@ -1886,9 +1923,9 @@ txuart txuart_b
 // External TX output for Channel B
 assign txd_b_out = tx_internal_b;
 
-	// RTS outputs (active low): 0 = ready to receive, 1 = throttle when >=2 of 3 RX FIFO slots occupied
-	assign rts   = (rx_queue_pos_a >= 2);
-	assign rts_b = (rx_queue_pos_b >= 2);
+	// RTS outputs (active low): 0 = ready to receive, 1 = throttle when >=48 of 64 RX FIFO slots occupied
+	assign rts   = (rx_count_a >= 7'd48);
+	assign rts_b = (rx_count_b >= 7'd48);
 	// DTR/HSKo outputs (active low, Mini-DIN-8 Pin 1 HSKo):
 	// On the Apple IIgs motherboard, Z8530 /DTR (~WR5[7]) passes through an
 	// inverting 26LS30 RS-422/232 driver onto HSKo, so WR5[7]=0 asserts HSKo

@@ -703,6 +703,47 @@ int main(int argc, char** argv) {
     h.tick(16 * 110000);
     CHECK((int16_t)h.dut.sound_out_l == 0, "Steady speaker=0 failed to decay to 0 DC: %d", (int16_t)h.dut.sound_out_l);
 
+    // -------------------------------------------------------------------------
+    // Test 10: Phase 4 ES5503 $E3-$FF Unmapped Guard & SoundGLU 14-Tick Back-to-Back $C03D Queue
+    // -------------------------------------------------------------------------
+    h.reset();
+    // (a) Unmapped $E3-$FF reads return 0xFF and writes to $E5/$E9/$FD do NOT touch $E1 or clear $E0 OIR!
+    h.doc_write(0xE1, 3 << 1); // $E1 = 4 oscs -> reads back 0xC7 ({11, 00011, 1})
+    h.doc_write(0xE5, 31 << 1);
+    h.doc_write(0xFD, 15 << 1);
+    CHECK(h.doc_read(0xE1) == 0xC7, "Unmapped $E5/$FD write corrupted $E1 (%02X, exp C7)!", h.doc_read(0xE1));
+    CHECK(h.doc_read(0xE2) == 0x80, "$E2 ADC register expected 0x80, got %02X", h.doc_read(0xE2));
+    for (uint16_t r = 0xE3; r <= 0xFF; r++) {
+        CHECK(h.doc_read(uint8_t(r)) == 0xFF, "Unmapped DOC reg $%02X expected 0xFF, got %02X", r, h.doc_read(uint8_t(r)));
+    }
+    // Trigger Osc 0 one-shot wrap IRQ, verify reading $E4/$E8/$EC does NOT clear standing $E0 OIR!
+    for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0x80);
+    h.doc_write(0x00, 0x00); h.doc_write(0x20, 0x80); h.doc_write(0x80, 0x01); h.doc_write(0xC0, 0x00);
+    h.doc_write(0xA0, 0x0A); // one-shot (mode=1) + IE=1 -> wraps once, halts, latches OIR
+    h.tick(16 * 24);
+    CHECK(h.dut.irq == 1, "Expected Osc 0 IRQ before $E4 probe");
+    (void)h.doc_read(0xE4);
+    (void)h.doc_read(0xEC);
+    CHECK(h.dut.irq == 1, "Reading unmapped $E4/$EC falsely cleared standing $E0 OIR IRQ!");
+    uint8_t oir_e0 = h.doc_read(0xE0);
+    CHECK((oir_e0 & 0x80) == 0x00 && h.dut.irq == 0, "Reading real $E0 failed to report/clear OIR (%02X irq=%d)", oir_e0, h.dut.irq);
+
+    // (b) SoundGLU 14-tick back-to-back $C03D auto-increment writes across all 16 osc_en phases!
+    for (int phase = 0; phase < 16; phase++) {
+        h.wait_glu_idle();
+        h.tick(phase);
+        h.glu_write(0, 0x20); // DOC reg mode, auto-increment = 1!
+        h.glu_write(2, 0x40); // Start at Osc 0 volume ($40)
+        h.glu_write(3, 0x00);
+        // Back-to-back 14-tick 1MHz writes (e.g. E=1 RMW dummy+final write or tight MVN/STA sequence!)
+        h.glu_write(1, uint8_t(0x11 + phase), 14);
+        h.glu_write(1, uint8_t(0x55 + phase), 14);
+        h.tick(40);
+        CHECK(h.doc_read(0x40) == uint8_t(0x11 + phase) && h.doc_read(0x41) == uint8_t(0x55 + phase),
+              "14-tick back-to-back $C03D write clobbered at phase %d: [$40]=%02X [$41]=%02X",
+              phase, h.doc_read(0x40), h.doc_read(0x41));
+    }
+
     if (g_failures == 0) {
         std::printf("audio_tb: ALL TESTS PASSED (0 failures)\n");
         return 0;

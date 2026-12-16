@@ -5,6 +5,7 @@ module prtc(
   input        CLK_14M,
   input        cen,
   input        reset,
+  input        cold_reset,
   input        addr,          // 0 = $C033 (CLOCKDATA), 1 = $C034 (CLOCKCTL)
   input [32:0] timestamp,
   input  [7:0] din,
@@ -89,21 +90,25 @@ end
 
 reg [31:0] timestamp_prev;
 reg        clock_initialized;
+reg        pwr_init_done = 1'b0;
 
 always @(posedge CLK_14M) begin
   if (reset) begin
-    clock_data        <= 32'd0;
-    clock_initialized <= 1'b0;
+    if (!pwr_init_done || cold_reset) begin
+      pwr_init_done     <= 1'b1;
+      clock_data        <= 32'd0;
+      clock_initialized <= 1'b0;
+      write_protect     <= 1'b0;
+      clock_counter     <= 25'd0;
+      clock_counter2    <= 25'd0;
+      timestamp_prev    <= 32'd0;
+    end
     c033              <= 8'd0;
     c034              <= 8'd0;
     state             <= IDLE;
     cmd_rw            <= 1'b0;
     internal_is_wp    <= 1'b0;
-    write_protect     <= 1'b0;
     clk_reg1          <= 8'd0;
-    clock_counter     <= 25'd0;
-    clock_counter2    <= 25'd0;
-    timestamp_prev    <= 32'd0;
     onesecond_irq     <= 1'b0;
     qtrsecond_irq     <= 1'b0;
   end else begin

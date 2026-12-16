@@ -119,6 +119,11 @@ struct Harness {
         dut.cts_force_high = 0;
         dut.io_sel = 0;
         dut.rom_sel = 0;
+        dut.c8_sel = 0;
+        dut.addr11 = 0;
+        dut.pm_enable = 0;
+        dut.pm_ph0_en = 0;
+        dut.pm_dev_sel = 0;
         dut.addr = 0;
         dut.we = 0;
         dut.din = 0;
@@ -296,9 +301,9 @@ int main(int argc, char** argv) {
     h.run_clocks(2000);
     printf("PASS 2: 6551 ACIA registers, TX/RX IRQs, ProTERM 2-read ISR semantics, and 7E1/8O1 parity\n");
 
-    // 3. Test SSC 57.6K Turbo (both 4'hF and 4'h0 -> 57,600) & Standard 115.2K (4'h0 -> 115,200)
+    // 3. Test SSC 57.6K Turbo (4'hF 19.2K -> 57,600 3x Turbo) & 115.2K (4'h0 -> always 115,200)
     h.dut.turbo_57k6 = 1;
-    h.io_write(0xAB, 0x10); // ProTERM 3.1 57,600 index writes 4'h0!
+    h.io_write(0xAB, 0x1F); // 4'hF (19,200) -> 57,600 bps in 3x Turbo SSC mode!
     h.run_clocks(2000);
     h.hps.take_str();
     h.ssc_puts("ATDTsanctumbbs.com*6502\r");
@@ -376,9 +381,10 @@ int main(int argc, char** argv) {
     CHECK(saw_hps_dtr_drop && (h.io_read(0xA9) & 0x08) == 0,
           "BBS &D2 DTR=0 busy-out must reject incoming RING without waking DTE!");
 
-    // Now BBS raises DTR ($C0AA = $09) and switches to Standard SSC 115,200 bps (turbo_57k6=0, $C0AB=$10)!
-    h.dut.turbo_57k6 = 0;
-    h.io_write(0xAB, 0x10); // 4'h0 -> 115,200 bps!
+    // Now BBS raises DTR ($C0AA = $09) and switches to SSC 115,200 bps ($C0AB=$10) EVEN WITH turbo_57k6=1!
+    h.dut.turbo_57k6 = 1;
+    h.io_write(0xAB, 0x10); // 4'h0 -> MUST stay 115,200 bps (div=124) even when turbo_57k6=1!
+    CHECK(h.dut.ssc_baud_div_out == 124, "SSC 4'h0 with turbo_57k6=1 must stay 124 (115.2K)!");
     h.io_write(0xAA, 0x09); // DTR=1, RTS=10!
     h.run_clocks(4000);
 
@@ -391,8 +397,72 @@ int main(int argc, char** argv) {
     std::string ans_str = h.ssc_drain_rx(80000);
     CHECK(ans_str == "\r\nCONNECT 115200/ARQ\r\nWelcome to 115.2K Apple IIgs BBS!",
           ("Expected CONNECT 115200/ARQ + banner on ATA, got: " + ans_str).c_str());
-    printf("PASS 5: BBS &D2 DTR line busy-out & Standard SSC 115,200 bps incoming call answer\n");
+    printf("PASS 5: BBS &D2 DTR line busy-out & SSC 115,200 bps (even with turbo_57k6=1!) incoming call answer\n");
 
-    printf("\nALL 5 SUPER SERIAL CARD + USR HST VIRTUAL MODEM INTEGRATION TESTS PASSED!\n");
+    // 6. Phase 5: SSC 2 KB $C800-$CFFF Ctrl-A Firmware M10K ROM + Passport 6840/6850 MIDI Card!
+    // (a) Verify $C250 jumps to $C800 (4C 00 C8) and $C800 M10K firmware reads 0x48 (PHA), $C984 INIT_HOLES reads 0xAD (LDA $C0A1)
+    CHECK(h.rom_read(0x50) == 0x4C && h.rom_read(0x51) == 0x00 && h.rom_read(0x52) == 0xC8,
+          "SSC $C250 BASIC_OUT expected JMP $C800 (4C 00 C8)");
+    auto c8_read = [&](uint16_t off) -> uint8_t {
+        h.dut.c8_sel = 1;
+        h.dut.addr11 = off & 0x7FF;
+        h.tick();
+        uint8_t v = h.dut.dout;
+        h.dut.c8_sel = 0;
+        return v;
+    };
+    CHECK(c8_read(0x000) == 0x48 && c8_read(0x184) == 0xAD,
+          "SSC $C800/$C984 M10K firmware mismatch!");
+
+    // (b) Passport 6840 PTM + 6850 ACIA 31,250 bps MIDI Card test
+    h.dut.pm_enable = 1;
+    h.run_clocks(8000); // power-on idle line sync (>16 MIDI bit times)
+    auto pm_wr = [&](uint8_t reg, uint8_t val) {
+        h.dut.pm_dev_sel = 1; h.dut.addr = reg; h.dut.din = val; h.dut.we = 1; h.dut.cycle_end = 1;
+        h.tick();
+        h.dut.pm_dev_sel = 0; h.dut.we = 0; h.dut.cycle_end = 0;
+    };
+    auto pm_rd = [&](uint8_t reg) -> uint8_t {
+        h.dut.pm_dev_sel = 1; h.dut.addr = reg; h.dut.we = 0; h.dut.cycle_end = 1;
+        h.dut.eval();
+        uint8_t v = h.dut.pm_dout;
+        h.tick();
+        h.dut.pm_dev_sel = 0; h.dut.cycle_end = 0;
+        return v;
+    };
+    // PTM Timer 1: load latch = 0x0004 (5 PH0 ticks), enable IRQ (CR1 = $42, CR2 = $01 -> CR1 selected)
+    pm_wr(0x01, 0x01); // CR2[0]=1 -> addr 0 writes CR1
+    pm_wr(0x00, 0x43); // CR1: preset=1, IE=1, internal PH0
+    pm_wr(0x02, 0x00); // MSB latch = 0x00
+    pm_wr(0x03, 0x04); // T1 LSB latch = 0x04 -> cnt[0] = 4
+    pm_wr(0x00, 0x42); // Release preset -> T1 counts 4->3->2->1->0->underflow on 5th ph0_en!
+    for (int p = 0; p < 5; p++) {
+        CHECK(h.dut.pm_irq == 0, "PTM T1 fired early");
+        h.dut.pm_ph0_en = 1; h.tick(); h.dut.pm_ph0_en = 0; h.tick();
+    }
+    CHECK(h.dut.pm_irq == 1 && (pm_rd(0x01) & 0x81) == 0x81, "PTM T1 failed to assert IRQ & SR=$81");
+    (void)pm_rd(0x02); // Reading T1 MSB after SR read MUST clear T1 IRQ!
+    CHECK(h.dut.pm_irq == 0 && (pm_rd(0x01) & 0x81) == 0x00, "PTM SR + T1 MSB read failed to clear IRQ");
+    pm_wr(0x00, 0x01); // Hold PTM in preset
+
+    // MC6850 ACIA ($C0n8/$C0n9): master reset ($03), then 8N1 ÷16 31,250 bps + RX IRQ ($95)!
+    pm_wr(0x08, 0x03);
+    pm_wr(0x08, 0x95); // CR[7]=1 (RX IRQ), CR[4:2]=101 (8N1), CR[1:0]=01 (÷16 = 31,250 bps)
+    const uint8_t note_on[3] = { 0x90, 0x3C, 0x7F };
+    for (int i = 0; i < 3; i++) {
+        while ((pm_rd(0x08) & 0x02) == 0) h.tick(); // wait TDRE
+        pm_wr(0x09, note_on[i]);
+        h.run_clocks(5200);
+    }
+    CHECK(h.dut.pm_irq == 1 && (pm_rd(0x08) & 0x81) == 0x81, "Passport 6850 RX IRQ failed on MIDI Note-On");
+    CHECK(pm_rd(0x09) == 0x90, "Passport MIDI byte 0 mismatch");
+    h.tick(); h.tick();
+    CHECK(pm_rd(0x09) == 0x3C, "Passport MIDI byte 1 mismatch");
+    h.tick(); h.tick();
+    CHECK(pm_rd(0x09) == 0x7F, "Passport MIDI byte 2 mismatch");
+    CHECK(h.dut.pm_irq == 0, "Passport 6850 RX IRQ should clear after draining 3-byte Note-On");
+    printf("PASS 6: SSC 2KB $C800 Ctrl-A M10K ROM + Passport 6840 PTM & 6850 31,250 bps MIDI Card\n");
+
+    printf("\nALL 6 SUPER SERIAL CARD, PASSPORT MIDI & USR HST MODEM TESTS PASSED!\n");
     return 0;
 }

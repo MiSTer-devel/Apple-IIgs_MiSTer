@@ -1,6 +1,7 @@
 module cpu_clk_top (
     input  wire        clk,
     input  wire        reset,
+    input  wire        cpu_cold_rst,
     // CPU interface
     input  wire        cpu_ce,
     input  wire        cpu_rdy,
@@ -62,7 +63,8 @@ P65C816 cpu (
     .VDA(cpu_vda),
     .MLB(),
     .VPB(cpu_vpb),
-    .I_FLAG()
+    .I_FLAG(),
+    .COLD_RST(cpu_cold_rst)
 );
 
 clock_divider clkdiv (
@@ -77,6 +79,7 @@ clock_divider clkdiv (
     .valid(cd_valid),
     .is_rom_access(cd_rom),
     .rom_select(cd_rom_sel),
+    .pal_mode(1'b0),
     .fast_thresh(cd_fast_thresh),
     .dma_active(cd_dma),
     .slot_access(cd_slot),

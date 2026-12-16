@@ -49,7 +49,9 @@ module vgc_top (
     output wire        geo_vs_out,
     output wire        geo_hb_out,
     output wire        geo_vb_out,
-    output wire        geo_shr_frame
+    output wire        geo_shr_frame,
+    output wire [6:0]  hchar,
+    output wire        vblank
 );
 
     wire [10:0] vt_hpos;
@@ -62,6 +64,8 @@ module vgc_top (
 
     assign H = vt_hpos[9:0];
     assign V = vt_vpos[8:0];
+    assign hchar  = vt_hchar;
+    assign vblank = vb;
 
     video_timing vt (
         .clk_vid(clk_vid),

@@ -148,6 +148,7 @@ V_SRC = \
 	$(RTL)/scc_iigs_wrapper.v \
 	$(RTL)/hayes_modem.sv \
 	$(RTL)/super_serial_card.sv \
+	$(RTL)/passport_midi.sv \
 	$(RTL)/mmu.sv \
 	$(RTL)/zipgs_regs.sv \
 	$(RTL)/twgs_regs.sv \
@@ -233,7 +234,7 @@ modemtest:
 
 # Standalone Slot 2 Super Serial Card + USRobotics HST Virtual Modem integration test.
 ssctest:
-	$V -cc --exe --top-module ssc_modem_top --Mdir ./obj_dir_ssc -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/uart +incdir+../rtl -CFLAGS "-O2" rtl/ssc_modem_top.sv ../rtl/dpram.sv ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/super_serial_card.sv ../rtl/hayes_modem.sv ssc_modem_tb.cpp -o Vssc_modem_tb
+	$V -cc --exe --top-module ssc_modem_top --Mdir ./obj_dir_ssc -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/uart +incdir+../rtl -CFLAGS "-O2" rtl/ssc_modem_top.sv ../rtl/rom.v ../rtl/dpram.sv ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/super_serial_card.sv ../rtl/passport_midi.sv ../rtl/hayes_modem.sv ssc_modem_tb.cpp -o Vssc_modem_tb
 	(cd obj_dir_ssc; make -f Vssc_modem_top.mk)
 	./obj_dir_ssc/Vssc_modem_tb
 

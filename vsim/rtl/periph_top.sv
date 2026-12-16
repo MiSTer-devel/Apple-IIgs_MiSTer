@@ -109,6 +109,7 @@ module periph_top (
     input  wire        ext_flux_pulse,
     output wire        iwm_35_stable_side,
     output wire [7:0]  iwm_35_track_id,
+    output wire [8:0]  iwm_525_qtrack,
     output wire        flux525_transition_out,
 
     // --- Direct iwm_flux probe ports (for PLL & latch_hold_cnt unit tests) ---
@@ -157,6 +158,7 @@ module periph_top (
         .CLK_14M(clk),
         .cen(prtc_cen),
         .reset(reset),
+        .cold_reset(cold_reset),
         .addr(prtc_addr),
         .timestamp(prtc_timestamp),
         .din(prtc_din),
@@ -348,7 +350,7 @@ module periph_top (
         .WOZ_TRACK3_BIT_WE(woz35_bit_we),
         .WOZ_TRACK3_BIT_WR_ADDR(woz35_bit_wr_addr),
         .WOZ_TRACK1(),
-        .WOZ_TRACK1_QTRACK(),
+        .WOZ_TRACK1_QTRACK(iwm_525_qtrack),
         .WOZ_TRACK1_DATA_VALID(1'b1),
         .WOZ_TRACK1_BIT_ADDR(iwm_525_bit_addr),
         .WOZ_TRACK1_BIT_DATA(woz_bit_data),

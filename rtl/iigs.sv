@@ -284,6 +284,10 @@ module iigs
     input  [1:0]  phasor_mode,
     input         phasor_slot_sel,
     input  [1:0]  phasor_vol,
+    input  [7:0]  ram_banks,
+    input  [2:0]  midi_mode,
+    output        midi_tx,
+    input         midi_rx,
 
     // Sim-only: cross-wire SCC channel A<->B (TXD<->RXD) to emulate an
     // external serial loopback cable (for the diagnostic External Serial test).
@@ -351,6 +355,9 @@ module iigs
    logic       HIRES_MODE/*verilator public_flat*/;
    logic       ALTCHARSET/*verilator public_flat*/;
    logic       EIGHTYCOL/*verilator public_flat*/;
+   logic       AN0;
+   logic       AN1;
+   logic       AN2;
    logic       AN3/*verilator public_flat*/;
    logic [7:0] NEWVIDEO/*verilator public_flat*/;
   assign SHRG = NEWVIDEO[7];
@@ -534,7 +541,7 @@ module iigs
   // ADB addresses: $C000, $C010, $C024, $C025, $C026, $C027
   // NOTE: $C044/$C045 are Mega II MMDELTAX/Y (always $00 on IIgs), NOT KeyGLU/ADB!
   wire adb_read = io_valid & ~we & (
-    addr_bef[7:0] == 8'h00 |  // $C000 - Keyboard data
+    addr_bef[7:4] == 4'h0  |  // $C000-$C00F - Keyboard data readback (KeyGLU)
     addr_bef[7:0] == 8'h10 |  // $C010 - Keyboard strobe
     addr_bef[7:0] == 8'h24 |  // $C024 - Mouse data
     addr_bef[7:0] == 8'h25 |  // $C025 - Modifier keys
@@ -571,6 +578,7 @@ module iigs
     .we(we),
     .vpb_n(cpu_vpb),
     .rom_select(rom_select),
+    .ram_banks(ram_banks),
 
     .LCRAM2(LCRAM2),
     .RDROM(RDROM),
@@ -866,7 +874,7 @@ module iigs
             io_dout = prtc_dout;
           12'h035: io_dout = shadow;
           12'h036: io_dout = CYAREG;
-          12'h037: io_dout = 'h0; // from gsplus
+          12'h037: io_dout = DMAREG;
           12'h038, 12'h039, 12'h03a, 12'h03b:
             io_dout = scc_dout_reg;
           12'h03c, 12'h03d, 12'h03e, 12'h03f:
@@ -874,7 +882,7 @@ module iigs
           12'h041: io_dout = INTEN;
           12'h044, 12'h045: io_dout = 8'h00; // MMDELTAX/Y (read by AppleTalk)
           12'h046: io_dout = INTFLAG;
-          12'h047: io_dout = 8'h00;
+          // 12'h047 (CLRVBLINT) is a strobe with no data drivers; reads return mega2_float (default io_dout)
           12'h060: io_dout = {sw3_n, mega2_float[6:0]};
           12'h061: io_dout = {sw0,   mega2_float[6:0]};
           12'h062: io_dout = {sw1,   mega2_float[6:0]};
@@ -927,15 +935,12 @@ module iigs
         $display("RESET_TRACE: *** WARM RESET *** CYAREG=$%02X (preserving bit 6=%b)", {1'b1, CYAREG[6], 6'b000000}, CYAREG[6]);
 `endif
       end
-      shadow <= 8'b0000_1000;  // Original value: bit 3=1 (SHGR disabled), others=0 (enabled)
+      shadow <= 8'h00;  // Authentic FPI/CYA hardware reset: $00 (all video shadowing active)
       DMAREG <= 8'h00;
 `ifdef DEBUG_RESET
-      $display("SHADOW_REG_INIT: shadow=%08b (Original shadowing config)", 8'b0000_1000);
-      $display("  TXT1=%b HGR1=%b HGR2=%b SHGR=%b AUX=%b TXT2=%b LC=%b",
-               1'b1, 1'b1, 1'b1, 1'b0, 1'b0, 1'b1, 1'b1);
-      $display("  Text/HGR shadowing ACTIVE, Super HiRes shadowing DISABLED");
+      $display("SHADOW_REG_INIT: shadow=%08b (Authentic $00 hardware reset)", 8'h00);
 `endif
-      NEWVIDEO <= 8'h41;
+      NEWVIDEO <= 8'h01; // Authentic VGC reset: $01 (Bank Latch=1, SHR=0, Linearize=0)
       C02BVAL <= 8'h08;
 
       // FROM GSPLUS
@@ -962,6 +967,9 @@ module iigs
       EIGHTYCOL<=0;
       ALTCHARSET<=0;
       PAGE2<=0;
+      AN0<=0;
+      AN1<=0;
+      AN2<=0;
       AN3<=0;
       RDROM<=1;
       LCRAM2<=1;  // Fix: Should be 1 to match STATEREG initialization (bit 1 = LCRAM2)
@@ -1063,19 +1071,24 @@ module iigs
             end
             12'h010, 12'h011, 12'h012, 12'h013, 12'h014, 12'h015, 12'h016, 12'h017,
             12'h018, 12'h019, 12'h01a, 12'h01b, 12'h01c, 12'h01d, 12'h01e, 12'h01f: begin
-              // Writing ANY address in $C010-$C01F clears the keyboard strobe (IIgs HW Ref Table 6-4)
-              adb_addr <= 8'h10;
-              adb_strobe <= 1'b1;
-              adb_din <= dout;
-              adb_rw <= 1'b0;
+              // Writing ANY address in $C010-$C01F clears the keyboard strobe (IIgs HW Ref Table 6-4).
+              // Deassert on phi2 so back-to-back 16-bit writes produce distinct strobe edges.
+              if (!phi2) begin
+                adb_addr <= 8'h10;
+                adb_strobe <= 1'b1;
+                adb_din <= dout;
+                adb_rw <= 1'b0;
+              end
             end
             12'h025, 12'h026, 12'h027: begin
-              adb_addr <= addr[7:0];
-              adb_strobe <= 1'b1;
-              adb_din <= dout;
-              adb_rw <= 1'b0;
+              if (!phi2) begin
+                adb_addr <= addr[7:0];
+                adb_strobe <= 1'b1;
+                adb_din <= dout;
+                adb_rw <= 1'b0;
+              end
 `ifdef DEBUG_IO
-              $display("ADB WR %03h <= %02h", addr[11:0], dout);
+              if (phi2) $display("ADB WR %03h <= %02h", addr[11:0], dout);
 `endif
             end
             12'h021: if (phi2) MONOCOLOR <= dout[7];
@@ -1180,6 +1193,12 @@ module iigs
             12'h055: begin $display("**PAGE2 %x",1);PAGE2<=1'b1; end
             12'h056: begin $display("**LORES %x",0);HIRES_MODE<=1'b0; end // LORES - turn off hi-res
             12'h057: begin $display("**HIRES %x",1);HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
+            12'h058: if (phi2 && !zip_unlocked) AN0<=1'b0;
+            12'h059: if (phi2 && !zip_unlocked) AN0<=1'b1;
+            12'h05a: if (phi2 && !zip_unlocked) AN1<=1'b0;
+            12'h05b: if (phi2 && !zip_unlocked) AN1<=1'b1;
+            12'h05c: if (phi2 && !zip_unlocked) AN2<=1'b0;
+            12'h05d: if (phi2 && !zip_unlocked) AN2<=1'b1;
             12'h05e: begin if (!zip_unlocked) begin $display("**CLRAN3"); AN3<=1'b0; end end  // CLRAN3 (annunciator only while ZipGS locked)
             12'h05f: begin if (!zip_unlocked) begin $display("**SETAN3"); AN3<=1'b1; end end  // SETAN3 (annunciator only while ZipGS locked)
 `else
@@ -1191,6 +1210,12 @@ module iigs
             12'h055: if (phi2) begin PAGE2<=1'b1; end
             12'h056: if (phi2) begin HIRES_MODE<=1'b0; end // LORES - turn off hi-res
             12'h057: if (phi2) begin HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
+            12'h058: if (phi2 && !zip_unlocked) AN0<=1'b0;
+            12'h059: if (phi2 && !zip_unlocked) AN0<=1'b1;
+            12'h05a: if (phi2 && !zip_unlocked) AN1<=1'b0;
+            12'h05b: if (phi2 && !zip_unlocked) AN1<=1'b1;
+            12'h05c: if (phi2 && !zip_unlocked) AN2<=1'b0;
+            12'h05d: if (phi2 && !zip_unlocked) AN2<=1'b1;
             12'h05e: if (phi2) begin if (!zip_unlocked) AN3<=1'b0; end  // CLRAN3 (annunciator only while ZipGS locked)
             12'h05f: if (phi2) begin if (!zip_unlocked) AN3<=1'b1; end  // SETAN3 (annunciator only while ZipGS locked)
 `endif
@@ -1352,14 +1377,17 @@ module iigs
               end
 `endif
             end
-            12'h000, 12'h010, 12'h024, 12'h025,
-            12'h026, 12'h027: begin
+            12'h000, 12'h001, 12'h002, 12'h003, 12'h004, 12'h005, 12'h006, 12'h007,
+            12'h008, 12'h009, 12'h00a, 12'h00b, 12'h00c, 12'h00d, 12'h00e, 12'h00f,
+            12'h010, 12'h024, 12'h025, 12'h026, 12'h027: begin
               // ADB addresses - handled by ADB module
-              adb_addr <= addr[7:0];
-              adb_strobe <= 1'b1;
-              adb_rw <= 1'b1;
+              if (!phi2) begin
+                adb_addr <= addr[7:0];
+                adb_strobe <= 1'b1;
+                adb_rw <= 1'b1;
+              end
 `ifdef DEBUG_IO
-              $display("ADB RD %03h", addr[11:0]);
+              if (phi2) $display("ADB RD %03h", addr[11:0]);
 `endif
             end
             12'h070: begin
@@ -1446,6 +1474,12 @@ module iigs
             12'h055: begin $display("**PAGE2 %x",1);PAGE2<=1'b1; end
             12'h056: begin $display("**LORES %x",0);HIRES_MODE<=1'b0; end // LORES - turn off hi-res
             12'h057: begin $display("**HIRES %x",1);HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
+            12'h058: if (phi2 && !zip_unlocked) AN0<=1'b0;
+            12'h059: if (phi2 && !zip_unlocked) AN0<=1'b1;
+            12'h05a: if (phi2 && !zip_unlocked) AN1<=1'b0;
+            12'h05b: if (phi2 && !zip_unlocked) AN1<=1'b1;
+            12'h05c: if (phi2 && !zip_unlocked) AN2<=1'b0;
+            12'h05d: if (phi2 && !zip_unlocked) AN2<=1'b1;
             12'h05e: begin if (!zip_unlocked) begin $display("**CLRAN3"); AN3<=1'b0; end end  // CLRAN3 (annunciator only while ZipGS locked)
             12'h05f: begin if (!zip_unlocked) begin $display("**SETAN3"); AN3<=1'b1; end end  // SETAN3 (annunciator only while ZipGS locked)
 `else
@@ -1457,6 +1491,12 @@ module iigs
             12'h055: if (phi2) begin PAGE2<=1'b1; end
             12'h056: if (phi2) begin HIRES_MODE<=1'b0; end // LORES - turn off hi-res
             12'h057: if (phi2) begin HIRES_MODE<=1'b1; end // LORES - turn on hi-res
+            12'h058: if (phi2 && !zip_unlocked) AN0<=1'b0;
+            12'h059: if (phi2 && !zip_unlocked) AN0<=1'b1;
+            12'h05a: if (phi2 && !zip_unlocked) AN1<=1'b0;
+            12'h05b: if (phi2 && !zip_unlocked) AN1<=1'b1;
+            12'h05c: if (phi2 && !zip_unlocked) AN2<=1'b0;
+            12'h05d: if (phi2 && !zip_unlocked) AN2<=1'b1;
             12'h05e: if (phi2) begin if (!zip_unlocked) AN3<=1'b0; end  // CLRAN3 (annunciator only while ZipGS locked)
             12'h05f: if (phi2) begin if (!zip_unlocked) AN3<=1'b1; end  // SETAN3 (annunciator only while ZipGS locked)
 `endif
@@ -1676,7 +1716,8 @@ module iigs
     //reg [7:0] INTEN; //41    [0][0][0][1/4 sec][VBL][switch][move][mouse]
     //reg [7:0] INTFLAG; // 46 (47 clear)  AJS [mouse now][mouse last][an3][1/4sec][vbl][switch][move][system irq]
     VGCINT[4]<=1'b0; // EXT INT ALWAYS 0 in IIGS
-    if (scanline_irq) begin
+    scanline_irq_d <= scanline_irq;
+    if (scanline_irq && !scanline_irq_d) begin
       // always set the status bit
       VGCINT[5] <= 1'b1;
 `ifdef DEBUG_VERBOSE
@@ -1789,16 +1830,14 @@ always @(*)
 begin
    device_select=8'h0;
    io_select=8'h0;
-   if (~hdd_dma && valid && (bank == 8'h0 || bank == 8'h1 || bank == 8'he0 || bank == 8'he1) && addr >= 'hc090 && addr < 'hc100 && ~is_internal_io && ~inhibit_cxxx)
+   if (~hdd_dma && valid && EXTERNAL_IO && ~inhibit_cxxx)
    begin
-//	   $display("device_select addr[10:8] %x %x ISINTERNAL? ",addr[6:4],din);
           device_select[addr[6:4]]=1'b1;
-  end
-   if (~hdd_dma && valid && (bank == 8'h0 || bank == 8'h1 || bank == 8'he0 || bank == 8'he1) && addr >= 'hc100 && addr < 'hc800 && ~is_internal && ~CXROM && ~inhibit_cxxx)
+   end
+   if (~hdd_dma && valid && slot_ce && ~CXROM)
    begin
-//	   $display("io_select addr[10:8] %x din %x HDD_DO %x fastclk %x addr %x RD %x",addr[10:8],din,HDD_DO,fast_clk,addr,we);
           io_select[addr[10:8]]=1'b1;
-  end
+   end
 end
 
 // Mega II Aux DRAM ($E1:2000-$9FFF) SHR linearize mux (NEWVIDEO[7:6]):
@@ -1917,6 +1956,7 @@ end
 `endif
 // vbl_irq now handled internally in interrupt logic
   wire scanline_irq;
+  reg  scanline_irq_d = 1'b0;
   wire vgc_vbl_irq_pulse;
 
 
@@ -1958,16 +1998,24 @@ vgc vgc(
 // bus, so the read returns the Mega II floating-bus byte (physical captures
 // show varying video/bus data here).
 wire c8_slot_bank = ((bank_bef == 8'h00 || bank_bef == 8'h01) && !shadow[6]) ||
-                    bank_bef == 8'he0 || bank_bef == 8'he1;
-wire c800_float = ~we && c8_slot_bank && addr_bef >= 16'hc800 && addr_bef <= 16'hcfff && ~mmu_rom_ce;
+                    bank_bef == 8'he0 || bank_bef == 8'he1 ||
+                    (CYAREG[4] && !shadow[6] &&
+                     ((bank_bef >= 8'h02 && bank_bef < 8'he0) ||
+                      (bank_bef >= 8'he2 && bank_bef < 8'hf0)));
+reg ssc_c8_en = 1'b0;
+wire ssc_c8_sel = ssc_enable & ssc_c8_en & c8_slot_bank & ~INTCXROM & ~INTC8ROM &
+                  (addr_bef >= 16'hc800) & (addr_bef <= 16'hcffe);
+wire c800_float = ~we && c8_slot_bank && addr_bef >= 16'hc800 && addr_bef <= 16'hcfff && ~mmu_rom_ce && ~ssc_c8_sel;
 wire [7:0] mega2_float = !m2_bus_driven ? cpu_last_bus :
                          (NEWVIDEO[7] && shr_pix_win) ? shr_bus_byte : video_data;
 
-// Floating bus: reads from non-existent RAM banks return the bank number.
-// On ROM 01, banks FC/FD are unpopulated and read the same way (physical capture).
-wire [7:0] floating_bus = ((bank_bef >= RAMSIZE && bank_bef < 8'hE0) ||
-                           (bank_bef >= 8'hE2 && bank_bef <= 8'hFB) ||
-                           (rom_select && (bank_bef == 8'hFC || bank_bef == 8'hFD))) ? bank_bef : 8'h80;
+// Floating bus: reads from non-existent RAM banks return the bank number;
+// on ROM 03 (CYA), empty ROM expansion space $F0-$FB has bus pull-ups ($FF),
+// whereas on ROM 01 (FPI), unpopulated $F0-$FD floats the bank number.
+wire [7:0] floating_bus = ((bank_bef >= ram_banks && bank_bef < 8'hE0) ||
+                           (bank_bef >= 8'hE2 && bank_bef <= 8'hEF) ||
+                           (rom_select && (bank_bef >= 8'hF0 && bank_bef <= 8'hFD))) ? bank_bef :
+                          (!rom_select && (bank_bef >= 8'hF0 && bank_bef <= 8'hFB)) ? 8'hFF : 8'h80;
 
 wire [7:0]  phasor_dout;
 wire        phasor_dout_oe;
@@ -1975,9 +2023,13 @@ wire        phasor_irq;
 wire signed [15:0] phasor_audio_l;
 wire signed [15:0] phasor_audio_r;
 
+wire [7:0]  passport_dout;
+wire        passport_sel;
+wire        passport_irq;
+
 wire [7:0] din =
   (io_select[7] == 1'b1 | device_select[7] == 1'b1 | (hdd_dma & hdd_dma_we)) ? HDD_DO :
-  (ssc_enable & io_select[2]) ? ssc_card_dout :
+  (ssc_enable & (io_select[2] | ssc_c8_sel)) ? ssc_card_dout :
   phasor_dout_oe ? phasor_dout :
   EXTERNAL_IO ? mega2_float :
   (fastram_ce | rom_ce) ?  top_din :
@@ -1989,8 +2041,9 @@ wire [7:0] din =
   wire [7:0] HDD_DO;
 
   // CPU data input mux: prioritize slot card I/O overlays, ADB, IWM, then general I/O
-  wire [7:0] cpu_din = uth_sel    ? uth_dout :
-                       ssc_io_sel ? ssc_card_dout :
+  wire [7:0] cpu_din = uth_sel      ? uth_dout :
+                       passport_sel ? passport_dout :
+                       ssc_io_sel   ? ssc_card_dout :
                        IO ? ((adb_read ? adb_dout : (iwm_strobe ? iwm_dout : io_dout)))
                           : (twgs_sel ? twgs_dout : din);   // TWGS bank $BC overlay (off -> din)
 
@@ -2013,13 +2066,19 @@ wire [7:0] din =
   always @(posedge CLK_14M) if (phi2 && valid) cpu_last_bus <= we ? dout : cpu_din;
 
   always @(posedge CLK_14M) begin
-    if (reset)
-      INTC8ROM <= 1'b0;
-    else if (phi2 && valid && ~hdd_dma && c8_slot_bank) begin
-      if (addr_bef == 16'hcfff)
-        INTC8ROM <= 1'b0;
-      else if (addr_bef[15:8] == 8'hc3 && (INTCXROM || ~SLOTC3ROM))
-        INTC8ROM <= 1'b1;
+    if (reset) begin
+      INTC8ROM  <= 1'b0;
+      ssc_c8_en <= 1'b0;
+    end else if (phi2 && valid && ~hdd_dma && c8_slot_bank) begin
+      if (addr_bef == 16'hcfff) begin
+        INTC8ROM  <= 1'b0;
+        ssc_c8_en <= 1'b0;
+      end else begin
+        if (addr_bef[15:8] == 8'hc3 && (INTCXROM || ~SLOTC3ROM))
+          INTC8ROM <= 1'b1;
+        if (ssc_enable && io_select[2])
+          ssc_c8_en <= 1'b1;
+      end
     end
   end
 
@@ -2162,7 +2221,9 @@ wire ready_out;
 `endif
 
   wire snd_busy;
-  wire snd_busy_stall = accel_active & snd_busy & io_valid & (addr_bef[11:2] == 10'h00F);
+  // Stall accelerated CPU only on $C03D data accesses while SoundGLU is busy so
+  // accelerated $C03C status reads still observe live DOC_BUSY ($C03C[7])!
+  wire snd_busy_stall = accel_active & snd_busy & io_valid & (addr_bef[11:0] == 12'h03D);
 
   P65C816 cpu(
               .CLK(CLK_14M),
@@ -2181,7 +2242,8 @@ wire ready_out;
               .VDA(cpu_vda),
               .MLB(cpu_mlb),
               .VPB(cpu_vpb),
-              .I_FLAG(cpu_i_flag)
+              .I_FLAG(cpu_i_flag),
+              .COLD_RST(cold_reset)
               );
   wire cpu_i_flag;
 
@@ -2194,7 +2256,7 @@ wire ready_out;
   //   - $C046 bit 5 = AN3; bit 0 = INTFLAG_IRQASSERTED (live composite cpu_irq).
   reg [15:0] irq_pending = 16'd0;
   reg        vbl_irq_pulse_d = 1'b0;
-  reg        qtrsecond_irq_d = 1'b0;
+  reg  [3:0] mega2_qsec_vbl_cnt = 4'd0;
 `ifdef DEBUG_VERBOSE
   reg        irq3_prev = 1'b0;
   reg [15:0] frame_count = 16'd0;
@@ -2207,9 +2269,9 @@ wire ready_out;
 
   always @(posedge CLK_14M) begin
     if (reset) begin
-      irq_pending     <= 16'h0000;
-      vbl_irq_pulse_d <= 1'b0;
-      qtrsecond_irq_d <= 1'b0;
+      irq_pending        <= 16'h0000;
+      vbl_irq_pulse_d    <= 1'b0;
+      mega2_qsec_vbl_cnt <= 4'd0;
 `ifdef DEBUG_VERBOSE
       frame_count         <= 16'h0000;
       vgc_vbl_irq_pulse_d <= 1'b0;
@@ -2220,7 +2282,6 @@ wire ready_out;
 `endif
     end else begin
       vbl_irq_pulse_d <= vgc_vbl_irq_pulse;
-      qtrsecond_irq_d <= qtrsecond_irq;
 
 `ifdef DEBUG_VERBOSE
       vgc_vbl_irq_pulse_d <= vgc_vbl_irq_pulse;
@@ -2234,13 +2295,14 @@ wire ready_out;
         irq_pending[4] <= 1'b0;
       end
 
-      // Mega II VBL status flag (bit 3): set unconditionally on H_M2_WRAP VBL edge
-      if (vgc_vbl_irq_pulse && !vbl_irq_pulse_d)
-        irq_pending[3] <= 1'b1;
-
-      // Mega II Quarter-Second status flag (bit 4): set unconditionally on QSEC edge
-      if (qtrsecond_irq && !qtrsecond_irq_d)
-        irq_pending[4] <= 1'b1;
+      // Mega II VBL status flag (bit 3) and VBL/16 Quarter-Second status flag (bit 4):
+      // Phase-locked to the Mega II H_M2_WRAP VBL rising edge (scales automatically in 50Hz PAL).
+      if (vgc_vbl_irq_pulse && !vbl_irq_pulse_d) begin
+        irq_pending[3]     <= 1'b1;
+        mega2_qsec_vbl_cnt <= mega2_qsec_vbl_cnt + 4'd1;
+        if (mega2_qsec_vbl_cnt == 4'd15)
+          irq_pending[4]   <= 1'b1;
+      end
 
 `ifdef DEBUG_VERBOSE
       if (irq_pending[3] != irq3_prev) begin
@@ -2260,6 +2322,7 @@ wire ready_out;
                    snd_irq                     |  // Ensoniq ES5503 DOC
                    adb_irq                     |  // KeyGLU / ADB
                    ssc_card_irq                |  // Slot 2 Super Serial Card 6551 ACIA
+                   passport_irq                |  // Slot 2/4 Passport 6840/6850 MIDI Card /IRQ
                    phasor_irq;                    // Slot 4/5 Phasor / Mockingboard / Echo+ /IRQ
 
   always @(*) begin
@@ -2352,6 +2415,7 @@ wire ready_out;
             .cen(phi2 & ~hdd_dma & ~mem_stall & ~uth_stall & ~snd_busy_stall),
             .timestamp(timestamp),
             .reset(reset),
+            .cold_reset(cold_reset),
             .addr(~addr_bef[0]),
             .din(dout),
             .dout(prtc_dout),
@@ -2471,14 +2535,10 @@ wire ready_out;
   );
   // Internal wires not used with flux-based IWM
 
-    // Uthernet II in slot uth_slot: $C0n4-$C0n7 (n = 8 + slot). Slots 3 and 4
-    // answer even when the Control Panel has them on the internal firmware
-    // (the internal 80-column and mouse firmware use no slot I/O), as the
-    // Uthernet II manual describes; other slots need "Your Card".
-    wire uth_sel = (uth_slot != 3'd0) & valid & ~hdd_dma & ~inhibit_cxxx &
-                   (bank == 8'h00 || bank == 8'h01 || bank == 8'he0 || bank == 8'he1) &
-                   (addr[15:4] == {8'hC0, 1'b1, uth_slot}) & (addr[3:2] == 2'b01) &
-                   (SLTROMSEL[uth_slot] | uth_slot == 3'd3 | uth_slot == 3'd4);
+    // Uthernet II in slot uth_slot: $C0n0-$C0nF (A[3:2] ignored on hardware,
+    // mirroring the 4 indirect W5100 registers across all 16 slot I/O bytes).
+    wire uth_sel = (uth_slot != 3'd0) & valid & ~hdd_dma & (IO | EXTERNAL_IO) &
+                   (addr_bef[7:4] == {1'b1, uth_slot});
     wire [7:0] uth_dout;
     wire       uth_stall;
 
@@ -2581,7 +2641,7 @@ wire ready_out;
   wire       phasor_en      = (phasor_mode != 2'd0);
   wire       phasor_io_sel  = phasor_en & ~hdd_dma & (valid | slow) &
                               slot_ce & (addr_bef[10:8] == phasor_slot);
-  wire       phasor_dev_sel = phasor_en & ~uth_sel &
+  wire       phasor_dev_sel = phasor_en & ~uth_sel & ~passport_sel &
                               (device_select[phasor_slot] |
                                (IO & valid & ~hdd_dma &
                                 (addr_bef[7:4] == {1'b1, phasor_slot}) &
@@ -2659,7 +2719,41 @@ wire ready_out;
   // Pascal 1.1 / BASIC PR#2 ROM at $C200-$C2FF when SLTROMSEL[2]=1 & ~INTCXROM).
   // $C0A0-$C0AF answers whenever ssc_enable=1 (even if Control Panel Slot 2 is still on
   // Modem Port, just like Uthernet II in Slots 3/4), so 8-bit & IIgs SSC drivers work immediately.
-  wire        ssc_io_sel  = ssc_enable & (IO | EXTERNAL_IO) & valid & ~hdd_dma & (addr_bef[7:4] == 4'hA);
+  // MIDI mode decode (status[58:56]):
+  //   0 = Off
+  //   1 = Apple MIDI (Modem Port / Slot 2 / Z8530 Ch B 1.0MHz TRxC)
+  //   2 = Apple MIDI (Printer Port / Slot 1 / Z8530 Ch A 1.0MHz TRxC)
+  //   3 = Passport 6850/6840 MIDI Card (Slot 2, $C0A0-$C0AF)
+  //   4 = Passport 6850/6840 MIDI Card (Slot 4, $C0C0-$C0CF)
+  wire       apple_midi_b    = (midi_mode == 3'd1);
+  wire       apple_midi_a    = (midi_mode == 3'd2);
+  wire       passport_en     = (midi_mode == 3'd3) || (midi_mode == 3'd4);
+  wire [2:0] passport_slot   = (midi_mode == 3'd4) ? 3'd4 : 3'd2;
+  assign     passport_sel    = passport_en & ~uth_sel & (IO | EXTERNAL_IO) & valid & ~hdd_dma &
+                               (addr_bef[7:4] == {1'b1, passport_slot});
+  wire       passport_txd;
+
+  passport_midi passport_midi_inst (
+      .clk     (CLK_14M),
+      .reset   (reset),
+      .enable  (passport_en),
+      .ph0_en  (ph0_en),
+      .bus_ce  (phi2 & ~hdd_dma & ~mem_stall & ~uth_stall & ~snd_busy_stall),
+      .dev_sel (passport_sel),
+      .addr    (addr_bef[3:0]),
+      .we      (we),
+      .din     (dout),
+      .dout    (passport_dout),
+      .irq     (passport_irq),
+      .midi_tx (passport_txd),
+      .midi_rx (passport_en ? midi_rx : 1'b1)
+  );
+
+  assign midi_tx = apple_midi_b ? scc_txd_b :
+                   apple_midi_a ? scc_txd_a :
+                   passport_en  ? passport_txd : 1'b1;
+
+  wire        ssc_io_sel  = ssc_enable & ~uth_sel & ~passport_sel & (IO | EXTERNAL_IO) & valid & ~hdd_dma & (addr_bef[7:4] == 4'hA);
   wire        ssc_rom_sel = ssc_enable & io_select[2];
   wire [7:0]  ssc_card_dout;
   wire        ssc_card_irq;
@@ -2737,6 +2831,8 @@ wire ready_out;
       .turbo_57k6 (ssc_turbo),
       .io_sel     (ssc_io_sel),
       .rom_sel    (ssc_rom_sel),
+      .c8_sel     (ssc_c8_sel),
+      .addr11     (addr_bef[10:0]),
       .addr       (addr_bef[7:0]),
       .we         (we),
       .din        (dout),
@@ -2773,18 +2869,18 @@ wire ready_out;
             .irq_n(scc_irq_n),
             // Channel A = Printer port (Slot 1)
             .txd_a(scc_txd_a),
-            .rxd_a(serial_loopback ? scc_txd_b : (z8530_ch_a_active ? act_rxd_in   : 1'b1)),
+            .rxd_a(serial_loopback ? scc_txd_b : (apple_midi_a ? midi_rx : (z8530_ch_a_active ? act_rxd_in : 1'b1))),
             .rts_a(scc_rts_a),
             .dtr_a(scc_dtr_a),
-            .cts_a(serial_loopback ? scc_rts_b : (z8530_ch_a_active ? act_cts_n_in : 1'b0)),
-            .dcd_a(serial_loopback ? 1'b1      : (z8530_ch_a_active ? act_dcd_in   : 1'b1)),
+            .cts_a(serial_loopback ? scc_rts_b : (apple_midi_a ? 1'b0    : (z8530_ch_a_active ? act_cts_n_in : 1'b0))),
+            .dcd_a(serial_loopback ? 1'b1      : (apple_midi_a ? 1'b1    : (z8530_ch_a_active ? act_dcd_in   : 1'b1))),
             // Channel B = Modem port (Slot 2)
             .txd_b(scc_txd_b),
-            .rxd_b(serial_loopback ? scc_txd_a : (z8530_ch_b_active ? act_rxd_in   : 1'b1)),
+            .rxd_b(serial_loopback ? scc_txd_a : (apple_midi_b ? midi_rx : (z8530_ch_b_active ? act_rxd_in : 1'b1))),
             .rts_b(scc_rts_b),
             .dtr_b(scc_dtr_b),
-            .cts_b(serial_loopback ? scc_rts_a : (z8530_ch_b_active ? act_cts_n_in : 1'b0)),
-            .dcd_b(serial_loopback ? 1'b1      : (z8530_ch_b_active ? act_dcd_in   : 1'b1)),
+            .cts_b(serial_loopback ? scc_rts_a : (apple_midi_b ? 1'b0    : (z8530_ch_b_active ? act_cts_n_in : 1'b0))),
+            .dcd_b(serial_loopback ? 1'b1      : (apple_midi_b ? 1'b1    : (z8530_ch_b_active ? act_dcd_in   : 1'b1))),
             .dsr_a(1'b0),
             .baud_divid_a(scc_div_a),
             .baud_divid_b(scc_div_b),
@@ -3142,7 +3238,8 @@ twgs_card twgs (
 // (delay enabled); it cannot safely speed one up, so it never clears the
 // default-slow. (Making individual slots fast needs the slot-ROM fast path
 // debugged first -- tracked as future work.)
-wire       slot_delay_this = slot_ce;
+wire       slot_delay_this = slot_ce |
+                             (c8_slot_bank & (addr_bef >= 16'hc800) & (addr_bef <= 16'hcfff) & ~rom2_ce);
 
 // Speed step for the clock divider: fast-cycle length = fast_thresh+1 ticks.
 // Only the fast cycle shortens; slow/sync (1 MHz) cycles are untouched, like
@@ -3268,7 +3365,8 @@ wire irq_slowdown = cpu_i_flag &&
 wire cps_gate = twgs_present ? 1'b1 : (CYAREG[7] || !zip_cps_follow_en);
 wire [3:0] fast_thresh = (accel_capable && eff_accel_en && eff_speed_code != 3'd0
                           && iwm_holdoff == 15'd0
-                          && !floppy_motor_on && !floppy35_motor_on
+                          && !floppy_motor_on && !floppy525_2_motor_on
+                          && !floppy35_motor_on && !floppy35_2_motor_on
                           && !io_slow_holdoff
                           && !irq_slowdown
                           && !(twgs_present && (bank_bef == 8'hBC
@@ -3305,6 +3403,7 @@ clock_divider clk_div_inst (
     .valid(valid),
     .is_rom_access(~fastram_ce),
     .rom_select(rom_select),
+    .pal_mode(C02BVAL[4]),
     .reset(reset),
     .stretch(1'b0),  // legacy unused stretch input (superseded by ph0_*_vid below)
     .disk_motor_hold(iwm_enbl),  // IWM /ENBL (with mode-bit-2 holdover) keeps 1 MHz through spin-down, 3.5" too

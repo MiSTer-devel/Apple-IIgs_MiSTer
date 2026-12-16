@@ -198,6 +198,9 @@ static inline void hdd_ring_record(unsigned char pbr, unsigned short pc, unsigne
 
 // ROM version selection (0=ROM3, 1=ROM1, default ROM3)
 int initial_rom_select = 0;
+int initial_ram_banks  = 128;
+int monitor_type_flag  = 0;
+int midi_mode_flag     = 0;
 
 // --speed CPU speed step (shared state with the ZipGS $C058-$C05F interface):
 // 0=native 2.86MHz, 1=3.58, 2=4.77, 3=7.16, 4=14.32
@@ -1255,8 +1258,10 @@ int verilate() {
 			int kr = top->keyboard_reset ? 1 : 0;
 			if (kr && !keyboard_reset_prev && !top->reset) {
 				reset_pending = 1;
-				reset_pending_cold = top->keyboard_cold_reset ? 1 : 0;
-				fprintf(stderr, "Keyboard reset: Ctrl+F11 pressed (cold=%d)\n", reset_pending_cold);
+				// Real hardware keeps CYAREG[6]=0 on Ctrl+OpenApple+Reset; the ROM
+				// detects Open-Apple ($C061[7]=1) itself to force reboot while preserving /RAM5.
+				reset_pending_cold = 0;
+				fprintf(stderr, "Keyboard reset: Ctrl+F11 pressed (open_apple=%d)\n", top->keyboard_cold_reset ? 1 : 0);
 			}
 			keyboard_reset_prev = kr;
 		}
@@ -1302,6 +1307,9 @@ int verilate() {
 		top->phasor_mode = phasor_mode_flag & 3;
 		top->phasor_slot_sel = (phasor_slot_flag == 5) ? 1 : 0;
 		top->phasor_vol = phasor_vol_flag & 3;
+		top->monitor_type = monitor_type_flag & 7;
+		top->midi_mode = midi_mode_flag & 7;
+		top->midi_rx = 1;
 
 		// CPU speed step (--speed). Level signal; zipgs_regs applies it on change.
 		// --speed-after <frame>:<code> models the REAL MiSTer boot, where the
@@ -4803,8 +4811,10 @@ void show_help() {
 	printf("  --reset-at-frame <frame>      Trigger warm reset at specified frame\n");
 	printf("  --cold-reset-at-frame <frame> Trigger cold reset at specified frame\n");
 	printf("  --rom <1|3|rom1|rom3>         Select ROM version (default: rom3)\n");
+	printf("  --ram <8m|4m|1.25m|1m|256k>   Select Fast RAM size (default: 8m = 128 banks)\n");
+	printf("  --monitor <rgb|composite|white|green|amber> Select VGC monitor type (default: rgb)\n");
 	printf("  --selftest                    Enable self-test mode\n");
-	printf("  --uthernet <3|4>              Uthernet II card in slot 3 or 4 on a virtual network\n");
+	printf("  --uthernet <1..5>             Uthernet II card in slot 1..5 on a virtual network\n");
 	printf("  --serial-loopback             Cross-wire SCC ports A<->B (external loopback cable)\n");
 	printf("  --twgs                        Accelerator card = TransWarp GS (default ZipGS)\n");
 	printf("  --serial-port <modem|printer|ssc|ssc-turbo> OSD Serial Port selector (default modem)\n");
@@ -4820,6 +4830,7 @@ void show_help() {
 	printf("  --echoplus                    Enable sound card locked to Echo+ mode (6-voice dual-mono)\n");
 	printf("  --phasor-slot <4|5>           Select sound card expansion slot (default 4)\n");
 	printf("  --phasor-vol <0..3>           Select sound card volume: 0=100%%, 1=75%%, 2=50%%, 3=25%% (default 0)\n");
+	printf("  --midi <apple-s2|apple-s1|passport-s2|passport-s4> Enable MIDI interface\n");
 	printf("  --speed <step|MHz>            CPU accelerator speed: 0-4 or 2.8/3.6/4.8/7.2/14.3 (MHz).\n");
 	printf("                                Fast cycles only; I/O + banks E0/E1 stay 1 MHz (ZipGS-style).\n");
 	printf("                                Shares state with the ZipGS $C058-$C05F software interface.\n");
@@ -5083,14 +5094,46 @@ int main(int argc, char** argv, char** env) {
 				return 1;
 			}
 			i++;
+		} else if (strcmp(argv[i], "--ram") == 0 && i + 1 < argc) {
+			std::string ram_arg = argv[++i];
+			if (ram_arg == "8m" || ram_arg == "8mb" || ram_arg == "8192") initial_ram_banks = 128;
+			else if (ram_arg == "4m" || ram_arg == "4mb" || ram_arg == "4096") initial_ram_banks = 64;
+			else if (ram_arg == "1.25m" || ram_arg == "1.25mb" || ram_arg == "1280") initial_ram_banks = 20;
+			else if (ram_arg == "1m" || ram_arg == "1mb" || ram_arg == "1024") initial_ram_banks = 16;
+			else if (ram_arg == "256k" || ram_arg == "256kb" || ram_arg == "256") initial_ram_banks = 4;
+			else {
+				fprintf(stderr, "Error: --ram requires '8m', '4m', '1.25m', '1m', or '256k'\n");
+				return 1;
+			}
+			printf("Fast RAM configured: %d x 64KB banks (%d KB)\n", initial_ram_banks, initial_ram_banks * 64);
+		} else if (strcmp(argv[i], "--monitor") == 0 && i + 1 < argc) {
+			std::string m_arg = argv[++i];
+			if (m_arg == "rgb" || m_arg == "0") monitor_type_flag = 0;
+			else if (m_arg == "composite" || m_arg == "ntsc" || m_arg == "1") monitor_type_flag = 1;
+			else if (m_arg == "white" || m_arg == "mono" || m_arg == "2") monitor_type_flag = 2;
+			else if (m_arg == "green" || m_arg == "3") monitor_type_flag = 3;
+			else if (m_arg == "amber" || m_arg == "4") monitor_type_flag = 4;
+			else {
+				fprintf(stderr, "Error: --monitor requires 'rgb', 'composite', 'white', 'green', or 'amber'\n");
+				return 1;
+			}
+			printf("Monitor type selected: %s (%d)\n", m_arg.c_str(), monitor_type_flag);
 		} else if (strcmp(argv[i], "--selftest") == 0) {
 			selftest_mode = true;
 			printf("Self-test mode enabled - will simulate Command+Option+Control+Reset\n");
 		} else if (strcmp(argv[i], "--uthernet") == 0 && i + 1 < argc) {
 			uthernet_slot = atoi(argv[++i]);
-			if (uthernet_slot != 3 && uthernet_slot != 4) { fprintf(stderr, "Error: --uthernet takes 3 or 4\n"); return 1; }
+			if (uthernet_slot < 1 || uthernet_slot > 5) { fprintf(stderr, "Error: --uthernet takes slot 1..5\n"); return 1; }
 			sim_uthernet2_init();
 			printf("Uthernet II in slot %d on the virtual network (router 10.0.2.2)\n", uthernet_slot);
+		} else if (strcmp(argv[i], "--midi") == 0 && i + 1 < argc) {
+			std::string md = argv[++i];
+			if (md == "apple-s2" || md == "1") midi_mode_flag = 1;
+			else if (md == "apple-s1" || md == "2") midi_mode_flag = 2;
+			else if (md == "passport-s2" || md == "passport" || md == "3") midi_mode_flag = 3;
+			else if (md == "passport-s4" || md == "4") midi_mode_flag = 4;
+			else { fprintf(stderr, "Error: --midi takes 'apple-s2', 'apple-s1', 'passport-s2', or 'passport-s4'\n"); return 1; }
+			printf("MIDI Interface enabled: %s (mode %d)\n", md.c_str(), midi_mode_flag);
 		} else if (strcmp(argv[i], "--twgs") == 0) {
 			twgs_flag = true;
 			printf("Accelerator card: TransWarp GS\n");
@@ -5463,6 +5506,7 @@ int main(int argc, char** argv, char** env) {
 
 	// Set initial ROM selection from command line (--rom option)
 	top->rom_select = initial_rom_select;
+	top->ram_banks  = initial_ram_banks;
 
 	input.ps2_key = &top->ps2_key;
 

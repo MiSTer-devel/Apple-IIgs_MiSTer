@@ -17,6 +17,14 @@ module woz_top (
     input  wire        tw_cyareg7,
     output wire        tw_sel,
     output wire [7:0]  tw_dout,
+    input  wire [4:0]  tw_bk_addr,
+    input  wire        tw_bk_wr,
+    input  wire [7:0]  tw_bk_data,
+    output wire [7:0]  tw_bk_q,
+    input  wire        tw_host_gfx,
+    input  wire        tw_host_snd,
+    output wire        tw_gfx_en,
+    output wire        tw_snd_en,
 
     // --- WOZ Floppy Controller DUT ports ---
     output wire [31:0] woz_sd_lba,
@@ -61,10 +69,10 @@ module woz_top (
         .cyareg7(tw_cyareg7),
         .turbo_code(3'd3),
         .host_irq_en(1'b1),
-        .host_gfx_en(1'b1),
-        .host_snd_en(1'b1),
-        .gfx_en(),
-        .snd_en(),
+        .host_gfx_en(tw_host_gfx),
+        .host_snd_en(tw_host_snd),
+        .gfx_en(tw_gfx_en),
+        .snd_en(tw_snd_en),
         .boot_armed(1'b0),
         .nmi_armed(1'b0),
         .sel(tw_sel),
@@ -74,10 +82,10 @@ module woz_top (
         .cfg_speed_code(),
         .cache_enable(),
         .irq_logic_en(),
-        .bk_addr(5'd0),
-        .bk_wr(1'b0),
-        .bk_data(8'h00),
-        .bk_q()
+        .bk_addr(tw_bk_addr),
+        .bk_wr(tw_bk_wr),
+        .bk_data(tw_bk_data),
+        .bk_q(tw_bk_q)
     );
 
     /* verilator lint_off PINMISSING */

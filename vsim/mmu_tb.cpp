@@ -62,6 +62,7 @@ static const bool FIX_LC_WRITE_PROTECT = true;
 
 struct In {
     uint8_t  bank; uint16_t addr;
+    uint8_t  ram_banks = 128;
     bool we, vpb_n, rom_select;
     bool LCRAM2, RDROM, LC_WE;
     uint8_t shadow;
@@ -104,7 +105,8 @@ static Out ref_mmu(const In& s)
     const bool rw      = we ? s.RAMWRT : s.RAMRD;   // RAMWRT for writes, RAMRD for reads
 
     bool aux;
-    if (s.shadow_all && b >= 0x02 && b <= 0x7E && !(b & 1))
+    const bool ext_ram_bank = (b >= 0x02 && b < 0xE0) || (b >= 0xE2 && b < 0xF0);
+    if (s.shadow_all && ext_ram_bank && !(b & 1))
         aux = rw;                                   // all-bank shadow: even->odd redirect
     else if (mainGrp && (a < 0x0200 || a >= 0xC000))
         aux = s.ALTZP;                              // ZP/stack + $C000-$FFFF follow ALTZP
@@ -143,21 +145,22 @@ static Out ref_mmu(const In& s)
     o.rom_writethrough = (b == 0x00 || b == 0x01) && a >= 0xD000 && s.LC_WE && we;
 
     // --- I/O and slot decode ------------------------------------------------
-    o.is_internal_io = !((s.SLTROMSEL >> ((aphys >> 4) & 7)) & 1);
+    const uint8_t io_slot = (aphys >> 4) & 7;
+    o.is_internal_io = (io_slot == 3) ? false : !((s.SLTROMSEL >> io_slot) & 1);
     const bool slot_ext = (((aphys >> 8) & 7) == 3) ? s.SLOTC3ROM : (((s.SLTROMSEL >> ((aphys >> 8) & 7)) & 1) != 0);
     o.is_internal    = s.INTCXROM || !slot_ext;
 
-    o.EXTERNAL_IO = ((((b == 0x00 || b == 0x01) && !sh6) || b == 0xE0 || b == 0xE1)
-                     && a >= 0xC090 && a < 0xC100 && !o.is_internal_io);
+    const bool all_bank_io = s.shadow_all && !sh6 && ext_ram_bank;
+    const bool io_mapped_bank = (((b == 0x00 || b == 0x01) && !sh6) || b == 0xE0 || b == 0xE1 || all_bank_io);
+
+    o.EXTERNAL_IO = io_mapped_bank && a >= 0xC090 && a < 0xC100 && !o.is_internal_io;
 
     o.inhibit_cxxx = o.lcram2_sel || ((b == 0x00 || b == 0x01) && sh6);
 
-    const bool all_bank_io = s.shadow_all && !sh6 && b >= 0x02 && b <= 0x7F;
-    o.IO = !o.EXTERNAL_IO && (a >> 8) == 0xC0 &&
-           (((b == 0x00 || b == 0x01) && !sh6) || b == 0xE0 || b == 0xE1 || all_bank_io);
+    o.IO = !o.EXTERNAL_IO && (a >> 8) == 0xC0 && io_mapped_bank;
 
     const bool slot_window =
-        (bphys == 0x00 || bphys == 0x01 || bphys == 0xE0 || bphys == 0xE1) &&
+        io_mapped_bank &&
         aphys >= 0xC100 && aphys < 0xC800 && !o.inhibit_cxxx;
     o.slot_ce             = slot_window && !o.is_internal;
     o.slot_internalrom_ce = slot_window &&  o.is_internal;
@@ -175,12 +178,10 @@ static Out ref_mmu(const In& s)
 
     o.rom2_ce = (b == 0xFF) || vec
         || (lc_rom_bank && a >= 0xD000 && a <= 0xDFFF && rd_or_vec && !sh6)
-        || (b == 0x00 && a >= 0xC000 && a <  0xC100 && rd_or_vec && !sh6)
-        || (a >= 0xC800 && a <= 0xCFFF &&
-            (((b == 0x00 || b == 0x01) && !sh6) || b == 0xE0 || b == 0xE1) &&
+        || (a >= 0xC800 && a <= 0xCFFF && io_mapped_bank &&
             (s.INTCXROM || (s.INTC8ROM && a != 0xCFFF)))
         || (lc_rom_bank && a >= 0xE000 && rd_or_vec && !sh6)
-        || (b == 0x00 && a >= 0xC070 && a <= 0xC07F && !sh6)
+        || (io_mapped_bank && a >= 0xC071 && a <= 0xC07F)
         || (FIX_E0E1_RDROM_READS && (b == 0xE0 || b == 0xE1) && a >= 0xD000 && s.RDROM);
 
     // --- fast/slow RAM chip enables (memory controller) ---------------------
@@ -193,21 +194,17 @@ static Out ref_mmu(const In& s)
     const bool shr  = !sh3 && odd && a >= 0x2000 && a <= 0x9FFF;
     // HGR pages in an odd bank also need AUXHGR (bit 4) clear.
     const bool hgr  = (hgr1 || hgr2) && !(FIX_SHADOW_BY_PHYS_BANK && odd && sh4);
-    const bool slot_space = a >= 0xC100 && a < 0xD000 &&
-        (((b == 0x00 || b == 0x01) && !sh6) || b == 0xE0 || b == 0xE1);
+    const bool slot_space = io_mapped_bank && a >= 0xC100 && a < 0xD000;
 
     bool fast = false, slow = false;
-    // External slot I/O ($C090-$C0FF, not internal firmware) never enables RAM --
-    // its physical $C0xx address can alias the LC bank-2 window, so a slot
-    // register access must not also drive fast/slow RAM. Mirrors mmu.sv.
     if (FIX_SLOT_SPACE && slot_space) {
         // slot ROM / expansion space: never RAM
     } else if (!o.IO && !o.EXTERNAL_IO) {
         if (b == 0x00) {
             if (FIX_LC_WRITE_PROTECT && we && !s.LC_WE && a >= 0xD000 && !sh6) {
                 // LC write-protected: write discarded
-            } else if (s.RDROM && a >= 0xE000 && !o.rom_writethrough && !sh6) {
-                // ROM window: no RAM
+            } else if (rd_or_vec && a >= 0xD000 && !o.rom_writethrough && !sh6) {
+                // ROM / vector-pull window ($D000-$FFFF): no RAM
             } else if (txt1 || txt2 || shr || hgr) {
                 fast = slow = true;             // dual write into the shadow bank
             } else {
@@ -216,8 +213,8 @@ static Out ref_mmu(const In& s)
         } else if (b == 0x01) {
             if (FIX_LC_WRITE_PROTECT && we && !s.LC_WE && a >= 0xD000 && !sh6) {
                 // LC write-protected: write discarded
-            } else if (s.RDROM && a >= 0xE000 && !o.rom_writethrough && !sh6) {
-                // ROM window: no RAM
+            } else if (rd_or_vec && a >= 0xD000 && !o.rom_writethrough && !sh6) {
+                // ROM / vector-pull window ($D000-$FFFF): no RAM
             } else if (shr) {
                 fast = slow = true;
             } else if (txt1 || txt2) {
@@ -231,9 +228,10 @@ static Out ref_mmu(const In& s)
             slow = true;
         } else if (b >= 0xFC) {
             // ROM banks: reads via rom CEs, writes discarded
-        } else if (b < RAMSIZE && !o.rom1_ce && !o.rom2_ce) {
-            fast = true;
-            if (s.shadow_all && we && (txt1 || txt2 || hgr || shr))
+        } else {
+            if (b < s.ram_banks && !o.rom1_ce && !o.rom2_ce)
+                fast = true;
+            if (s.shadow_all && ext_ram_bank && we && (txt1 || txt2 || hgr || shr) && !o.rom1_ce && !o.rom2_ce)
                 slow = true;                    // all-bank shadow write to E0/E1
         }
     }
@@ -255,6 +253,7 @@ static void apply(const In& s, Out& d)
     dut->we         = s.we;
     dut->vpb_n      = s.vpb_n;
     dut->rom_select = s.rom_select;
+    dut->ram_banks  = s.ram_banks;
     dut->LCRAM2     = s.LCRAM2;
     dut->RDROM      = s.RDROM;
     dut->LC_WE      = s.LC_WE;
@@ -422,6 +421,8 @@ int main(int argc, char** argv)
         t.ALTZP     = r1 & 32;   t.RAMRD = r1 & 64;    t.RAMWRT = r1 & 128;
         t.STORE80   = r2 & 2;    t.PAGE2 = r2 & 4;     t.HIRES = r2 & 8;
         t.bank_latch = r2 & 16;  t.shadow_all = r2 & 32;
+        static const uint8_t ram_cfgs[] = { 128, 64, 20, 16, 4 };
+        t.ram_banks = ram_cfgs[(r1 >> 25) % 5];
         t.SLTROMSEL = (uint8_t)(r1 >> 16);
         t.SLOTC3ROM = (r1 >> 24) & 1;
         t.INTCXROM  = r2 & 64;   t.INTC8ROM = r2 & 128;

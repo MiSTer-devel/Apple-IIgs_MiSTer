@@ -31,10 +31,17 @@ module soundglu
    reg [1:0] sound_cycle_state;
    reg       exec_wr;
    reg [7:0] read_data_reg;
-   assign busy = (sound_cycle_state != ST_IDLE);
+   // 1-deep request queue so 14-tick 1MHz back-to-back $C03D accesses (e.g. E=1 RMW
+   // INC $C03D or consecutive stores across a 16-tick osc_en slot) never clobber or drop.
+   reg        q_valid;
+   reg        q_ram;
+   reg        q_wr;
+   reg [15:0] q_addr;
+   reg [7:0]  q_wdata;
+   assign busy = (sound_cycle_state != ST_IDLE) | q_valid;
 
    initial begin
-      volume = 4'd12;
+      volume = 4'd0;
    end
 
    wire [7:0] data_read_mux = ((sound_cycle_state == ST_FINISHING) && !exec_wr)
@@ -74,7 +81,17 @@ module soundglu
          ST_FINISHING: begin
             if (!exec_wr)
                read_data_reg <= sound_data_in;
-            sound_cycle_state <= ST_IDLE;
+            if (q_valid) begin
+               sound_cycle_state <= ST_PENDING;
+               exec_ram          <= q_ram;
+               exec_wr           <= q_wr;
+               exec_addr         <= q_addr;
+               if (q_wr)
+                  sound_data_out <= q_wdata;
+               q_valid           <= 1'b0;
+            end else begin
+               sound_cycle_state <= ST_IDLE;
+            end
          end
 
          default: ;
@@ -89,11 +106,19 @@ module soundglu
                   volume         <= host_data_in[3:0];
                end
                2'd1: begin
-                  sound_cycle_state <= ST_PENDING;
-                  exec_ram          <= ram_access;
-                  exec_wr           <= 1'b1;
-                  exec_addr         <= sound_addr;
-                  sound_data_out    <= host_data_in;
+                  if (sound_cycle_state == ST_IDLE || (sound_cycle_state == ST_FINISHING && !q_valid)) begin
+                     sound_cycle_state <= ST_PENDING;
+                     exec_ram          <= ram_access;
+                     exec_wr           <= 1'b1;
+                     exec_addr         <= sound_addr;
+                     sound_data_out    <= host_data_in;
+                  end else begin
+                     q_valid <= 1'b1;
+                     q_ram   <= ram_access;
+                     q_wr    <= 1'b1;
+                     q_addr  <= sound_addr;
+                     q_wdata <= host_data_in;
+                  end
                   if (auto_increment)
                      sound_addr <= sound_addr + 16'd1;
                end
@@ -101,7 +126,7 @@ module soundglu
                2'd3: sound_addr[15:8] <= host_data_in;
             endcase
          end else if (host_addr == 2'd1) begin
-            if (sound_cycle_state == ST_IDLE || sound_cycle_state == ST_FINISHING) begin
+            if ((sound_cycle_state == ST_IDLE || sound_cycle_state == ST_FINISHING) && !q_valid) begin
                sound_cycle_state <= ST_PENDING;
                exec_ram          <= ram_access;
                exec_wr           <= 1'b0;
@@ -114,11 +139,17 @@ module soundglu
 
       if (reset) begin
          sound_cycle_state <= ST_IDLE;
+         q_valid           <= 1'b0;
+         q_ram             <= 1'b0;
+         q_wr              <= 1'b0;
+         q_addr            <= 16'd0;
+         q_wdata           <= 8'd0;
          exec_ram          <= 1'b0;
          exec_wr           <= 1'b0;
          exec_addr         <= 16'd0;
          ram_access        <= 1'b0;
          auto_increment    <= 1'b0;
+         volume            <= 4'd0;
          sound_addr        <= 16'd0;
          sound_data_out    <= 8'd0;
          read_data_reg     <= 8'd0;

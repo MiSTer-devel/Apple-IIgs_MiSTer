@@ -129,7 +129,7 @@ module flux_drive (
     //=========================================================================
 
     // Drive geometry
-    localparam [9:0] MAX_PHASE_525 = 10'd139;     // 35 tracks * 4 steps/track - 1
+    localparam [9:0] MAX_PHASE_525 = 10'd161;     // 40 tracks (0..39.75, woz_track_id = head_phase-2 <= 159)
     localparam [9:0] MAX_PHASE_35  = 10'd319;     // 80 tracks * 4 steps/track - 1
 
     // Bit cell timing in 14MHz cycles

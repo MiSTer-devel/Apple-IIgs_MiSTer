@@ -12,9 +12,9 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
   - Cycle-exact memory path using the custom `sdram_burst` ch3 single-word read channel to prevent cache stalls at 2.8 MHz (fixing audio/visual timing issues in highly-optimized demos).
   - Speed-regulating IWM (Integrated Woz Machine) hold-off logic: accessing floppy registers ($C0E0–$C0EF) drops the speed to native for ~2ms, ensuring reliable floppy disk write/read operations when CPU is accelerated.
 - **System Memory**:
-  - 128KB fast motherboard RAM (Banks $00–$01).
-  - Dynamic expansion memory support from 256KB up to 4MB/8MB fast RAM.
-  - 128KB slow RAM (Banks $E0–$E1) with customizable Shadow Register ($C035) control.
+  - 128KB fast motherboard RAM (Banks `$00–$01`).
+  - OSD-configurable Fast RAM expansion (**OSD → System → Fast RAM**: `8 MB`, `4 MB`, `1.25 MB`, `1 MB (ROM3)`, or `256 KB (ROM1)`, triggering an automatic cold reset on change).
+  - 128KB slow RAM (Banks `$E0–$E1`) with Shadow Register (`$C035`) and `CYAREG[4]` all-bank shadowing control.
 - **Display & Video Graphics Controller (VGC)**:
   - Cycle-exact Video Graphics Controller (VGC) and Mega II display subsystem.
   - Emulates all Apple II/IIgs video modes:
@@ -35,12 +35,15 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
   - Accurate emulation of the Ensoniq ES5503 Digital Oscillator Chip (DOC) with 32 oscillators, 64KB dedicated wave RAM, Apple IIgs analog DAC soft-knee volume curve, and SoundGLU `$C03C` RC master volume control.
   - Per-round sample-and-hold mixer keeps voice loudness uniform across all `$E1` active-oscillator counts, paired with an AC-coupled `$C030` Apple II speaker circuit.
   - OSD → System → Audio Output: **Auto (Stereo/Mono)** (plays mono titles centered on both channels and switches automatically to stereo when `CA0` stereo voices play), **Stereo Card** (strict `CA0` left/right routing), or **Mono (Stock IIgs)**.
-  - OSD → Sound Card: **Phasor (12-Voice)**, **Mockingboard**, or **Echo+** expansion sound card in **Slot 4** or **Slot 5** (dual R6522 VIAs, four AY-3-8913 PSGs, and Silicon Systems SSI-263 speech synthesizer, with selectable `100%`–`25%` card volume).
-- **Input & Peripherals**:
-  - Apple Desktop Bus (ADB) controller simulation supporting keyboard and mouse.
+  - OSD → Sound & MIDI:
+    - **Sound Card**: **Phasor (12-Voice)**, **Mockingboard**, or **Echo+** expansion sound card in **Slot 4** or **Slot 5** (dual R6522 VIAs, four AY-3-8913 PSGs, and Silicon Systems SSI-263 speech synthesizer, with selectable `100%`–`25%` card volume).
+    - **MIDI Interface**: **Apple MIDI** (31,250 bps external 1 MHz `TRxC` on IIgs Modem Slot 2 or Printer Slot 1 with concurrent 1 kHz BRG timer) or **Passport / Yamaha Apple II MIDI Card** (MC6840 PTM + MC6850 ACIA in Slot 2 or Slot 4), routed directly to MiSTer **mt32-pi** (mixed over stereo I2S) and/or MiSTer's Linux/USB MIDI UART (`UART Mode: MIDI`).
+- **Input, Networking & Peripherals**:
+  - Apple Desktop Bus (ADB) controller simulation supporting keyboard, mouse, GEOS/raw-ADB mouse & keyboard SRQ modes, and ROM 01/03 KeyGLU protocol.
   - Caps Lock LED feedback to physical/host keyboard LEDs.
   - Two-player game port support across all four axes (`PDL0–PDL3`) and four switch inputs (`SW0–SW2` active-high at `$C061–$C063`, `SW3` active-low at `$C060`), supporting digital D-pads, analog sticks, and paddle dials (Fire 1–4 / A|P, B, Y, X layouts).
-  - Built-in IIgs Modem & Printer serial ports (up to 115,200 baud), an optional Slot 2 Apple Super Serial Card (SSC), and an emulated USRobotics Courier HST Telnet modem.
+  - Built-in IIgs Modem & Printer serial ports (up to 115,200 baud), an optional Slot 2 Apple Super Serial Card (SSC with `$C800` `Ctrl-A` command ROM), and an emulated USRobotics Courier HST Telnet modem.
+  - **Uthernet II** W5100 Ethernet card selectable across **Slots 1–5** (**OSD → System → Uthernet II**).
 - **System Configuration**:
   - Dynamically selectable ROM versions (ROM Version 1 vs. ROM Version 3) via the OSD menu, triggering a clean automatic cold reset on change.
   - Warm Reset (F11 / Ctrl+Reset) and Cold Reset (Ctrl+OpenApple+Reset) support.
@@ -91,7 +94,7 @@ Serial port selection and virtual modem options live under **OSD → Serial & Mo
 
 - **Serial Port**:
   - **IIgs Modem (S2)** / **IIgs Printer S1** — the IIgs's built-in serial ports (300–115,200 baud).
-  - **Super Serial S2** — an Apple Super Serial Card (SSC) in Slot 2, with **SSC Speed** set to either **57.6K Turbo** or **Stock (19.2K)**. Useful for 8-bit Apple II terminal and BBS software (GBBS Pro, ASCII Express, older ProTERM setups) that expects a Slot 2 Super Serial Card rather than the built-in IIgs port, or when you want simultaneous hardware RTS/CTS flow control and DTR hangup/busy-out (the built-in IIgs port shares a single handshake pin for both).
+  - **Super Serial S2** — an Apple Super Serial Card (SSC) in Slot 2 (including both the `$C200` slot ROM and the 2 KB `$C800–$CFFE` `Ctrl-A` command ROM), with **SSC Speed** set to either **57.6K Turbo** (scales 19.2K to 57.6K while keeping `4'h0` 115.2K intact) or **Stock (19.2K)**. Useful for 8-bit Apple II terminal and BBS software (GBBS Pro, ASCII Express, older ProTERM setups) that expects a Slot 2 Super Serial Card rather than the built-in IIgs port, or when you want simultaneous hardware RTS/CTS flow control and DTR hangup/busy-out (the built-in IIgs port shares a single handshake pin for both).
 - **Modem**:
   - **USR Courier HST** — connects the selected serial port to an emulated USRobotics Courier HST Telnet modem through MiSTer's `MidiLink` service.
   - **Direct UART** — routes the selected serial port straight to MiSTer's `/dev/ttyS1` UART (for printing, null-modem cables, or an external hardware modem).
@@ -165,10 +168,7 @@ re-defaults itself, so a fresh file cannot brick anything.
 
 ### 50 Hz (PAL)
 
-The core has the PAL 312-line 50 Hz timing, selected by LANGSEL (`$C02B`)
-bit 4, which software can set. On a real IIgs the ROM sets it from the Control
-Panel's Hertz setting, but on this core the ROM 3 Control Panel shows Hertz
-without letting you change it, so there is no menu option for 50 Hz yet.
+The core implements true 910-pixel / 312-line 50 Hz PAL video timing (with unstretched 1.023 MHz `PH0` and centered 290-line visible framing), selected via `LANGSEL` (`$C02B`) bit 4 or the Apple IIgs Control Panel **Display → 50 Hz** setting.
 
 ## Development & Simulation
 

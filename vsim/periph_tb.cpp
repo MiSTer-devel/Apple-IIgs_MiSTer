@@ -433,7 +433,141 @@ static void test_adb() {
     CHECK(dut->adb_sys_reset == 0, "adb_sys_reset failed to self-clear after pulse");
     adb_wr(0x27, 0x00);
 
-    std::printf("  PASS: ADB Project 4A (LISTEN/TALK R0-R3, SRQ/FLUSH, DATA preemption, $10 reset, 2nd btn, DeskMgr/Flush combos & $C027[4] gating)\n");
+    // (i) Phase 1 M50740/M50741 & KeyGLU accuracy tests:
+    //   1) GEOS mouse-autopoll-off ($04 $02) + Mouse SRQ ($53) + TALK Mouse R0 ($C3)
+    adb_wr(0x26, 0x04); adb_wr(0x26, 0x02); tick(); tick(); // Disable mouse autopoll (bit 1)
+    adb_wr(0x26, 0x53);                                     // Enable SRQ on Mouse (addr 3)
+    adb_wr(0x27, 0x50);                                     // Enable mouse_int (bit 6) + data_int (bit 4)
+    send_ps2_mouse(+14, -9, true, false);                   // dx=+14, dy_iigs=+9, btn0=down
+    CHECK((adb_rd(0x27) & 0x80) == 0x00, "Mouse autopoll OFF must suppress $C027[7] valid_mouse_data!");
+    CHECK((adb_rd(0x27) & 0x20) == 0x20 && dut->adb_irq == 1,
+          "Mouse SRQ with autopoll OFF must assert $C027[5] and data_irq!");
+    CHECK(adb_rd(0x26) == 0x08, "Mouse SRQ must report 0x08 in $C026 IDLE read!");
+    adb_wr(0x26, 0xC3);                                     // TALK Mouse (addr 3) R0
+    CHECK(adb_rd(0x26) == 0x81, "TALK Mouse R0 header expected $81");
+    uint8_t mr0_lsb = adb_rd(0x26);                         // {~btn1=1, dx=+14} = 0x8E
+    uint8_t mr0_msb = adb_rd(0x26);                         // {~btn0=0, dy=+9}  = 0x09
+    CHECK(mr0_lsb == 0x8E && mr0_msb == 0x09,
+          "TALK Mouse R0 got LSB=%02X MSB=%02X (exp 8E 09)", mr0_lsb, mr0_msb);
+    CHECK(dut->adb_irq == 0 && (adb_rd(0x27) & 0x20) == 0x00,
+          "TALK Mouse R0 must clear mouse_srq_pending and adb_irq!");
+    send_ps2_mouse(0, 0, false, false);
+    adb_wr(0x26, 0x63);                                     // Flush mouse R0
+    adb_wr(0x26, 0x05); adb_wr(0x26, 0x02); tick(); tick(); // Re-enable mouse autopoll
+    adb_wr(0x27, 0x00);
+
+    //   2) Atomic mid-$C024 X/Y read race protection: PS/2 packet arriving BETWEEN X and Y reads!
+    send_ps2_mouse(+10, +6, false);                         // Packet 1: dx=+10, dy_iigs=-6 (0x7A)
+    uint8_t p1_x = adb_rd(0x24);                            // Read X of Packet 1 -> freezes Y=-6, zeros acc
+    send_ps2_mouse(+7, -4, true);                           // Packet 2 mid-pair: dx=+7, dy_iigs=+4, btn0=1!
+    uint8_t p1_y = adb_rd(0x24);                            // Read Y of Packet 1 -> must still be {1, -6} = 0xFA!
+    CHECK(p1_x == (0x80 | 10) && p1_y == (0x80 | ((-6) & 0x7F)),
+          "Mid-$C024 race corrupted Packet 1: X=%02X Y=%02X", p1_x, p1_y);
+    CHECK((adb_rd(0x27) & 0x80) == 0x80,
+          "Packet 2 arriving mid-$C024 pair must keep valid_mouse_data=1 for next poll!");
+    uint8_t p2_x = adb_rd(0x24);
+    uint8_t p2_y = adb_rd(0x24);
+    CHECK(p2_x == (0x80 | 7) && p2_y == 4,
+          "Packet 2 lost after mid-$C024 arrival: X=%02X Y=%02X (exp 87 04)", p2_x, p2_y);
+    send_ps2_mouse(0, 0, false);
+    (void)adb_rd(0x24); (void)adb_rd(0x24);
+
+    //   3) Wolf3D / FTA keyboard-autopoll-off ($04 $01) isolation from $C000/$C010/$C027[3]
+    adb_rd(0x10); // Ensure strobe & AKD clear
+    adb_wr(0x26, 0x04); adb_wr(0x26, 0x01); tick(); tick(); // Disable kbd autopoll
+    send_ps2_key(0x01C, true);                              // Press 'a'
+    CHECK((adb_rd(0x00) & 0x80) == 0x00, "Kbd autopoll OFF leaked key strobe into $C000!");
+    CHECK((adb_rd(0x10) & 0x80) == 0x00, "Kbd autopoll OFF leaked AKD into $C010!");
+    CHECK((adb_rd(0x27) & 0x08) == 0x00, "Kbd autopoll OFF set $C027[3] valid_kbd!");
+    adb_wr(0x26, 0xC2);                                     // Drain via TALK Kbd R0
+    CHECK(adb_rd(0x26) == 0x81, "TALK Kbd R0 expected $81");
+    (void)adb_rd(0x26); (void)adb_rd(0x26);
+    send_ps2_key(0x01C, false);
+    adb_wr(0x26, 0x62);
+    adb_wr(0x26, 0x05); adb_wr(0x26, 0x01); tick(); tick(); // Re-enable kbd autopoll
+
+    //   4) ROM 03 ($1000-$1FFF & $F000-$FFFF mirror) vs ROM 01 ($1000-$1FFF) READ_MEM ($09) + $08 WRITE_MEM ($00-$7F on ROM03)
+    dut->rom_select = 0; // ROM 03 (M50741)
+    CHECK(read_adb_mem(0x00, 0xF0) == 0xA2 && read_adb_mem(0x01, 0xF0) == 0x5F,
+          "ROM03 READ_MEM $F000..$F001 mismatch (%02X %02X, exp A2 5F)",
+          read_adb_mem(0x00, 0xF0), read_adb_mem(0x01, 0xF0));
+    CHECK(read_adb_mem(0x00, 0x10) == 0xA2 && read_adb_mem(0x01, 0x10) == 0x5F,
+          "ROM03 READ_MEM $1000..$1001 mirror (FF:6F27 Self-Test 09) mismatch");
+    CHECK(read_adb_mem(0x00, 0x20) == 0x00, "ROM03 READ_MEM $2000 should be unmapped 0x00");
+    adb_wr(0x26, 0x08); adb_wr(0x26, 0x74); adb_wr(0x26, 0x5A); tick(); tick(); tick();
+    CHECK(read_adb_mem(0x74, 0x00) == 0x5A, "ROM03 WRITE_MEM $0074 (<$80) failed");
+
+    dut->rom_select = 1; // ROM 01 (M50740)
+    CHECK(read_adb_mem(0x00, 0x14) == 0xA2 && read_adb_mem(0x00, 0xF0) == 0x00,
+          "ROM01 READ_MEM $1400/$F000 mismatch");
+    dut->rom_select = 0;
+
+    //   5) Live KeyUC modifier RAM ($0B on ROM01, $0C on ROM03, $E8 Open-Apple/Option, Menu key 9'h12F)
+    //      + Independent L/R modifiers + $C025[5] update-modifier latch
+    (void)adb_rd(0x25); // Clear any prior $C025[5] mod_latch
+    send_ps2_key(0x012, true);  // Left Shift down -> sets $C025[5] mod_latch!
+    uint8_t m1 = adb_rd(0x25);  // First read sees bit 5 = 1 (0x21), falling edge clears bit 5!
+    uint8_t m2 = adb_rd(0x25);  // Second read sees bit 5 = 0 (0x01)!
+    CHECK((m1 & 0x21) == 0x21 && (m2 & 0x21) == 0x01,
+          "$C025[5] mod_latch failed: first=%02X second=%02X", m1, m2);
+    send_ps2_key(0x059, true);  // Right Shift ALSO down
+    send_ps2_key(0x011, true);  // Left Alt/Command (Open-Apple) down
+    send_ps2_key(0x12F, true);  // Menu/App key (9'h12F -> Right Option / Closed-Apple) down!
+    send_ps2_key(0x014, true);  // Left Ctrl down
+    // ROM 03 $0C = {cmd=1, opt=1, 000, caps=0, ctrl=1, shift=1} = 0xC3; $E8 = 0x30
+    CHECK(read_adb_mem(0x0C, 0x00) == 0xC3, "ROM03 live $0C modifiers=%02X (exp C3)", read_adb_mem(0x0C, 0x00));
+    CHECK(read_adb_mem(0xE8, 0x00) == 0x30, "KeyUC live $E8 Apple/Option=%02X (exp 30)", read_adb_mem(0xE8, 0x00));
+    // ROM 01 $0B = {cmd=01, opt=01, shift=10 (BOTH L+R!), caps=0, ctrl=1} = 0b01_01_10_0_1 = 0x59!
+    dut->rom_select = 1;
+    CHECK(read_adb_mem(0x0B, 0x00) == 0x59, "ROM01 live $0B 2-bit modifier counters=%02X (exp 59)", read_adb_mem(0x0B, 0x00));
+    // Release Right Shift while Left Shift stays held -> shift_down must STAY 1 and ROM01 $0B shift_cnt -> 01 (0x55)!
+    send_ps2_key(0x059, false);
+    CHECK((adb_rd(0x25) & 0x01) == 0x01 && read_adb_mem(0x0B, 0x00) == 0x55,
+          "Releasing Right Shift dropped Left Shift!");
+    dut->rom_select = 0;
+    send_ps2_key(0x012, false);
+    send_ps2_key(0x011, false);
+    send_ps2_key(0x12F, false);
+    send_ps2_key(0x014, false);
+    (void)adb_rd(0x25);
+
+    //   6) ROM 03 cmd $14 50/60 Hz switch in $E2[3], $06/$0B 3-byte CONFIG, and $12/$20 & $13/$21
+    CHECK(read_adb_mem(0xE2, 0x00) == 0x06, "Default $E2 expected 0x06 (60 Hz)");
+    adb_wr(0x26, 0x14); adb_wr(0x26, 0x01); tick(); tick(); // Set 50 Hz ($E2[3]=1)
+    CHECK(read_adb_mem(0xE2, 0x00) == 0x0E, "Cmd $14(1) expected $E2=0x0E (50 Hz), got %02X", read_adb_mem(0xE2, 0x00));
+    adb_wr(0x26, 0x14); adb_wr(0x26, 0x00); tick(); tick(); // Clear to 60 Hz ($E2[3]=0)
+    CHECK(read_adb_mem(0xE2, 0x00) == 0x06, "Cmd $14(0) expected $E2=0x06 (60 Hz)");
+
+    // $06 SET CONFIG (3 bytes: addrs=0x32, {charset=2, layout=4}=0x24, repeat=0x34) -> $0B READ CONFIG (3 bytes!)
+    adb_wr(0x26, 0x06); adb_wr(0x26, 0x32); adb_wr(0x26, 0x24); adb_wr(0x26, 0x34);
+    tick(); tick(); tick();
+    adb_wr(0x26, 0x0B);
+    uint8_t cfg0 = adb_rd(0x26);
+    uint8_t cfg1 = adb_rd(0x26);
+    uint8_t cfg2 = adb_rd(0x26);
+    CHECK(cfg0 == 0x32 && cfg1 == 0x24 && cfg2 == 0x34 && (adb_rd(0x27) & 0x20) == 0x00,
+          "$0B READ CONFIG 3-byte order mismatch: %02X %02X %02X", cfg0, cfg1, cfg2);
+
+    // $12/$20 and $13/$21 2-byte round-trips
+    adb_wr(0x26, 0x12); adb_wr(0x26, 0x05); adb_wr(0x26, 0x67); tick(); tick();
+    adb_wr(0x26, 0x20);
+    CHECK(adb_rd(0x26) == 0x05 && adb_rd(0x26) == 0x67, "ROM03 $12->$20 round-trip failed");
+    adb_wr(0x26, 0x13); adb_wr(0x26, 0xAB); adb_wr(0x26, 0xCD); tick(); tick();
+    adb_wr(0x26, 0x21);
+    CHECK(adb_rd(0x26) == 0xAB && adb_rd(0x26) == 0xCD, "ROM03 $13->$21 round-trip failed");
+
+    //   7) FIFO-carried keypad_mod ($C025[4]) + $C001-$C00F keyboard data latch readback
+    send_ps2_key(0x01C, true); send_ps2_key(0x01C, false); // Queue 'a' (non-keypad, head of FIFO)
+    send_ps2_key(0x073, true); send_ps2_key(0x073, false); // Queue KP '5' (keypad, 2nd in FIFO!)
+    CHECK(adb_rd(0x00) == (0x80 | 'a') && adb_rd(0x05) == (0x80 | 'a') && adb_rd(0x0F) == (0x80 | 'a'),
+          "$C001-$C00F readback mismatch on queued 'a'");
+    CHECK((adb_rd(0x25) & 0x10) == 0x00, "Queued KP '5' behind 'a' must NOT prematurely set $C025[4]!");
+    adb_rd(0x10); // Pop 'a' -> advances FIFO to KP '5' and loads its keypad_mod=1!
+    CHECK(adb_rd(0x03) == (0x80 | '5') && (adb_rd(0x25) & 0x10) == 0x10,
+          "Popping KP '5' from FIFO must set $C025[4]=1 and read back on $C003!");
+    adb_rd(0x10);
+
+    std::printf("  PASS: ADB Phase 1 (GEOS mouse SRQ, atomic $C024, Wolf3D kbd isolation, ROM03 $F000/$14/$0B/$0C/$E8, $C025[5:4] & $C001-$C00F)\n");
 }
 
 // ============================================================================
@@ -865,7 +999,20 @@ static void test_prtc() {
     ext_bram_wr(0x42, 0xC3);
     CHECK(ext_bram_rd(0x42) == 0xC3, "Unlocking write-protect ($35=$00) failed to re-enable BRAM writes!");
 
-    std::printf("  PASS: PRTC $1x/$9x clock alias, $35 write-protect, $C033[7] R/W & $C034[5:4] CE/reserved accuracy\n");
+    // (e) Phase 2: Warm reset (reset=1, cold_reset=0) MUST preserve software-set RTC seconds ($DEADBEEF)!
+    dut->reset = 1;
+    dut->cold_reset = 0;
+    for (int i = 0; i < 6; i++) tick();
+    dut->reset = 0;
+    for (int i = 0; i < 4; i++) tick();
+    for (int b = 0; b < 4; b++) {
+        rtc_shift(uint8_t(0x81 | (b << 2)), false);
+        uint8_t got = rtc_shift(0x00, true);
+        rtc_end();
+        CHECK(got == new_sec[b], "Warm reset wiped PRTC seconds byte %d (got %02X exp %02X)!", b, got, new_sec[b]);
+    }
+
+    std::printf("  PASS: PRTC $1x/$9x clock alias, $35 write-protect, warm-reset persistence, $C033[7] R/W & $C034[5:4]\n");
 }
 
 // ============================================================================
@@ -1323,7 +1470,33 @@ static void test_iwm_flux_and_woz_format() {
     exp_crc = calc_ieee_crc32(&sd_disk35[12], sd_disk35.size() - 12);
     CHECK(got_crc == exp_crc, "3.5\" WOZ2 header CRC32 mismatch: got %08X exp %08X", got_crc, exp_crc);
 
-    std::printf("  PASS: IWM odd/even decode, latch_hold_cnt, 5.25\" PLL, FLUX 0xFF 255-tick & WOZ1/WOZ2 5.25\"/3.5\" unmapped format + CRC32\n");
+    // ------------------------------------------------------------------------
+    // (f) Phase 3: 5.25" Track 35-39 Stepper Head Travel (MAX_PHASE_525 = 161 -> woz_track_id <= 159)
+    // ------------------------------------------------------------------------
+    dut->iwm_disk35 = 0x00; // Select 5.25" Disk II
+    iwm_bus_rd(0x0A);       // Select Drive 1 ($C0EA)
+    iwm_bus_rd(0x09);       // Motor ON ($C0E9)
+    // Recalibrate inward to Track 0 (qtrack == 2) first, then walk 4-phase magnets outward to Track 39.5!
+    auto pulse_phase = [](int ph, bool on) {
+        iwm_bus_rd(uint8_t((ph << 1) | (on ? 1 : 0)));
+        for (int c = 0; c < 4000; c++) step_with_sd();
+    };
+    for (int p = 0; p < 4; p++) pulse_phase(p, false);
+    int cur_ph = 0;
+    pulse_phase(0, true);
+    // Step outward 79 half-tracks (0.0 -> 39.5: head_phase = 2 + 79*2 = 160 -> woz_track_id = 158!)
+    for (int s = 1; s <= 79; s++) {
+        int nxt_ph = (cur_ph + 1) & 3;
+        pulse_phase(nxt_ph, true);
+        pulse_phase(cur_ph, false);
+        cur_ph = nxt_ph;
+    }
+    CHECK(dut->iwm_525_qtrack >= 158 && dut->iwm_525_qtrack <= 161,
+          "5.25\" stepper clamped below Track 39! qtrack=%u (exp 158..161)", unsigned(dut->iwm_525_qtrack));
+    pulse_phase(cur_ph, false);
+    iwm_bus_rd(0x08); // Motor OFF
+
+    std::printf("  PASS: IWM odd/even decode, latch_hold_cnt, 5.25\" PLL, Track 35-39 seek & WOZ1/WOZ2 format + CRC32\n");
 }
 
 int main(int argc, char** argv) {

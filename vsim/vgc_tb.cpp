@@ -796,10 +796,131 @@ static void test_mega2_vbl_irq_phase() {
         }
     }
     CHECK(pulses == 1, "Expected exactly 1 vbl_irq pulse per frame, got %d", pulses);
-    CHECK(pulse_v == 447 && pulse_h == 646 && pulse_v == m2_rise_v && pulse_h == m2_rise_h,
+    CHECK(pulse_v == 447 && pulse_h == 644 && pulse_v == m2_rise_v && pulse_h == m2_rise_h,
           "vbl_irq phase (%d,%d) != H_M2_WRAP mega2_vbl rising edge (%d,%d)!",
           pulse_v, pulse_h, m2_rise_v, m2_rise_h);
-    std::printf("  PASS: Mega II VBL IRQ phase-locked to H_M2_WRAP ($C019 mega2_vbl rising edge V=447 H=646)\n");
+
+    // Also verify authentic NTSC HBL $41 (16-pixel stretch) and 40 x 14-pixel active columns ($58..$7F @ H=84..643)
+    while (dut->H != 0) step_pix();
+    int h41_ticks = 0;
+    bool active_cols_ok = true;
+    for (int h = 0; h < 912; h++) {
+        if (dut->hchar == 0x41) h41_ticks++;
+        if (dut->H >= 84 && dut->H < 644) {
+            uint8_t exp_hc = 0x58 + ((dut->H - 84) / 14);
+            if (dut->hchar != exp_hc) active_cols_ok = false;
+        }
+        step_pix();
+    }
+    CHECK(h41_ticks == 16, "NTSC HBL $C02F=$41 expected 16 ticks, got %d", h41_ticks);
+    CHECK(active_cols_ok, "Active columns H=84..643 must map cleanly to 40x14-tick $58..$7F");
+    std::printf("  PASS: Mega II VBL IRQ phase-locked to H_M2_WRAP=643 (H=644) & NTSC HBL $41 16-tick stretch\n");
+}
+
+// 11. Phase 4: Double Hi-Res 14.318 MHz Composite NTSC Artifacting, SHR 640 Dither Blend & Centered 910-tick PAL 50Hz
+static void test_phase4_dhgr_composite_shr640_and_pal() {
+    // (A) Double Hi-Res (HIRES80): Color RGB (monitor_type=0) vs Composite NTSC (monitor_type=1)
+    init_defaults();
+    dut->TEXTG = 0;
+    dut->HIRES_MODE = 1;
+    dut->EIGHTYCOL = 1;
+    dut->AN3 = 0;
+    dut->BORDERCOLOR = 0;
+    for (int c = 0; c < 40; c++) {
+        write_slow(true,  0x2000 + c, 0x00); // Aux
+        write_slow(false, 0x2000 + c, 0x00); // Main
+    }
+    // Aux col 2..5 repeating Dark Blue pattern (bit 0 of every 4-dot group: 7-bit repeating 0001 -> Aux=0x11, Main=0x22, Aux=0x44, Main=0x08)
+    write_slow(true,  0x2000 + 2, 0x11);
+    write_slow(false, 0x2000 + 2, 0x22);
+    write_slow(true,  0x2000 + 3, 0x44);
+    write_slow(false, 0x2000 + 3, 0x08);
+
+    auto cap_dhr = [&](uint8_t mon) {
+        dut->monitor_type = mon;
+        dut->MONOCOLOR = 0;
+        seek_hv(256, 0);
+        std::vector<uint32_t> ln(912, 0);
+        for (int h = 0; h < 912; h++) { ln[dut->H] = rgb24(); step_pix(); }
+        return ln;
+    };
+    auto dhr_rgb  = cap_dhr(0);
+    auto dhr_comp = cap_dhr(1);
+    // Col 2 interior (x0 ~ 92 + 28 + 8 = 128): RGB = Dark Blue (000099), Composite = basis[1] (3824A0)!
+    CHECK(dhr_rgb[128] == 0x000099, "DHGR RGB Dark Blue expected 000099, got %06X", dhr_rgb[128]);
+    CHECK(dhr_comp[128] == 0x3824A0, "DHGR Composite NTSC basis[1] expected 3824A0, got %06X", dhr_comp[128]);
+
+    // (B) SHR 640-mode Composite horizontal dither blend (Black $000 / White $FFF -> 0x7F7F7F on Composite, crisp on RGB!)
+    init_defaults();
+    dut->NEWVIDEO = 0xC1; // SHR + Linearize
+    dut->BORDERCOLOR = 0;
+    write_slow(true, 0x9D00, 0x80); // SCB row 0 = 640 mode, palette 0
+    // In 640 mode, 2-bit pixels use mini-palettes 8,12,0,4; set entries 0,4,8,12 = Black ($000) and 1,5,9,13 = White ($FFF)
+    for (int e = 0; e < 16; e++) {
+        uint16_t col = (e & 1) ? 0x0FFF : 0x0000;
+        write_slow(true, 0x9E00 + e * 2, col & 0xFF);
+        write_slow(true, 0x9E01 + e * 2, (col >> 8) & 0x0F);
+    }
+    // 0x44 = %01_00_01_00 -> alternating White(1), Black(0), White(1), Black(0) across 640 pixels!
+    for (int b = 0; b < 160; b++) write_slow(true, 0x2000 + b, 0x44);
+
+    dut->monitor_type = 0; // Color RGB: unblended 0xFFFFFF and 0x000000
+    seek_hv(256, 0);
+    bool saw_white_rgb = false, saw_gray_rgb = false;
+    for (int h = 0; h < 912; h++) {
+        uint32_t c = rgb24();
+        if (dut->H >= 60 && dut->H < 600) {
+            if (c == 0xFFFFFF) saw_white_rgb = true;
+            if (c == 0x7F7F7F) saw_gray_rgb  = true;
+        }
+        step_pix();
+    }
+    CHECK(saw_white_rgb && !saw_gray_rgb, "SHR 640 Color RGB should stay crisp unblended White/Black");
+
+    dut->monitor_type = 1; // Composite NTSC: adjacent White+Black dither blends to 0x7F7F7F!
+    seek_hv(256, 0);
+    int gray_cnt = 0;
+    for (int h = 0; h < 912; h++) {
+        if (dut->H >= 60 && dut->H < 600 && rgb24() == 0x7F7F7F) gray_cnt++;
+        step_pix();
+    }
+    CHECK(gray_cnt > 500, "SHR 640 Composite dither failed to blend to 0x7F7F7F (count=%d)", gray_cnt);
+
+    // (C) PAL 50 Hz ($C02B[4]=1): 910 ticks/line (no $41 stretch) & centered 290-line visible frame (44 top + 200 active + 46 bottom)
+    init_defaults();
+    dut->C02BVAL = 0x18; // PAL 50 Hz
+    // Sync to V=256, H=0 (let 1 frame wrap into PAL v_load=200)
+    int guard = 0;
+    while (!(dut->V == 210 && dut->H == 0) && guard < 700000) { step_pix(); guard++; }
+    CHECK(dut->V == 210, "PAL v_load=200 failed to reach V=210!");
+    // Measure one full PAL scanline length from H=0 -> next H=0
+    int pal_line_ticks = 0;
+    int pal_h41_ticks = 0;
+    do {
+        if (dut->hchar == 0x41) pal_h41_ticks++;
+        step_pix();
+        pal_line_ticks++;
+    } while (dut->H != 0 && pal_line_ticks < 1000);
+    CHECK(pal_line_ticks == 910 && pal_h41_ticks == 14,
+          "PAL scanline expected 910 ticks (14-tick $41), got %d (%d)", pal_line_ticks, pal_h41_ticks);
+
+    // Count visible top border (V < 256), active (256..455), and bottom border (V >= 456) lines where geo_vb_out == 0
+    while (!(dut->V == 200 && dut->H == 0)) step_pix();
+    int top_vis = 0, act_vis = 0, bot_vis = 0;
+    for (int ln = 0; ln < 312; ln++) {
+        // Sample mid-line (H=200)
+        for (int h = 0; h < 200; h++) step_pix();
+        if (!dut->vblank) {
+            if (dut->V < 256)       top_vis++;
+            else if (dut->V < 456)  act_vis++;
+            else                    bot_vis++;
+        }
+        for (int h = 200; h < 910; h++) step_pix();
+    }
+    CHECK(top_vis == 44 && act_vis == 200 && bot_vis == 46,
+          "PAL vertical centering mismatch: top=%d active=%d bottom=%d (exp 44/200/46)",
+          top_vis, act_vis, bot_vis);
+    std::printf("  PASS: DHGR 14.318MHz Composite NTSC, SHR 640 Composite dither blend & PAL 910x312 centered geometry\n");
 }
 
 int main(int argc, char** argv) {
@@ -819,6 +940,7 @@ int main(int argc, char** argv) {
     test_hires40_halfpix_rgb_ntsc_and_rev0();
     test_video_geom_split_screen();
     test_mega2_vbl_irq_phase();
+    test_phase4_dhgr_composite_shr640_and_pal();
 
     delete dut;
     if (failures == 0) {

@@ -102,8 +102,13 @@ module emu (
         // Shares state with the ZipGS $C058-$C05F software interface.
         input [2:0] host_speed,
 
-        // ROM selection: 0=ROM3, 1=ROM1
+        // ROM selection: 0=ROM3, 1=ROM1; Fast RAM populated banks (default 128 = 8MB)
         input rom_select/*verilator public_flat*/,
+        input [7:0] ram_banks,
+        input [2:0] monitor_type,
+        input [2:0] midi_mode,
+        output      midi_tx,
+        input       midi_rx,
 
         // [31:0] - seconds since 1970-01-01 00:00:00, [32] - toggle with every change
         input [32:0] TIMESTAMP,
@@ -504,10 +509,14 @@ iigs  iigs(
         .AUDIO_L(AUDIO_L),
         .AUDIO_R(AUDIO_R),
         .audio_mode(2'd0),
-        .monitor_type(3'd0),
+        .monitor_type(monitor_type),
         .phasor_mode(phasor_mode),
         .phasor_slot_sel(phasor_slot_sel),
         .phasor_vol(phasor_vol),
+        .ram_banks(ram_banks == 8'd0 ? 8'd128 : ram_banks),
+        .midi_mode(midi_mode),
+        .midi_tx(midi_tx),
+        .midi_rx(midi_rx),
 
         // Serial (SCC Channel B = Modem by default with serial_port_printer=0; Channel A = Printer when 1)
         .UART_TXD(UART_TXD),

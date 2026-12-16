@@ -42,18 +42,19 @@ module P65C816
    output logic  VDA/*verilator public_flat*/,
    output logic  MLB/*verilator public_flat*/,
    output logic  VPB/*verilator public_flat*/,
-   output logic  I_FLAG  // P[2] (interrupt disable) — accelerator IRQ-delay tap
+   output logic  I_FLAG, // P[2] (interrupt disable) — accelerator IRQ-delay tap
+   input         COLD_RST
    );
 
-  logic [15:0]   A/*verilator public_flat*/;
-  logic [15:0]   X/*verilator public_flat*/;
-  logic [15:0]   Y/*verilator public_flat*/;
-  logic [15:0]   D/*verilator public_flat*/;
-  logic [15:0]   SP/*verilator public_flat*/;
-  logic [15:0]   T/*verilator public_flat*/;
-  logic [7:0]    PBR/*verilator public_flat*/;
-  logic [7:0]    DBR/*verilator public_flat*/;
-  logic [8:0]    P/*verilator public_flat*/;
+  logic [15:0]   A/*verilator public_flat*/ = 16'h0000;
+  logic [15:0]   X/*verilator public_flat*/ = 16'h0000;
+  logic [15:0]   Y/*verilator public_flat*/ = 16'h0000;
+  logic [15:0]   D/*verilator public_flat*/ = 16'h0000;
+  logic [15:0]   SP/*verilator public_flat*/ = 16'h0100;
+  logic [15:0]   T/*verilator public_flat*/ = 16'h0000;
+  logic [7:0]    PBR/*verilator public_flat*/ = 8'h00;
+  logic [7:0]    DBR/*verilator public_flat*/ = 8'h00;
+  logic [8:0]    P/*verilator public_flat*/ = 9'b100110100;
   logic [15:0]   PC/*verilator public_flat*/;
 
   logic [7:0]    DR;
@@ -331,13 +332,21 @@ module P65C816
    assign EF = P[8];
 
 
-   always @(posedge CLK or negedge RST_N)
+   always @(posedge CLK)
       if (RST_N == 1'b0)
       begin
-         A <= {16{1'b0}};
-         X <= {16{1'b0}};
-         Y <= {16{1'b0}};
-         SP <= 16'h0100;
+         // WDC W65C816S Table 7-1: warm /RES forces XH=0, YH=0, SH=$01 while
+         // preserving A/B, XL, YL, SL; cold/power-on reset zeros A, X, Y, SL.
+         if (COLD_RST) begin
+            A <= 16'h0000;
+            X <= 16'h0000;
+            Y <= 16'h0000;
+            SP <= 16'h0100;
+         end else begin
+            X[15:8] <= 8'h00;
+            Y[15:8] <= 8'h00;
+            SP[15:8] <= 8'h01;
+         end
          oldXF <= 1'b1;
       end
       else
@@ -474,9 +483,19 @@ module P65C816
       end
 
 
-   always @(posedge CLK or negedge RST_N)
-      if (RST_N == 1'b0)
-         P <= 9'b100110100;
+   always @(posedge CLK)
+      if (RST_N == 1'b0) begin
+         // WDC W65C816S Table 7-1: warm /RES sets E=1, M=1, X=1, D=0, I=1 and
+         // preserves N, V, Z, C. Cold power-on clears N, V, Z, C.
+         if (COLD_RST)
+            P <= 9'b100110100;
+         else begin
+            P[8]   <= 1'b1;
+            P[5:4] <= 2'b11;
+            P[3]   <= 1'b0;
+            P[2]   <= 1'b1;
+         end
+      end
       else
       begin
          if (EN == 1'b1 && !AbortInhibit)
@@ -563,21 +582,6 @@ module P65C816
                default :
                   ;
             endcase
-
-            // Debug: Track I flag (P[2]) changes (only on the cycle where P actually changes)
-            if (MC.LOAD_P == 3'b010) begin
-               // SEI or CLD (sets I=1, D=0)
-               //$display("I_FLAG_DEBUG: %02x:%04x SEI/CLD executed, P[2]: 0 -> 1 (IR=%02x STATE=%d)", PBR, PC, IR, STATE);
-            end
-            else if (MC.LOAD_P == 3'b011) begin
-               // PLP - restore P from stack
-               //$display("I_FLAG_DEBUG: %02x:%04x IR=%02x STATE=%d NextState=%d STATE_CTRL=%03b LAST_CYCLE=%d EN=%d PLP loads P, P[2]: %d -> %d (from stack=%02x)", PBR, PC, IR, STATE, NextState, MC.STATE_CTRL, LAST_CYCLE, EN, P[2], D_IN[2], D_IN);
-            end
-            else if (MC.LOAD_P == 3'b100 && IR[7:6] == 2'b01) begin
-               // CLI or SEI (IR[5] = new value)
-               //if (P[2] != IR[5])
-               //   $display("I_FLAG_DEBUG: %02x:%04x CLI/SEI executed, P[2]: %d -> %d (IR=%02x STATE=%d)", PBR, PC, P[2], IR[5], IR, STATE);
-            end
       end
 
 
@@ -855,9 +859,10 @@ module P65C816
          begin
             if (STATE == 4'b0001)
             begin
-               if (IR == 8'hCB)
-                  WAIExec <= 1'b1;
-               else if (IR == 8'hDB)
+               if (IR == 8'hCB) begin
+                  if (!(NMI_SYNC == 1'b1 | IRQ_N == 1'b0 | ABORT_N == 1'b0))
+                     WAIExec <= 1'b1;
+               end else if (IR == 8'hDB)
                   STPExec <= 1'b1;
             end
          end

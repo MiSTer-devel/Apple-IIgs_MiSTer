@@ -835,13 +835,17 @@ size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
 	return total;
 }
 
-// Frame a track's WOZ BITS into disk bytes (simple self-sync framer).
+// Frame a track's WOZ BITS into disk bytes (simple self-sync framer with wrap-around).
 static int frame_track(const uint8_t *bits, uint32_t bit_count, uint8_t *out, int out_cap)
 {
+	if (bit_count == 0) return 0;
 	int n = 0;
 	uint8_t reg = 0;
-	for (uint32_t i = 0; i < bit_count; i++) {
-		int bit = (bits[i >> 3] >> (7 - (i & 7))) & 1;
+	uint32_t extra = (bit_count < 12288U) ? bit_count : 12288U;
+	uint32_t limit = bit_count + extra;
+	for (uint32_t i = 0; i < limit; i++) {
+		uint32_t bi = (i >= bit_count) ? (i - bit_count) : i;
+		int bit = (bits[bi >> 3] >> (7 - (bi & 7))) & 1;
 		reg = (uint8_t)((reg << 1) | bit);
 		if (reg & 0x80) {
 			if (n < out_cap) out[n++] = reg;
@@ -874,6 +878,7 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *
 	int base = base_block_of_track(nt);
 	int want = sectors_per_region_35[region_of_track(nt)];
 	int got = 0;
+	uint16_t seen = 0;
 
 	int i = 0;
 	while (i + 3 < n && got < want) {
@@ -881,10 +886,11 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *
 			int dpos = i + 4;                        // skip mark(3) + spare(1)
 			if (dpos + 699 > n) break;
 			uint8_t lsec = un62(bytes[i + 3]);        // logical sector from spare byte
-			if (lsec < (uint8_t)want) {
+			if (lsec < (uint8_t)want && !(seen & (uint16_t)(1U << lsec))) {
 				uint8_t sec[512];
 				if (decode_data_35(bytes + dpos, sec)) {
 					memcpy(po + (size_t)(base + lsec) * 512, sec, 512);
+					seen |= (uint16_t)(1U << lsec);
 					got++;
 				}
 			}

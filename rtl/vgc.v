@@ -408,23 +408,6 @@ initial begin
     basis_r[3] = 8'h38; basis_g[3] = 8'h52; basis_b[3] = 8'h07; // Color 3
 end
 
-// 6-pixel shift register for authentic Apple II color detection
-reg [5:0] apple2_shift_reg;
-
-// Horizontal pixel counter for authentic Apple II color phase (modulo 4)
-// Use H counter with offset to maintain proper phase relationship
-reg [10:0] pixel_counter;
-// Color phase for NTSC artifact colors - needs to be aligned with actual Apple II timing
-// The base phase comes from H position with an offset for correct alignment.
-// Bit 7 of the hires byte (stored in graphics_color[0]) shifts the phase by 1,
-// selecting between violet/green (bit7=0) and blue/orange (bit7=1) palettes.
-wire [1:0] color_phase_base = (H[1:0] + 2'b11) & 2'b11; // Offset by 3 for base alignment
-wire [1:0] color_phase = (color_phase_base + {1'b0, graphics_color[0]}) & 2'b11;
-
-// Authentic Apple II tint consistency check
-wire consistent_tint = (apple2_shift_reg[0] == apple2_shift_reg[4]) & 
-                       (apple2_shift_reg[5] == apple2_shift_reg[1]);
-
 // --- Double hi-res 16-color decode (AppleColor RGB card behavior) ----------
 // Ported from gssquared displaypp (VideoScanGenerator_RGB + HiresColorTable):
 // an 11-bit sliding window over the 560-bit DHR pixel stream (oldest bit at
@@ -510,72 +493,23 @@ wire [11:0] dhr_rgb   = dhr_pal(dhr_color);
 //   monitor_type >= 2: Monochrome White (2), Green P31 (3), Amber P3 (4)
 wire eff_mono = (monitor_type == 3'd1) ? MONOCOLOR : (monitor_type >= 3'd2);
 
-// Apple II color generation logic
+// Apple II color generation logic (HIRES40 & Composite DHIRES are rendered via 24-bit hgr_rgb24 below)
 reg [7:0] apple2_r, apple2_g, apple2_b;
 always @(*) begin
-    if (hires_mode) begin
-        // Start with black background
-        apple2_r = 8'h00;
-        apple2_g = 8'h00;
-        apple2_b = 8'h00;
-
-        if (dhires_mode) begin
-            if (DHRG_MONO || eff_mono) begin
-                apple2_r = graphics_pixel ? 8'hff : 8'h00;
-                apple2_g = graphics_pixel ? 8'hff : 8'h00;
-                apple2_b = graphics_pixel ? 8'hff : 8'h00;
-            end else begin
-                // Color double-hi-res: AppleColor RGB 16-color decode (see the
-                // dhr_lut pipeline above). 6px decode latency; the dhires-color
-                // border window below is shifted to match.
-                apple2_r = {dhr_rgb[11:8], dhr_rgb[11:8]};
-                apple2_g = {dhr_rgb[7:4],  dhr_rgb[7:4]};
-                apple2_b = {dhr_rgb[3:0],  dhr_rgb[3:0]};
-            end
-        end
-        else if (eff_mono) begin
-            // Monochrome 280x192 Hi-Res (chroma disabled via $C021 or monochrome monitor):
-            // tap [2] aligns pixel j to BLE+5+j, matching color HIRES40 window exactly.
-            apple2_r = apple2_shift_reg[2] ? 8'hFF : 8'h00;
-            apple2_g = apple2_shift_reg[2] ? 8'hFF : 8'h00;
-            apple2_b = apple2_shift_reg[2] ? 8'hFF : 8'h00;
-        end
-        else if (consistent_tint) begin
-            // Regular hires with consistent tint: display color using basis vectors
-            // Add contributions from 4 adjacent pixels
-            if (apple2_shift_reg[3]) begin
-                apple2_r = apple2_r + basis_r[(color_phase + 1) & 2'b11];
-                apple2_g = apple2_g + basis_g[(color_phase + 1) & 2'b11];
-                apple2_b = apple2_b + basis_b[(color_phase + 1) & 2'b11];
-            end
-            if (apple2_shift_reg[4]) begin
-                apple2_r = apple2_r + basis_r[(color_phase + 2) & 2'b11];
-                apple2_g = apple2_g + basis_g[(color_phase + 2) & 2'b11];
-                apple2_b = apple2_b + basis_b[(color_phase + 2) & 2'b11];
-            end
-            if (apple2_shift_reg[1]) begin
-                apple2_r = apple2_r + basis_r[(color_phase + 3) & 2'b11];
-                apple2_g = apple2_g + basis_g[(color_phase + 3) & 2'b11];
-                apple2_b = apple2_b + basis_b[(color_phase + 3) & 2'b11];
-            end
-            if (apple2_shift_reg[2]) begin
-                apple2_r = apple2_r + basis_r[color_phase];
-                apple2_g = apple2_g + basis_g[color_phase];
-                apple2_b = apple2_b + basis_b[color_phase];
-            end
+    apple2_r = 8'h00;
+    apple2_g = 8'h00;
+    apple2_b = 8'h00;
+    if (hires_mode && dhires_mode) begin
+        if (DHRG_MONO || eff_mono) begin
+            apple2_r = graphics_pixel ? 8'hff : 8'h00;
+            apple2_g = graphics_pixel ? 8'hff : 8'h00;
+            apple2_b = graphics_pixel ? 8'hff : 8'h00;
         end else begin
-            // Tint is changing: display only black, gray, or white
-            case (apple2_shift_reg[3:2])
-                2'b11: begin apple2_r = 8'hFF; apple2_g = 8'hFF; apple2_b = 8'hFF; end // White
-                2'b01, 2'b10: begin apple2_r = 8'h80; apple2_g = 8'h80; apple2_b = 8'h80; end // Gray
-                default: begin apple2_r = 8'h00; apple2_g = 8'h00; apple2_b = 8'h00; end // Black
-            endcase
+            // Color double-hi-res (Color RGB mode): AppleColor RGB 16-color decode.
+            apple2_r = {dhr_rgb[11:8], dhr_rgb[11:8]};
+            apple2_g = {dhr_rgb[7:4],  dhr_rgb[7:4]};
+            apple2_b = {dhr_rgb[3:0],  dhr_rgb[3:0]};
         end
-    end else begin
-        // Not hi-res mode: use existing lores logic
-        apple2_r = 8'h00;
-        apple2_g = 8'h00;
-        apple2_b = 8'h00;
     end
 end
 
@@ -833,49 +767,51 @@ wire [11:0] iie_slow   = (!iie_txtwin || hires40_mode) ? BORGB :
                          GR          ? graphics_rgb :
                          textpixel   ? TRGB : BRGB;
 
-// HIRES40 finished pixel window: dhr_lut (with po=4, latched at BLE+6) and
-// dhr_win[8:3] produce subpixel j (0..559) at H = BLE+7+j (91..650), 2 ticks
-// later than BLE+5+j. A 2-stage output pipe aligns HIRES40 with the 4-stage
-// (r0 + centre_d[0..2]) IIe border/text/DHR pipe at H = 92..651 without moving
-// the FLOATBUS fetch schedule or border raster timing.
-wire        hgr_win         = iie_v && hires40_mode && (H >= BLE + 10'd7) && (H <= BRE + 10'd6);
-wire [1:0]  hgr_ntsc_phase  = (H[1:0] + 2'b01) & 2'b11;
-wire        hgr_ntsc_tint   = (dhr_win[8] == dhr_win[4]) && (dhr_win[3] == dhr_win[7]);
+// HIRES40 & Composite-NTSC DHIRES 24-bit finished pixel window:
+// At H = BLE+7+j (91..650), HIRES40 places subpixel j in dhr_win[6] (taps [8:3],
+// phase (H+1)&3) while DHIRES (1 dot earlier head-start + 70ns colorburst shift)
+// places subpixel j in dhr_win[7] (taps [9:4], phase (H+2)&3). Both share the
+// 2-stage hgr_d0->hgr_d1 pipe to land at output H = 93+j alongside centre_d[2].
+wire        dhr_comp_en     = GR && dhires_mode && !DHRG_MONO && (monitor_type == 3'd1) && !eff_mono;
+wire        hgr_win         = iie_v && (hires40_mode || dhr_comp_en) && (H >= BLE + 10'd7) && (H <= BRE + 10'd6);
+wire [5:0]  ntsc_taps       = dhires_mode ? dhr_win[9:4] : dhr_win[8:3];
+wire [1:0]  hgr_ntsc_phase  = (H[1:0] + (dhires_mode ? 2'b10 : 2'b01)) & 2'b11;
+wire        hgr_ntsc_tint   = (ntsc_taps[5] == ntsc_taps[1]) && (ntsc_taps[0] == ntsc_taps[4]);
 reg  [7:0]  hgr_ntsc_r, hgr_ntsc_g, hgr_ntsc_b;
 always @(*) begin
 	hgr_ntsc_r = 8'h00;
 	hgr_ntsc_g = 8'h00;
 	hgr_ntsc_b = 8'h00;
 	if (hgr_ntsc_tint) begin
-		if (dhr_win[5]) begin
+		if (ntsc_taps[2]) begin
 			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd1) & 2'b11];
 			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd1) & 2'b11];
 			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd1) & 2'b11];
 		end
-		if (dhr_win[4]) begin
+		if (ntsc_taps[1]) begin
 			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd2) & 2'b11];
 			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd2) & 2'b11];
 			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd2) & 2'b11];
 		end
-		if (dhr_win[7]) begin
+		if (ntsc_taps[4]) begin
 			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd3) & 2'b11];
 			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd3) & 2'b11];
 			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd3) & 2'b11];
 		end
-		if (dhr_win[6]) begin
+		if (ntsc_taps[3]) begin
 			hgr_ntsc_r = hgr_ntsc_r + basis_r[hgr_ntsc_phase];
 			hgr_ntsc_g = hgr_ntsc_g + basis_g[hgr_ntsc_phase];
 			hgr_ntsc_b = hgr_ntsc_b + basis_b[hgr_ntsc_phase];
 		end
 	end else begin
-		case ({dhr_win[5], dhr_win[6]})
+		case ({ntsc_taps[2], ntsc_taps[3]})
 			2'b11:         begin hgr_ntsc_r = 8'hFF; hgr_ntsc_g = 8'hFF; hgr_ntsc_b = 8'hFF; end
 			2'b01, 2'b10:  begin hgr_ntsc_r = 8'h80; hgr_ntsc_g = 8'h80; hgr_ntsc_b = 8'h80; end
 			default:       begin hgr_ntsc_r = 8'h00; hgr_ntsc_g = 8'h00; hgr_ntsc_b = 8'h00; end
 		endcase
 	end
 end
-wire [23:0] hgr_mono_rgb = !dhr_win[6]            ? 24'h000000 :
+wire [23:0] hgr_mono_rgb = !ntsc_taps[3]          ? 24'h000000 :
                            (monitor_type == 3'd3) ? 24'h3FFF3F :
                            (monitor_type == 3'd4) ? 24'hFFBE0F :
                                                     24'hFFFFFF;
@@ -974,9 +910,7 @@ begin
 			hgr_shift14 <= 14'd0;
 			hgr_prev_sub <= 1'b0;
 		end
-		apple2_shift_reg <= 6'b0;
 		graphics_pixel <= 1'b0;
-		pixel_counter <= 11'b0;
 		// Double hi-res head start (after the unconditional clear above so it
 		// wins): emit the first aux byte's bits 0/1 directly; the shift-register
 		// path takes over at bit 2 via the pre-shifted preload. video_data holds
@@ -1055,25 +989,6 @@ begin
 				end
 				graphics_pixel <= graphics_pix_shift[0];
 			end
-			
-			// Update Apple II 6-pixel shift register for color artifacting
-			apple2_shift_reg <= {graphics_pixel, apple2_shift_reg[5:1]};
-			
-			// Increment pixel counter for color phase (during active video)
-			// Mode-dependent boundaries: SHRG uses full width, Apple II modes are centered
-			if (SHRG) begin
-				// SHRG mode: use full 640-pixel width (within 704 visible area)
-				if (H >= BL && H < BR && V >= V_SCAN && V < BB)
-					pixel_counter <= pixel_counter + 1'b1;
-				else if (H < BL)
-					pixel_counter <= 11'b0; // Reset at start of each line
-			end else begin
-				// Apple II modes: 192 lines starting at V=16 (scanline 0 to 191)
-				if (H >= BLE && H < BRE && V >= V_SCAN && V < BBE)
-					pixel_counter <= pixel_counter + 1'b1;
-				else if (H < BLE)
-					pixel_counter <= 11'b0; // Reset at start of each line
-			end
 		end
 
 		xpos<=xpos+1'b1;
@@ -1148,7 +1063,6 @@ begin
 			graphics_pix_shift <= 8'b0;
 			hgr_shift14 <= 14'd0;
 			hgr_prev_sub <= 1'b0;
-			apple2_shift_reg <= 6'b0;
 			graphics_pixel <= 1'b0;
 			graphics_color <= 4'b0;  // Clear color to prevent stale palette lookups
 		end
@@ -1236,13 +1150,35 @@ wire [7:0]  b0_out = !eff_mono               ? b0 :
                      (monitor_type == 3'd4)  ? {4'b0000, mono_y[7:4]} :
                                                mono_y;
 reg [23:0] centre_d [0:6];
+reg [23:0] centre_d7;
+reg [7:0]  shr_640_pipe;
+reg        shr_640_r0;
+// Clock shr_640_r0 on free-running clk_vid (not ce_pix) to match r0's exact
+// latency on both dual-rate FPGA clk_vid (28.636 MHz, 0.5px before ce_pix) and
+// single-rate Verilator sim, so shr_640_pipe[6] aligns identically with
+// centre_d[6] (H=52..691) and never leaks into video_geom's SHR_END=692 border.
+always @(posedge clk_vid) begin
+	shr_640_r0 <= SHRG && scb[7] && (H >= (BL + 10'd1)) && (H <= BR) && (V >= V_SCAN) && (V < BB);
+end
 always @(posedge clk_vid) if (ce_pix) begin
+	shr_640_pipe <= {shr_640_pipe[6:0], shr_640_r0};
 	centre_d[0] <= {r0_out, g0_out, b0_out};
 	centre_d[1] <= centre_d[0]; centre_d[2] <= centre_d[1]; centre_d[3] <= centre_d[2];
 	centre_d[4] <= centre_d[3]; centre_d[5] <= centre_d[4]; centre_d[6] <= centre_d[5];
+	centre_d7   <= centre_d[6];
 end
-always @(*)
-	{R, G, B} = (!SHRG && hgr_win_d1) ? hgr_d1 : centre_d[(SHRG ? CENTRE_SHR : CENTRE_IIE) - 3'd1];
+wire shr_640_blend = SHRG && (monitor_type == 3'd1) && !MONOCOLOR && shr_640_pipe[6] && shr_640_pipe[7];
+wire [8:0] shr_bl_r = {1'b0, centre_d[6][23:16]} + {1'b0, centre_d7[23:16]};
+wire [8:0] shr_bl_g = {1'b0, centre_d[6][15:8]}  + {1'b0, centre_d7[15:8]};
+wire [8:0] shr_bl_b = {1'b0, centre_d[6][7:0]}   + {1'b0, centre_d7[7:0]};
+always @(*) begin
+	if (!SHRG && hgr_win_d1)
+		{R, G, B} = hgr_d1;
+	else if (shr_640_blend)
+		{R, G, B} = {shr_bl_r[8:1], shr_bl_g[8:1], shr_bl_b[8:1]};
+	else
+		{R, G, B} = centre_d[(SHRG ? CENTRE_SHR : CENTRE_IIE) - 3'd1];
+end
 
 
 //assign a = chrom_data_out[chpos_x[2:0]];
@@ -1365,9 +1301,9 @@ end
 
 
 // VBL Pulse Generation
-// Fire on the authentic Mega II VBL rising edge (V == BBE-1, H > H_M2_WRAP=645),
+// Fire on the authentic Mega II VBL rising edge (V == BBE-1, H > H_M2_WRAP=643),
 // matching $C019 (mega2_vbl) and $C02E/$C02F line-192 entry in video_timing.v.
-wire v_blank = ((V == (BBE - 9'd1)) && (H > 10'd645)) || (V >= BBE);
+wire v_blank = ((V == (BBE - 9'd1)) && (H > 10'd643)) || (V >= BBE);
 reg v_blank_d;
 always @(posedge clk_vid) if(ce_pix) v_blank_d <= v_blank;
 assign vbl_irq = v_blank & ~v_blank_d;

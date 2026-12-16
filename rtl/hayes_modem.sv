@@ -286,16 +286,29 @@ module hayes_modem #(
     reg [7:0]  s_regs [0:15];
     reg [7:0]  s_ext_reg;
 
-    reg [7:0]  cmd_buf  [0:63];
-    reg [7:0]  last_buf [0:63];
+    // 256-byte M10K scratchpad:
+    //   [0x00..0x3F] cmd_buf, [0x40..0x7F] last_buf,
+    //   [0x80..0xBF] dial_raw, [0xC0..0xFF] dial_out
+    (* ramstyle = "M10K, no_rw_check" *) reg [7:0] scratch_ram [0:255];
+    reg [7:0]  scratch_q;
+    reg        scratch_we;
+    reg [7:0]  scratch_waddr;
+    reg [7:0]  scratch_wdata;
+    reg [7:0]  scratch_raddr;
+
+    reg [7:0]  cmd_h0, cmd_h1, cmd_h2;
+    reg [1:0]  last_wr_step;
+    reg [5:0]  last_wr_idx;
+    reg [7:0]  last_wr_byte;
+
     reg [6:0]  cmd_len, last_len, active_len;
     reg        use_last_buf;
     reg [6:0]  parse_idx;
     reg        prev_was_a;
-
-    wire [7:0] cur_cmd_ch = use_last_buf ? last_buf[parse_idx[5:0]] : cmd_buf[parse_idx[5:0]];
-    wire [7:0] nxt_cmd_ch = use_last_buf ? last_buf[parse_idx[5:0] + 6'd1] : cmd_buf[parse_idx[5:0] + 6'd1];
-    wire [7:0] nx2_cmd_ch = use_last_buf ? last_buf[parse_idx[5:0] + 6'd2] : cmd_buf[parse_idx[5:0] + 6'd2];
+    reg [1:0]  pf_step;
+    reg [7:0]  cur_cmd_ch;
+    reg [7:0]  nxt_cmd_ch;
+    wire [7:0] nx2_cmd_ch = scratch_q;
 
     reg [3:0] scc_rate_id;
     always @(*) begin
@@ -608,8 +621,8 @@ module hayes_modem #(
     // =========================================================================
     // 5. Sequential 1-Char-Per-Clock Dial Translator Registers
     // =========================================================================
-    reg [7:0] dial_raw [0:63];
-    reg [7:0] dial_out [0:63];
+    reg [7:0] dial_raw0, dial_raw1;
+    reg       dial_short_mode;
     reg [6:0] dial_rlen, dial_bi, dial_len, dial_pos;
     reg       dial_has_alpha, dial_has_dot, dial_has_colon;
     reg [3:0] dial_sep_cnt, dial_seg_idx;
@@ -623,8 +636,38 @@ module hayes_modem #(
     endfunction
     wire [7:0] cur_cmd_up = to_upper(cur_cmd_ch);
 
-    wire [7:0] dial_cur_raw = dial_raw[dial_bi[5:0]];
-    wire [7:0] dial_nxt_raw = dial_raw[dial_bi[5:0] + 6'd1];
+    reg  [7:0] dial_cur_raw;
+    wire [7:0] dial_nxt_raw = scratch_q;
+
+    always @(*) begin
+        scratch_raddr = {1'b0, use_last_buf, parse_idx[5:0]};
+        case (m_state)
+            M_PARSE_CMD, M_DIAL_SCAN: begin
+                case (pf_step)
+                    2'd0: scratch_raddr = {1'b0, use_last_buf, parse_idx[5:0]};
+                    2'd1: scratch_raddr = {1'b0, use_last_buf, parse_idx[5:0] + 6'd1};
+                    default: scratch_raddr = {1'b0, use_last_buf, parse_idx[5:0] + 6'd2};
+                endcase
+            end
+            M_DIAL_BUILD: begin
+                if (pf_step == 2'd0)
+                    scratch_raddr = {2'b10, dial_bi[5:0]};
+                else
+                    scratch_raddr = {2'b10, dial_bi[5:0] + 6'd1};
+            end
+            M_DIAL_SEND: begin
+                scratch_raddr = {2'b11, dial_pos[5:0]};
+            end
+            default: ;
+        endcase
+    end
+
+    wire [7:0] scratch_mux_addr = scratch_we ? scratch_waddr : scratch_raddr;
+    always @(posedge clk) begin
+        if (scratch_we)
+            scratch_ram[scratch_mux_addr] <= scratch_wdata;
+        scratch_q <= scratch_ram[scratch_mux_addr];
+    end
 
     // =========================================================================
     // 6. Zero-Array Streaming RFC 854 Telnet IAC Engine & +++ Escape Detector
@@ -710,7 +753,7 @@ module hayes_modem #(
                                   (GUARD_TICKS == 14318181) ? ({20'd0, s_regs[12]} * 28'd286364) :
                                   GUARD_DEF_TICKS;
 
-    reg [7:0]  hps_line [0:31];
+    reg [7:0]  hps_line [0:6];
     reg [4:0]  hps_llen;
     reg [27:0] state_timer;
     reg [27:0] dtr_hold_timer;
@@ -772,10 +815,11 @@ module hayes_modem #(
     // 7. Main Synchronous Control Loop
     // =========================================================================
     always @(posedge clk) begin
-        dte_tx_wr <= 1'b0;
-        hps_tx_wr <= 1'b0;
-        rx_push   <= 1'b0;
-        tx_push   <= 1'b0;
+        dte_tx_wr  <= 1'b0;
+        hps_tx_wr  <= 1'b0;
+        rx_push    <= 1'b0;
+        tx_push    <= 1'b0;
+        scratch_we <= 1'b0;
 
         if (reset || !enable) begin
             m_state           <= M_BOOT_INIT;
@@ -791,6 +835,19 @@ module hayes_modem #(
             active_len        <= 7'd0;
             use_last_buf      <= 1'b0;
             prev_was_a        <= 1'b0;
+            pf_step           <= 2'd0;
+            cur_cmd_ch        <= 8'h00;
+            nxt_cmd_ch        <= 8'h00;
+            dial_cur_raw      <= 8'h00;
+            dial_raw0         <= 8'h00;
+            dial_raw1         <= 8'h00;
+            dial_short_mode   <= 1'b0;
+            cmd_h0            <= 8'h00;
+            cmd_h1            <= 8'h00;
+            cmd_h2            <= 8'h00;
+            last_wr_step      <= 2'd0;
+            last_wr_idx       <= 6'd0;
+            last_wr_byte      <= 8'h00;
             dtr_seen_high     <= 1'b0;
             prev_dtr_high     <= 1'b0;
             hps_carrier_seen  <= 1'b0;
@@ -830,6 +887,23 @@ module hayes_modem #(
             nv_amp_h   <= 2'd1;  nv_amp_r  <= 2'd2; nv_telnet  <= 1'b1;
             nv_s0      <= 8'd0;  nv_s2     <= 8'd43; nv_s12    <= 8'd50;
         end else begin
+            if (last_wr_step == 2'd2) begin
+                scratch_we    <= 1'b1;
+                scratch_waddr <= 8'h40;
+                scratch_wdata <= "A";
+                last_wr_step  <= 2'd3;
+            end else if (last_wr_step == 2'd3) begin
+                scratch_we    <= 1'b1;
+                scratch_waddr <= 8'h41;
+                scratch_wdata <= "T";
+                last_wr_step  <= 2'd0;
+            end else if (last_wr_step == 2'd1) begin
+                scratch_we    <= 1'b1;
+                scratch_waddr <= {2'b01, last_wr_idx};
+                scratch_wdata <= last_wr_byte;
+                last_wr_step  <= 2'd0;
+            end
+
             if (rx_push && !rx_full) rx_wptr <= rx_wptr + 11'd1;
             if (tx_push && !tx_full) tx_wptr <= tx_wptr + 9'd1;
 
@@ -961,7 +1035,7 @@ module hayes_modem #(
                             hps_llen <= 5'd0;
                         end
                     end else if (hps_rx_byte != 8'h0D && hps_llen < 5'd30) begin
-                        hps_line[hps_llen] <= to_upper(hps_rx_byte);
+                        if (hps_llen < 5'd7) hps_line[hps_llen[2:0]] <= to_upper(hps_rx_byte);
                         hps_llen           <= hps_llen + 5'd1;
                     end
                 end
@@ -1000,7 +1074,7 @@ module hayes_modem #(
                             hps_llen <= 5'd0;
                         end
                     end else if (hps_rx_byte != 8'h0D && hps_llen < 5'd30) begin
-                        hps_line[hps_llen] <= to_upper(hps_rx_byte);
+                        if (hps_llen < 5'd7) hps_line[hps_llen[2:0]] <= to_upper(hps_rx_byte);
                         hps_llen           <= hps_llen + 5'd1;
                     end
                 end
@@ -1232,9 +1306,12 @@ module hayes_modem #(
 
                     if (dte_rx_stb) begin
                         if (cmd_len == 7'd0 && (to_upper(dte_rx_byte) == "A")) begin
-                            prev_was_a <= 1'b1;
-                            cmd_buf[0] <= "A";
-                            cmd_len    <= 7'd1;
+                            prev_was_a    <= 1'b1;
+                            cmd_h0        <= "A";
+                            scratch_we    <= 1'b1;
+                            scratch_waddr <= 8'h00;
+                            scratch_wdata <= "A";
+                            cmd_len       <= 7'd1;
                             if (cfg_echo) begin dte_echo_char <= dte_rx_byte; dte_echo_pending <= 1'b1; end
                         end else if (cmd_len == 7'd1 && prev_was_a && dte_rx_byte == "/") begin
                             prev_was_a <= 1'b0;
@@ -1244,6 +1321,7 @@ module hayes_modem #(
                                 use_last_buf      <= 1'b1;
                                 active_len        <= last_len;
                                 parse_idx         <= 7'd2;
+                                pf_step           <= 2'd0;
                                 parse_substate    <= 4'd0;
                                 pending_resp_code <= R_OK;
                                 do_hangup_req     <= 1'b0;
@@ -1260,11 +1338,12 @@ module hayes_modem #(
                             if (dte_rx_byte == s_regs[3]) begin
                                 if (cfg_echo) begin dte_echo_char <= dte_rx_byte; dte_echo_pending <= 1'b1; end
                                 if (cmd_len >= 7'd2 &&
-                                    to_upper(cmd_buf[0]) == "A" && to_upper(cmd_buf[1]) == "T") begin
+                                    to_upper(cmd_h0) == "A" && to_upper(cmd_h1) == "T") begin
                                     last_len          <= cmd_len;
                                     use_last_buf      <= 1'b0;
                                     active_len        <= cmd_len;
                                     parse_idx         <= 7'd2;
+                                    pf_step           <= 2'd0;
                                     parse_substate    <= 4'd0;
                                     pending_resp_code <= R_OK;
                                     do_hangup_req     <= 1'b0;
@@ -1284,20 +1363,28 @@ module hayes_modem #(
                                 // ignore non-'A'
                             end else if (cmd_len == 7'd1 && to_upper(dte_rx_byte) != "T") begin
                                 if (to_upper(dte_rx_byte) == "A") begin
-                                    cmd_buf[0] <= "A";
-                                    cmd_len    <= 7'd1;
-                                    prev_was_a <= 1'b1;
+                                    cmd_h0        <= "A";
+                                    scratch_we    <= 1'b1;
+                                    scratch_waddr <= 8'h00;
+                                    scratch_wdata <= "A";
+                                    cmd_len       <= 7'd1;
+                                    prev_was_a    <= 1'b1;
                                 end else begin
                                     cmd_len <= 7'd0;
                                 end
                                 if (cfg_echo) begin dte_echo_char <= dte_rx_byte; dte_echo_pending <= 1'b1; end
                             end else if (cmd_len < 7'd63) begin
-                                cmd_buf[cmd_len[5:0]] <= dte_rx_byte;
+                                scratch_we    <= 1'b1;
+                                scratch_waddr <= {2'b00, cmd_len[5:0]};
+                                scratch_wdata <= dte_rx_byte;
+                                if (cmd_len == 7'd1) cmd_h1 <= dte_rx_byte;
+                                if (cmd_len == 7'd2) cmd_h2 <= dte_rx_byte;
                                 if (cmd_len == 7'd1) begin
-                                    last_buf[0] <= "A";
-                                    last_buf[1] <= "T";
+                                    last_wr_step <= 2'd2;
                                 end else begin
-                                    last_buf[cmd_len[5:0]] <= dte_rx_byte;
+                                    last_wr_step <= 2'd1;
+                                    last_wr_idx  <= cmd_len[5:0];
+                                    last_wr_byte <= dte_rx_byte;
                                 end
                                 cmd_len <= cmd_len + 7'd1;
                                 if (cfg_echo) begin dte_echo_char <= dte_rx_byte; dte_echo_pending <= 1'b1; end
@@ -1313,8 +1400,8 @@ module hayes_modem #(
                         if (cfg_echo) begin dte_echo_char <= dte_rx_byte; dte_echo_pending <= 1'b1; end
                         if (dte_rx_byte == s_regs[3]) begin
                             if (cmd_len >= 7'd3 &&
-                                to_upper(cmd_buf[0]) == "A" && to_upper(cmd_buf[1]) == "T" &&
-                                to_upper(cmd_buf[2]) == "A") begin
+                                to_upper(cmd_h0) == "A" && to_upper(cmd_h1) == "T" &&
+                                to_upper(cmd_h2) == "A") begin
                                 cmd_len      <= 7'd0;
                                 hps_llen     <= 5'd0;
                                 guard_timer  <= 28'd0;
@@ -1324,8 +1411,8 @@ module hayes_modem #(
                                 resp_step    <= 6'd0;
                                 m_state      <= M_EMIT_RESP;
                             end else if (cmd_len >= 7'd3 &&
-                                         to_upper(cmd_buf[0]) == "A" && to_upper(cmd_buf[1]) == "T" &&
-                                         to_upper(cmd_buf[2]) == "H") begin
+                                         to_upper(cmd_h0) == "A" && to_upper(cmd_h1) == "T" &&
+                                         to_upper(cmd_h2) == "H") begin
                                 cmd_len      <= 7'd0;
                                 hps_dtr_n    <= 1'b1;
                                 state_timer  <= 28'd0;
@@ -1339,8 +1426,13 @@ module hayes_modem #(
                         end else if (dte_rx_byte == s_regs[5] || dte_rx_byte == 8'h7F) begin
                             if (cmd_len > 7'd0) cmd_len <= cmd_len - 7'd1;
                         end else if (dte_rx_byte != s_regs[4] && cmd_len < 7'd63) begin
-                            cmd_buf[cmd_len[5:0]] <= dte_rx_byte;
-                            cmd_len               <= cmd_len + 7'd1;
+                            scratch_we    <= 1'b1;
+                            scratch_waddr <= {2'b00, cmd_len[5:0]};
+                            scratch_wdata <= dte_rx_byte;
+                            if (cmd_len == 7'd0) cmd_h0 <= dte_rx_byte;
+                            if (cmd_len == 7'd1) cmd_h1 <= dte_rx_byte;
+                            if (cmd_len == 7'd2) cmd_h2 <= dte_rx_byte;
+                            cmd_len <= cmd_len + 7'd1;
                         end
                     end else if (state_timer >= RING_HOLD_TICKS) begin
                         state_timer <= 28'd0;
@@ -1370,6 +1462,18 @@ module hayes_modem #(
                 end
 
                 M_PARSE_CMD: begin
+                    if (scratch_we) begin
+                        // wait 1 tick for pending scratch_ram write to commit
+                    end else if (pf_step == 2'd0) begin
+                        pf_step <= 2'd1;
+                    end else if (pf_step == 2'd1) begin
+                        cur_cmd_ch <= scratch_q;
+                        pf_step    <= 2'd2;
+                    end else if (pf_step == 2'd2) begin
+                        nxt_cmd_ch <= scratch_q;
+                        pf_step    <= 2'd3;
+                    end else begin
+                        pf_step <= 2'd0;
                     if (parse_idx < active_len && cur_cmd_ch == " ") begin
                         parse_idx <= parse_idx + 7'd1;
                     end else if (parse_substate == 4'd0) begin
@@ -1623,19 +1727,18 @@ module hayes_modem #(
                             if (m_state == M_PARSE_CMD) parse_substate <= 4'd0;
                         end
                     end
+                    end
                 end
 
                 M_DIAL_SCAN: begin
                     if (parse_idx >= active_len || dial_rlen >= 7'd54) begin
-                        dial_out[0]   <= "A";
-                        dial_out[1]   <= "T";
-                        dial_out[2]   <= "D";
-                        dial_out[3]   <= "T";
-                        dial_len      <= 7'd4;
-                        dial_bi       <= 7'd0;
-                        dial_seg_idx  <= 4'd0;
-                        dial_seg_nz   <= 1'b0;
-                        dial_emit_sep <= 1'b0;
+                        dial_short_mode <= 1'b0;
+                        dial_len        <= 7'd4;
+                        dial_bi         <= 7'd0;
+                        pf_step         <= 2'd0;
+                        dial_seg_idx    <= 4'd0;
+                        dial_seg_nz     <= 1'b0;
+                        dial_emit_sep   <= 1'b0;
                         if (dial_rlen == 7'd0) begin
                             m_after_emit <= M_CMD_IDLE;
                             resp_code    <= R_OK;
@@ -1644,7 +1747,18 @@ module hayes_modem #(
                         end else begin
                             m_state <= M_DIAL_BUILD;
                         end
+                    end else if (scratch_we) begin
+                        // wait 1 tick for pending scratch_ram write to commit
+                    end else if (pf_step == 2'd0) begin
+                        pf_step <= 2'd1;
+                    end else if (pf_step == 2'd1) begin
+                        cur_cmd_ch <= scratch_q;
+                        pf_step    <= 2'd2;
+                    end else if (pf_step == 2'd2) begin
+                        nxt_cmd_ch <= scratch_q;
+                        pf_step    <= 2'd3;
                     end else begin
+                        pf_step   <= 2'd0;
                         parse_idx <= parse_idx + 7'd1;
                         if (dial_rlen == 7'd0 &&
                             (to_upper(cur_cmd_ch) == "T" || to_upper(cur_cmd_ch) == "P" ||
@@ -1653,9 +1767,12 @@ module hayes_modem #(
                         end else if (cur_cmd_ch == ";" || cur_cmd_ch == "(" || cur_cmd_ch == ")") begin
                         end else if (cur_cmd_ch == " ") begin
                             if ((dial_has_dot || dial_has_alpha) && !dial_has_colon && dial_rlen > 7'd0) begin
-                                dial_raw[dial_rlen[5:0]] <= ":";
-                                dial_rlen                <= dial_rlen + 7'd1;
-                                dial_has_colon           <= 1'b1;
+                                scratch_we    <= 1'b1;
+                                scratch_waddr <= {2'b10, dial_rlen[5:0]};
+                                scratch_wdata <= ":";
+                                if (dial_rlen == 7'd1) dial_raw1 <= ":";
+                                dial_rlen      <= dial_rlen + 7'd1;
+                                dial_has_colon <= 1'b1;
                             end
                         end else begin
                             if ((cur_cmd_ch >= "A" && cur_cmd_ch <= "Z") ||
@@ -1664,8 +1781,12 @@ module hayes_modem #(
                             if (cur_cmd_ch == ":") dial_has_colon <= 1'b1;
                             if (cur_cmd_ch == "*" || cur_cmd_ch == "#" || cur_cmd_ch == "-")
                                 dial_sep_cnt <= (dial_sep_cnt < 4'd15) ? (dial_sep_cnt + 4'd1) : 4'd15;
-                            dial_raw[dial_rlen[5:0]] <= cur_cmd_ch;
-                            dial_rlen                <= dial_rlen + 7'd1;
+                            scratch_we    <= 1'b1;
+                            scratch_waddr <= {2'b10, dial_rlen[5:0]};
+                            scratch_wdata <= cur_cmd_ch;
+                            if (dial_rlen == 7'd0) dial_raw0 <= cur_cmd_ch;
+                            if (dial_rlen == 7'd1) dial_raw1 <= cur_cmd_ch;
+                            dial_rlen <= dial_rlen + 7'd1;
                         end
                     end
                 end
@@ -1673,64 +1794,85 @@ module hayes_modem #(
                 M_DIAL_BUILD: begin
                     if (!dial_has_alpha && !dial_has_dot && !dial_has_colon &&
                         dial_sep_cnt == 4'd0 && dial_rlen <= 7'd2) begin
-                        if (dial_rlen == 7'd1) begin
-                            dial_out[4] <= "0"; dial_out[5] <= "0"; dial_out[6] <= dial_raw[0];
-                        end else begin
-                            dial_out[4] <= "0"; dial_out[5] <= dial_raw[0]; dial_out[6] <= dial_raw[1];
-                        end
-                        dial_out[7] <= 8'h0D;
-                        dial_len    <= 7'd8;
-                        dial_pos    <= 7'd0;
-                        m_state     <= M_DIAL_SEND;
+                        dial_short_mode <= 1'b1;
+                        dial_len        <= 7'd8;
+                        dial_pos        <= 7'd0;
+                        pf_step         <= 2'd0;
+                        m_state         <= M_DIAL_SEND;
                     end else if (dial_bi >= dial_rlen) begin
-                        dial_out[dial_len[5:0]] <= 8'h0D;
-                        dial_len                <= dial_len + 7'd1;
-                        dial_pos                <= 7'd0;
-                        m_state                 <= M_DIAL_SEND;
-                    end else if (!dial_has_alpha && !dial_has_dot && !dial_has_colon &&
-                                 (dial_sep_cnt == 4'd3 || dial_sep_cnt == 4'd4)) begin
-                        dial_bi <= dial_bi + 7'd1;
-                        if (dial_cur_raw == "*" || dial_cur_raw == "#" || dial_cur_raw == "-") begin
-                            dial_out[dial_len[5:0]] <= (dial_seg_idx == 4'd3) ? ":" : ".";
-                            dial_len                <= dial_len + 7'd1;
-                            dial_seg_idx            <= dial_seg_idx + 4'd1;
-                            dial_seg_nz             <= 1'b0;
-                        end else if (dial_cur_raw == "0" && !dial_seg_nz &&
-                                     (dial_bi + 7'd1 < dial_rlen) && is_digit(dial_nxt_raw)) begin
-                        end else begin
-                            if (dial_cur_raw != "0") dial_seg_nz <= 1'b1;
-                            dial_out[dial_len[5:0]] <= dial_cur_raw;
-                            dial_len                <= dial_len + 7'd1;
-                        end
-                    end else if (!dial_has_alpha && !dial_has_dot && !dial_has_colon &&
-                                 dial_sep_cnt == 4'd0 && dial_rlen >= 7'd12 && dial_rlen <= 7'd17) begin
-                        if (dial_emit_sep) begin
-                            dial_out[dial_len[5:0]] <= (dial_bi == 7'd12) ? ":" : ".";
-                            dial_len                <= dial_len + 7'd1;
-                            dial_seg_nz             <= 1'b0;
-                            dial_emit_sep           <= 1'b0;
-                        end else begin
+                        scratch_we    <= 1'b1;
+                        scratch_waddr <= {2'b11, dial_len[5:0]};
+                        scratch_wdata <= 8'h0D;
+                        dial_len      <= dial_len + 7'd1;
+                        dial_pos      <= 7'd0;
+                        pf_step       <= 2'd0;
+                        m_state       <= M_DIAL_SEND;
+                    end else if (scratch_we) begin
+                        // wait 1 tick for pending scratch_ram write to commit
+                    end else if (pf_step == 2'd0) begin
+                        pf_step <= 2'd1;
+                    end else if (pf_step == 2'd1) begin
+                        dial_cur_raw <= scratch_q;
+                        pf_step      <= 2'd2;
+                    end else begin
+                        pf_step <= 2'd0;
+                        if (!dial_has_alpha && !dial_has_dot && !dial_has_colon &&
+                            (dial_sep_cnt == 4'd3 || dial_sep_cnt == 4'd4)) begin
                             dial_bi <= dial_bi + 7'd1;
-                            if (dial_bi == 7'd2 || dial_bi == 7'd5 || dial_bi == 7'd8 || dial_bi == 7'd11) begin
-                                dial_out[dial_len[5:0]] <= dial_cur_raw;
-                                dial_len                <= dial_len + 7'd1;
-                                if (dial_bi + 7'd1 < dial_rlen) dial_emit_sep <= 1'b1;
-                            end else if (dial_cur_raw == "0" && !dial_seg_nz && (dial_bi + 7'd1 < dial_rlen)) begin
+                            if (dial_cur_raw == "*" || dial_cur_raw == "#" || dial_cur_raw == "-") begin
+                                scratch_we    <= 1'b1;
+                                scratch_waddr <= {2'b11, dial_len[5:0]};
+                                scratch_wdata <= (dial_seg_idx == 4'd3) ? ":" : ".";
+                                dial_len      <= dial_len + 7'd1;
+                                dial_seg_idx  <= dial_seg_idx + 4'd1;
+                                dial_seg_nz   <= 1'b0;
+                            end else if (dial_cur_raw == "0" && !dial_seg_nz &&
+                                         (dial_bi + 7'd1 < dial_rlen) && is_digit(dial_nxt_raw)) begin
                             end else begin
                                 if (dial_cur_raw != "0") dial_seg_nz <= 1'b1;
-                                dial_out[dial_len[5:0]] <= dial_cur_raw;
-                                dial_len                <= dial_len + 7'd1;
+                                scratch_we    <= 1'b1;
+                                scratch_waddr <= {2'b11, dial_len[5:0]};
+                                scratch_wdata <= dial_cur_raw;
+                                dial_len      <= dial_len + 7'd1;
                             end
-                        end
-                    end else begin
-                        dial_bi <= dial_bi + 7'd1;
-                        if (dial_cur_raw == "*" && (dial_has_alpha || dial_has_dot) && !dial_has_colon) begin
-                            dial_out[dial_len[5:0]] <= ":";
-                            dial_has_colon          <= 1'b1;
+                        end else if (!dial_has_alpha && !dial_has_dot && !dial_has_colon &&
+                                     dial_sep_cnt == 4'd0 && dial_rlen >= 7'd12 && dial_rlen <= 7'd17) begin
+                            if (dial_emit_sep) begin
+                                scratch_we    <= 1'b1;
+                                scratch_waddr <= {2'b11, dial_len[5:0]};
+                                scratch_wdata <= (dial_bi == 7'd12) ? ":" : ".";
+                                dial_len      <= dial_len + 7'd1;
+                                dial_seg_nz   <= 1'b0;
+                                dial_emit_sep <= 1'b0;
+                            end else begin
+                                dial_bi <= dial_bi + 7'd1;
+                                if (dial_bi == 7'd2 || dial_bi == 7'd5 || dial_bi == 7'd8 || dial_bi == 7'd11) begin
+                                    scratch_we    <= 1'b1;
+                                    scratch_waddr <= {2'b11, dial_len[5:0]};
+                                    scratch_wdata <= dial_cur_raw;
+                                    dial_len      <= dial_len + 7'd1;
+                                    if (dial_bi + 7'd1 < dial_rlen) dial_emit_sep <= 1'b1;
+                                end else if (dial_cur_raw == "0" && !dial_seg_nz && (dial_bi + 7'd1 < dial_rlen)) begin
+                                end else begin
+                                    if (dial_cur_raw != "0") dial_seg_nz <= 1'b1;
+                                    scratch_we    <= 1'b1;
+                                    scratch_waddr <= {2'b11, dial_len[5:0]};
+                                    scratch_wdata <= dial_cur_raw;
+                                    dial_len      <= dial_len + 7'd1;
+                                end
+                            end
                         end else begin
-                            dial_out[dial_len[5:0]] <= dial_cur_raw;
+                            dial_bi       <= dial_bi + 7'd1;
+                            scratch_we    <= 1'b1;
+                            scratch_waddr <= {2'b11, dial_len[5:0]};
+                            if (dial_cur_raw == "*" && (dial_has_alpha || dial_has_dot) && !dial_has_colon) begin
+                                scratch_wdata  <= ":";
+                                dial_has_colon <= 1'b1;
+                            end else begin
+                                scratch_wdata <= dial_cur_raw;
+                            end
+                            dial_len <= dial_len + 7'd1;
                         end
-                        dial_len <= dial_len + 7'd1;
                     end
                 end
 
@@ -1738,10 +1880,31 @@ module hayes_modem #(
                     if (dtr_hold_timer == 28'd0) begin
                         hps_dtr_n <= 1'b0;
                         if (dial_pos < dial_len) begin
-                            if (!tx_full && !tx_push) begin
+                            if (dial_pos < 7'd4 || dial_short_mode) begin
+                                if (!tx_full && !tx_push) begin
+                                    tx_push  <= 1'b1;
+                                    dial_pos <= dial_pos + 7'd1;
+                                    pf_step  <= 2'd0;
+                                    case (dial_pos[2:0])
+                                        3'd0: tx_push_data <= "A";
+                                        3'd1: tx_push_data <= "T";
+                                        3'd2: tx_push_data <= "D";
+                                        3'd3: tx_push_data <= "T";
+                                        3'd4: tx_push_data <= "0";
+                                        3'd5: tx_push_data <= (dial_rlen == 7'd1) ? "0" : dial_raw0;
+                                        3'd6: tx_push_data <= (dial_rlen == 7'd1) ? dial_raw0 : dial_raw1;
+                                        default: tx_push_data <= 8'h0D;
+                                    endcase
+                                end
+                            end else if (scratch_we) begin
+                        // wait 1 tick for pending scratch_ram write to commit
+                    end else if (pf_step == 2'd0) begin
+                                pf_step <= 2'd1;
+                            end else if (!tx_full && !tx_push) begin
                                 tx_push      <= 1'b1;
-                                tx_push_data <= dial_out[dial_pos[5:0]];
+                                tx_push_data <= scratch_q;
                                 dial_pos     <= dial_pos + 7'd1;
+                                pf_step      <= 2'd0;
                             end
                         end else begin
                             hps_llen    <= 5'd0;
@@ -1805,7 +1968,7 @@ module hayes_modem #(
                                 hps_llen <= 5'd0;
                             end
                         end else if (hps_rx_byte != 8'h0D && hps_llen < 5'd30) begin
-                            hps_line[hps_llen] <= to_upper(hps_rx_byte);
+                            if (hps_llen < 5'd7) hps_line[hps_llen[2:0]] <= to_upper(hps_rx_byte);
                             hps_llen           <= hps_llen + 5'd1;
                         end
                     end

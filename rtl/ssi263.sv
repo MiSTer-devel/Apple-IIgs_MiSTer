@@ -82,9 +82,8 @@ module ssi263 #(
     endfunction
 
     // -------------------------------------------------------------------------
-    // 512-Byte (64 x 8) SSI-263A/AP Calibrated Phoneme Parameter ROM (0 M10K)
+    // 512-Byte (64 x 8) SSI-263A/AP Calibrated Phoneme Parameter ROM (1 M10K)
     // -------------------------------------------------------------------------
-    (* romstyle = "logic" *)
     function [7:0] phoneme_rom(input [8:0] a);
         begin
             case (a)
@@ -566,7 +565,17 @@ module ssi263 #(
     wire [2:0] next_selector   = (next_scan_phase == 4'd0) ? (ctrl_selector + 3'd1) : ctrl_selector;
     wire       promote_windows = (next_scan_phase == 4'd0) && (ctrl_selector == 3'd3);
 
-    wire [7:0] rom_byte_cur = phoneme_rom({r0[5:0], next_selector});
+    (* ramstyle = "M10K" *) reg [7:0] phoneme_mem [0:511];
+    integer rom_init_i;
+    initial begin
+        for (rom_init_i = 0; rom_init_i < 512; rom_init_i = rom_init_i + 1)
+            phoneme_mem[rom_init_i] = phoneme_rom(rom_init_i[8:0]);
+    end
+
+    reg [7:0] rom_byte_cur;
+    always @(posedge clk) begin
+        rom_byte_cur <= phoneme_mem[{r0[5:0], next_selector}];
+    end
     wire [3:0] rom_nib_hi   = rom_byte_cur[7:4];
     wire [3:0] rom_flags    = rom_byte_cur[3:0];
 

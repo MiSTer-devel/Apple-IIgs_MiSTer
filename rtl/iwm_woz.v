@@ -806,7 +806,7 @@ module iwm_woz (
     // just retries -- like a real head over a still-settling disk.
     // A/B EXPERIMENT (2026-07-10): playback gate DISABLED — HW went 0/5 with it
     // (sim passes either way). Re-enable by ANDing WOZ_TRACK1_DATA_VALID.
-    wire drive525_track_loaded = DISK_READY[0];
+    wire drive525_track_loaded = DISK_READY[0] && WOZ_TRACK1_DATA_VALID;
 
     flux_drive drive525 (
         .IS_35_INCH(1'b0),
@@ -884,7 +884,7 @@ module iwm_woz (
     wire        drive525_2_write_we;
     wire [15:0] drive525_2_write_addr;
     wire        drive525_2_active       = motor_spinning_2 && !is_35_inch && DISK_READY[1];
-    wire        drive525_2_track_loaded = DISK_READY[1];
+    wire        drive525_2_track_loaded = DISK_READY[1] && WOZ_TRACK2_DATA_VALID;
 
     flux_drive drive525_2 (
         .IS_35_INCH(1'b0),
@@ -1307,7 +1307,7 @@ module iwm_woz (
     // Only force data reads when the selected track/side is actually valid for the active
     // drive. A stale nonzero BIT_COUNT from the previous side is not sufficient here.
     wire selected_track_cached = flux_is_35_inch ? (drive_sel ? WOZ_TRACK4_DATA_VALID : WOZ_TRACK3_DATA_VALID)
-                                                 : (drive_sel ? (WOZ_TRACK2_BIT_COUNT > 0) : (WOZ_TRACK1_BIT_COUNT > 0));
+                                                 : (drive_sel ? WOZ_TRACK2_DATA_VALID : WOZ_TRACK1_DATA_VALID);
     // Only force $C0EC to be treated as a data read when the selected drive is the
     // current floppy target and the ROM is in AppleDisk mode.
     //

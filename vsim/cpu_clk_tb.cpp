@@ -21,6 +21,7 @@ struct CpuClkHarness {
         std::memset(&ram[0], 0, sizeof(ram));
         dut.clk = 0;
         dut.reset = 1;
+        dut.cpu_cold_rst = 1;
         dut.cpu_ce = 1;
         dut.cpu_rdy = 1;
         dut.cpu_irq_n = 1;
@@ -71,10 +72,12 @@ struct CpuClkHarness {
         dut.eval();
     }
 
-    void reset_all() {
+    void reset_all(bool cold = true) {
         dut.reset = 1;
+        dut.cpu_cold_rst = cold ? 1 : 0;
         for (int i = 0; i < 8; i++) step_cpu();
         dut.reset = 0;
+        dut.cpu_cold_rst = 0;
     }
 };
 
@@ -458,6 +461,72 @@ int main(int argc, char** argv) {
     CHECK(h.ram[0x4500] == 0xAA, "ABORTed STA $4500 modified memory (got 0x%02X)!", h.ram[0x4500]);
     CHECK(h.ram[0x4510] == 0x02 && h.ram[0x4511] == 0x92,
           "ABORT pushed PC 0x%02X%02X instead of aborted opcode 0x9202!", h.ram[0x4511], h.ram[0x4510]);
+
+    // 5E. Phase 2: Warm /RES register preservation (WDC Table 7-1: A/B, XL, YL, SL, N/V/Z/C preserved;
+    //     XH=0, YH=0, SH=$01, D=0, PBR=0, DBR=0, E=1, M=1, X=1, D_flag=0, I_flag=1)
+    //     AND 3-cycle WAI ($CB) wakeup when IRQ_N=0 is already asserted (with I=1)!
+    std::memset(&h.ram[0], 0, sizeof(h.ram));
+    h.ram[0x00FFFC] = 0x00; h.ram[0x00FFFD] = 0x93;
+    pc = 0x9300;
+    emit(0x18); emit(0xFB);             // CLC; XCE (E=0)
+    emit(0xC2); emit(0x30);             // REP #$30 (M=0, X=0)
+    emit(0xA9); emit(0x34); emit(0x12); // LDA #$1234
+    emit(0xA2); emit(0x78); emit(0x56); // LDX #$5678
+    emit(0xA0); emit(0xBC); emit(0x9A); // LDY #$9ABC
+    emit(0x5B);                         // TCD (D=$1234)
+    emit(0xA9); emit(0xEF); emit(0x02); // LDA #$02EF
+    emit(0x1B);                         // TCS (SP=$02EF)
+    emit(0xA9); emit(0xAD); emit(0xDE); // LDA #$DEAD (N=1)
+    emit(0x38);                         // SEC (C=1)
+    emit(0x4C); emit(0x15); emit(0x93); // JMP self
+    h.reset_all(/*cold=*/true);
+    for (int i = 0; i < 60; i++) h.step_cpu();
+    // Now point reset vector to $9350 which saves A, B, X, Y, S, P, D to $4600..$4607 after WARM reset!
+    h.ram[0x00FFFC] = 0x50; h.ram[0x00FFFD] = 0x93;
+    pc = 0x9350;
+    emit(0x8D); emit(0x00); emit(0x46); // STA $4600 (expect $AD)
+    emit(0xEB);                         // XBA
+    emit(0x8D); emit(0x01); emit(0x46); // STA $4601 (expect $DE!)
+    emit(0x8E); emit(0x02); emit(0x46); // STX $4602 (expect $78)
+    emit(0x8C); emit(0x03); emit(0x46); // STY $4603 (expect $BC)
+    emit(0xBA);                         // TSX (loads SL=$EF - 3 = $EC after 3 read-only /RES dummy stack cycles!)
+    emit(0x8E); emit(0x04); emit(0x46); // STX $4604 (expect $EC!)
+    emit(0x0B);                         // PHD @ $9361 (pushes D=$0000 to $01EC/$01EB!)
+    emit(0xCB);                         // WAI @ $9362!
+    emit(0xEA);                         // NOP @ $9363
+    h.reset_all(/*cold=*/false);        // WARM /RES!
+    while (!((h.dut.cpu_vpa && h.dut.cpu_vda) && h.dut.cpu_addr == 0x009362)) h.step_cpu();
+    CHECK(h.ram[0x4600] == 0xAD && h.ram[0x4601] == 0xDE &&
+          h.ram[0x4602] == 0x78 && h.ram[0x4603] == 0xBC && h.ram[0x4604] == 0xEC,
+          "Warm /RES failed to preserve A/B/XL/YL/SL(-3): got A=%02X%02X X=%02X Y=%02X S=%02X",
+          h.ram[0x4601], h.ram[0x4600], h.ram[0x4602], h.ram[0x4603], h.ram[0x4604]);
+    CHECK(h.ram[0x01EC] == 0x00 && h.ram[0x01EB] == 0x00, "Warm /RES must force SH=$01 and D=$0000");
+
+    // Now on Cycle 1 of WAI ($9362) with I=1 and IRQ_N=0 already asserted: MUST wake in 3 cycles to $9363!
+    h.dut.cpu_irq_n = 0;
+    h.step_cpu(); // completes WAI C1 (opcode fetch), enters C2 (IO)
+    h.step_cpu(); // completes WAI C2 (IO), enters C3 (IO)
+    h.step_cpu(); // completes WAI C3 (IO) -> enters next opcode fetch $9363!
+    CHECK(h.dut.cpu_vpa == 1 && h.dut.cpu_vda == 1 && h.dut.cpu_addr == 0x009363,
+          "WAI with IRQ_N=0 already asserted took != 3 cycles (addr=0x%06X va=%d%d)",
+          h.dut.cpu_addr, h.dut.cpu_vda, h.dut.cpu_vpa);
+    h.dut.cpu_irq_n = 1;
+
+    // 5F. Clock divider Phase 2 checks:
+    //   - $E0:$C036, $E0:$C071 read, and $E0:$C100 internal ROM read run FAST (5 ticks),
+    //     while $00:$C071 WRITE and $E0:$0400 RAM sync to 1 MHz (>= 14 ticks)!
+    h.dut.reset = 1; h.step_raw(); h.step_raw(); h.dut.reset = 0;
+    h.dut.cd_cyareg = 0x80; h.dut.cd_shadow = 0x00; h.dut.cd_fast_thresh = 4;
+    h.dut.cd_valid = 1; h.dut.cd_rom = 1; h.dut.cd_slot = 0;
+    h.dut.cd_bank = 0xE0; h.dut.cd_we = 0; h.dut.cd_addr = 0xC036;
+    CHECK(measure_cycle_ticks() == 5, "$E0:$C036 should run fast (5 ticks)");
+    h.dut.cd_addr = 0xC075;
+    CHECK(measure_cycle_ticks() == 5, "$E0:$C075 IRQ ROM read should run fast (5 ticks)");
+    h.dut.cd_addr = 0xC300;
+    CHECK(measure_cycle_ticks() == 5, "$E0:$C300 internal slot ROM read should run fast (5 ticks)");
+    h.dut.cd_bank = 0x00; h.dut.cd_we = 1; h.dut.cd_addr = 0xC075;
+    CHECK(measure_cycle_ticks() >= 14, "$00:$C075 write must sync to 1 MHz");
+    h.dut.cd_we = 0;
 
     delete hp;
     if (g_failures == 0) {

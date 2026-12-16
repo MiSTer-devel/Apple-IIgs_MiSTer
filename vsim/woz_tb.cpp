@@ -98,13 +98,15 @@ static uint8_t tw_read(uint8_t bank, uint16_t addr, bool is_ifetch = false) {
     dut->tw_we   = 0;
     dut->tw_vda  = 1;
     dut->tw_vpa  = is_ifetch ? 1 : 0;
-    dut->tw_phi2 = 1;
+    dut->tw_phi2 = 0;
     tick();
+    dut->tw_phi2 = 1;
+    dut->eval();
     uint8_t v = dut->tw_dout;
+    tick();
     dut->tw_phi2 = 0;
     dut->tw_vda  = 0;
     dut->tw_vpa  = 0;
-    tick();
     return v;
 }
 
@@ -167,7 +169,40 @@ static void test_twgs_zero_bram_windows() {
     tw_write(0xBC, 0x0000, 0x02, /*cyareg7=*/false);
     CHECK(tw_read(0xBE, 0x0400) != 0x55, "1 MHz $BC0000 write must hardware-flush $BE tag window");
 
-    std::printf("  PASS: TransWarp GS 0-BRAM $BE/$BF diagnostic windows (32 KB size, 18-pass march & flush)\n");
+    // 4. Xicor X2444 M10K serial NVRAM ($BC4000/$BC4001) + backup port + OSD startup bits
+    dut->tw_host_gfx = 1;
+    dut->tw_host_snd = 1;
+    dut->tw_bk_wr    = 0;
+    auto nv_send_cmd = [&](uint8_t cmd_b) {
+        for (int b = 7; b >= 0; --b)
+            tw_write(0xBC, 0x4000, ((cmd_b >> b) & 1) ? 0x80 : 0x00);
+    };
+    // WREN: [1][0000][100] = 0x84
+    tw_write(0xBC, 0x4001, 0x80);
+    nv_send_cmd(0x84);
+    tw_write(0xBC, 0x4001, 0x00);
+    // WRITE word 6 = $A5AE (low byte $AE, high byte $A5): cmd = [1][0110][011] = 0xB3
+    tw_write(0xBC, 0x4001, 0x80);
+    nv_send_cmd(0xB3);
+    nv_send_cmd(0xAE);
+    nv_send_cmd(0xA5);
+    tw_write(0xBC, 0x4001, 0x00);
+    tick(); tick();
+    // READ word 6 via NVRAM_Send_Cmd_and_Read ([1][0110][111] = 0xB7)
+    tw_write(0xBC, 0x4001, 0x80);
+    nv_send_cmd(0xB7);
+    uint8_t rd_lo = 0, rd_hi = 0;
+    for (int b = 7; b >= 0; --b) rd_lo |= ((tw_read(0xBC, 0x4000) >> 7) & 1) << b;
+    for (int b = 7; b >= 0; --b) rd_hi |= ((tw_read(0xBC, 0x4000) >> 7) & 1) << b;
+    tw_write(0xBC, 0x4001, 0x00);
+    CHECK(rd_lo == 0xAE && rd_hi == 0xA5, "TWGS X2444 serial R/W mismatch: got %02X%02X", rd_hi, rd_lo);
+    // Backup readback of word 6 (bytes 12 & 13)
+    dut->tw_bk_addr = 12; tick(); tick();
+    CHECK(dut->tw_bk_q == 0xAE, "TWGS bk_q[12] expected 0xAE, got 0x%02X", dut->tw_bk_q);
+    dut->tw_bk_addr = 13; tick(); tick();
+    CHECK(dut->tw_bk_q == 0xA5, "TWGS bk_q[13] expected 0xA5, got 0x%02X", dut->tw_bk_q);
+
+    std::printf("  PASS: TransWarp GS 0-BRAM $BE/$BF diagnostic windows & 1-M10K X2444 NVRAM\n");
 }
 
 static void build_woz1_image() {
@@ -362,7 +397,32 @@ static void test_woz_controller() {
     }
     CHECK(stream_mismatches == 0, "35KB FLUX 2x8KB ping-pong had %d mismatches!", stream_mismatches);
 
-    std::printf("  PASS: WOZ1 256B-offset save, img_readonly, FLUX write guard & 35KB 2x8KB FLUX ping-pong\n");
+    // (e) Phase 3: Quarter-track TMAP cache hit (TMAP[0]=0, TMAP[1]=0) completes with ZERO SD reads!
+    dut->woz_img_mounted = 0;
+    step_with_sd(); step_with_sd();
+    build_woz1_image();
+    sd_disk[88 + 0] = 0; // Track 0.00 -> TRKS[0]
+    sd_disk[88 + 1] = 0; // Track 0.25 -> TRKS[0] (same physical track!)
+    dut->woz_img_size = sd_disk.size();
+    dut->woz_track_id = 0;
+    dut->woz_img_mounted = 1;
+    dut->woz_active = 1;
+    guard = 0;
+    while (!dut->woz_ready && guard < 200000) { step_with_sd(); guard++; }
+    CHECK(dut->woz_ready == 1, "Initial Track 0.00 load failed");
+    // Step quarter-track 0 -> 1 (TMAP[1] == 0 == cached_trks_idx_side0) and count SD block requests!
+    uint32_t sd_reqs_on_qtrack_hit = 0;
+    dut->woz_track_id = 1;
+    for (int i = 0; i < 60000; i++) {
+        if (dut->woz_sd_rd && !dut->woz_sd_ack) sd_reqs_on_qtrack_hit++;
+        step_with_sd();
+        if (dut->woz_ready) break;
+    }
+    CHECK(dut->woz_ready == 1 && sd_reqs_on_qtrack_hit == 0,
+          "Quarter-track TMAP cache hit (0->1) issued %u SD reads instead of 0! (ready=%d)",
+          sd_reqs_on_qtrack_hit, dut->woz_ready);
+
+    std::printf("  PASS: WOZ1 256B-offset save, quarter-track 0-SD cache hit, FLUX write guard & 35KB ping-pong\n");
 }
 
 int main(int argc, char** argv) {

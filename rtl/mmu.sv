@@ -50,6 +50,7 @@ module mmu #(
     input  wire        we,            // 1 = write cycle
     input  wire        vpb_n,         // 65C816 vector pull, active low
     input  wire        rom_select,    // 1 = ROM1 build (no TEXT2 shadow)
+    input  wire [7:0]  ram_banks,     // populated 64K fast-RAM banks (4..128)
 
     // Soft-switch / register state
     input  wire        LCRAM2,        // LC $Dxxx bank 2 selected
@@ -98,8 +99,10 @@ module mmu #(
   // Main/aux select (IIe soft-switch model, extended to the IIgs banks)
   // --------------------------------------------------------------------------
 
-  // All-bank shadow: When CYAREG[4]=1, even banks (02-7E) act like bank 00 for RAMRD/RAMWRT
-  wire all_bank_shadow_even = shadow_all && (bank_log >= 8'h02 && bank_log <= 8'h7e) && ~bank_log[0];
+  // All-bank shadow: When CYAREG[4]=1, even banks (< $F0, excluding $E0/$E1) act like bank 00 for RAMRD/RAMWRT
+  wire is_ext_ram_bank = (bank_log >= 8'h02 && bank_log < 8'he0) ||
+                         (bank_log >= 8'he2 && bank_log < 8'hf0);
+  wire all_bank_shadow_even = shadow_all && is_ext_ram_bank && ~bank_log[0];
 
   always @(*)
     begin: aux_ctrl
@@ -173,24 +176,28 @@ module mmu #(
     1'b1
   );
 
-  assign is_internal_io = ~SLTROMSEL[addr_phys[6:4]];
+  // Slot 3 ($C0B0-$C0BF) has no internal /DEVSEL peripheral on IIgs (SLTROMSEL[3] is hardwired 0);
+  // its /DEVSEL is unconditionally routed externally whenever I/O space is mapped.
+  assign is_internal_io = (addr_phys[6:4] == 3'd3) ? 1'b0 : ~SLTROMSEL[addr_phys[6:4]];
 
-  assign EXTERNAL_IO = ((((bank_log == 8'h0 || bank_log == 8'h1) && !shadow[6]) || bank_log == 8'he0 || bank_log == 8'he1) && addr_log >= 'hc090 && addr_log < 'hc100 && ~is_internal_io);
+  // I/O space ($C000-$C0FF) & $C100-$CFFF slot mapping per Apple IIgs Hardware Reference:
+  // - Banks E0/E1: I/O always accessible (no shadow register check)
+  // - Banks 00/01: I/O accessible only when shadow[6]=0
+  // - All-bank shadow: When CYAREG[4]=1 and shadow[6]=0, I/O & slots appear in $02-$DF and $E2-$EF too
+  wire all_bank_io    = shadow_all && !shadow[6] && is_ext_ram_bank;
+  wire io_mapped_bank = ((bank_log == 8'h00 || bank_log == 8'h01) && !shadow[6]) ||
+                        (bank_log == 8'he0 || bank_log == 8'he1) || all_bank_io;
+
+  assign EXTERNAL_IO = io_mapped_bank && (addr_log >= 16'hc090) && (addr_log < 16'hc100) && ~is_internal_io;
 
   assign inhibit_cxxx = lcram2_sel | ((bank_log == 8'h0 | bank_log == 8'h1) & shadow[6]);
 
-  // I/O space ($C000-$C0FF) mapping per Apple IIgs Hardware Reference:
-  // - Banks E0/E1: I/O always accessible (no shadow register check)
-  // - Banks 00/01: I/O accessible only when shadow[6]=0
-  // - All-bank shadow: When CYAREG[4]=1, I/O space appears in banks 02-7F too
-  wire all_bank_io = shadow_all && !shadow[6] && (bank_log >= 8'h02 && bank_log <= 8'h7f);
-  assign IO = ~EXTERNAL_IO & addr_log[15:8] == 8'hC0 &
-              (((bank_log == 8'h00 | bank_log == 8'h01) && !shadow[6]) | bank_log == 8'he0 | bank_log == 8'he1 | all_bank_io);
+  assign IO = ~EXTERNAL_IO & (addr_log[15:8] == 8'hC0) & io_mapped_bank;
 
   wire slot_ext_sel = (addr_phys[10:8] == 3'd3) ? SLOTC3ROM : SLTROMSEL[addr_phys[10:8]];
   assign is_internal = INTCXROM | ~slot_ext_sel;
-  assign slot_ce             = (bank_phys == 8'h0 || bank_phys == 8'h1 || bank_phys == 8'he0 || bank_phys == 8'he1) && addr_phys >= 'hc100 && addr_phys < 'hc800 && ~is_internal && ~inhibit_cxxx;
-  assign slot_internalrom_ce = (bank_phys == 8'h0 || bank_phys == 8'h1 || bank_phys == 8'he0 || bank_phys == 8'he1) && addr_phys >= 'hc100 && addr_phys < 'hc800 &&  is_internal && ~inhibit_cxxx;
+  assign slot_ce             = io_mapped_bank && addr_phys >= 16'hc100 && addr_phys < 16'hc800 && ~is_internal && ~inhibit_cxxx;
+  assign slot_internalrom_ce = io_mapped_bank && addr_phys >= 16'hc100 && addr_phys < 16'hc800 &&  is_internal && ~inhibit_cxxx;
 
   // --------------------------------------------------------------------------
   // ROM chip enables
@@ -219,29 +226,13 @@ module mmu #(
   // The language-card ROM windows ($D000-$DFFF, $E000-$FFFF under RDROM) apply
   // to bank 01 exactly like bank 00 (shadow[6] IOLC control covers both banks).
   wire lc_rom_bank = (bank_log == 8'h00 || bank_log == 8'h01);
-  wire c800_window = (addr_log >= 16'hc800) && (addr_log <= 16'hcfff) &&
-                     ((lc_rom_bank && !shadow[6]) || bank_log == 8'he0 || bank_log == 8'he1);
+  wire c800_window = io_mapped_bank && (addr_log >= 16'hc800) && (addr_log <= 16'hcfff);
   assign rom2_ce = (bank_log == 8'hff) || vec_fetch_force_rom_ce ||
                    (lc_rom_bank & addr_log >= 16'hd000 & addr_log <= 16'hdfff && (RDROM | ~vpb_n) && !shadow[6]) ||
-                   (bank_log == 8'h0 & addr_log >= 16'hc000 & addr_log < 16'hc100 && (RDROM | ~vpb_n) && !shadow[6]) ||  // I/O ($C000-$C0FF) - only when IOLC not inhibited
-                   // $C800-$CFFF: expansion ROM. No external card here has C800 ROM,
-                   // so only internal ROM can own the window. Software that does
-                   // JSR $C300 / JMP $C803 with INTCXROM=0 (e.g. A Mind Forever
-                   // Voyaging) works because the $C3xx access sets INTC8ROM; gating
-                   // on (RDROM | ~VPB) once broke it (BRK at frame ~430).
-                   // Physical ROM 01/03 MMUPROBE captures: internal ROM appears at
-                   // $C800-$CFFF only under INTCXROM or after a $C3xx access with
-                   // SLOTC3ROM=0 (INTC8ROM); otherwise the read floats. $CFFF itself
-                   // is internal ROM only under INTCXROM (the access releases INTC8ROM).
-                   // This applies in banks 00/01 (IOLC mapped) and E0/E1.
                    (c800_window && (INTCXROM || (INTC8ROM && addr_log != 16'hcfff))) ||
-                   // Note: $C100-$C7FF (slot ROM) deliberately NOT included here - handled by slot_internalrom_ce/slot_ce
                    (lc_rom_bank & addr_log >= 16'he000 &                          (RDROM | ~vpb_n) && !shadow[6]) ||
-                   (bank_log == 8'h0 & addr_log >= 16'hc070 & addr_log <= 16'hc07f && !shadow[6]) ||
-                   // Mega II language card: banks E0/E1 $D000-$FFFF read from
-                   // ROM when RDROM=1 (gssquared maps SYS_ROM there; the old
-                   // behavior read stale LC RAM instead). Writes are unaffected:
-                   // the write path is gated by slowram_we/fastram_ce, not this.
+                   // $C071-$C07F Interrupt Dispatch ROM across all I/O-mapped banks (excluding $C070 PTRIG)
+                   (io_mapped_bank && addr_log >= 16'hc071 && addr_log <= 16'hc07f) ||
                    ((bank_log == 8'he0 || bank_log == 8'he1) && addr_log >= 16'hd000 && RDROM);
 
   // ROM write-through for language card
@@ -277,9 +268,7 @@ module mmu #(
   // addresses are never RAM: reads come from internal ROM, a slot, or the
   // floating bus, and their physical cells hold LC $Dxxx bank-2 data (A12
   // fold) that writes must not touch.
-  wire slot_space = (addr_log >= 16'hc100) && (addr_log < 16'hd000) &&
-                    ( ((bank_log == 8'h00 || bank_log == 8'h01) && !shadow[6]) ||
-                      bank_log == 8'he0 || bank_log == 8'he1 );
+  wire slot_space = io_mapped_bank && (addr_log >= 16'hc100) && (addr_log < 16'hd000);
 
   always_comb begin
     fastram_ce = 0;
@@ -311,7 +300,7 @@ module mmu #(
             slowram_ce = 0;
           // In ROM shadow mode, $E000-$FFFF are ROM reads, do not access RAM
           // When shadow[6]=1 (IOLC inhibited), $E000-$FFFF is contiguous RAM, not ROM
-          end else if (RDROM && addr_log >= 16'hE000 && !rom_writethrough && !shadow[6]) begin
+          end else if ((RDROM || ~vpb_n) && addr_log >= 16'hD000 && !rom_writethrough && !shadow[6]) begin
             fastram_ce = 0;
             slowram_ce = 0;
           end else if (video_shadow) begin
@@ -343,7 +332,7 @@ module mmu #(
             slowram_ce = 0;
           // In ROM shadow mode, $E000-$FFFF are ROM reads, do not access RAM
           // When shadow[6]=1 (IOLC inhibited), $E000-$FFFF is contiguous RAM, not ROM
-          end else if (RDROM && addr_log >= 16'hE000 && !rom_writethrough && !shadow[6]) begin
+          end else if ((RDROM || ~vpb_n) && addr_log >= 16'hD000 && !rom_writethrough && !shadow[6]) begin
             fastram_ce = 0;
             slowram_ce = 0;
           end else if (shr_master_shadow) begin
@@ -403,25 +392,17 @@ module mmu #(
           end
         end
 
-        // All other banks: Normal RAM (if within RAMSIZE)
-        // CYAREG bit 4 (shadow all banks): When set, video page writes in ANY bank shadow to E0/E1
+        // All other banks: Normal RAM (if within ram_banks), plus CYAREG[4] shadow writes (< $F0)
         default: begin
-          if ((bank_log < RAMSIZE) && ~rom1_ce && ~rom2_ce) begin
+          if ((bank_log < ram_banks) && ~rom1_ce && ~rom2_ce) begin
             fastram_ce = 1;
-            // CYAREG[4] = FPI shadow enable: shadow video pages from all banks to E0/E1
-            // Even banks shadow to E0, odd banks shadow to E1 (via bank[0] bit in slowram address)
-            // txt1_shadow, hgr*_shadow etc already include shadow register inhibit checks
-            if (shadow_all && we) begin  // All banks when writing (bank[0] determines E0 vs E1)
-              // Check if address is in a shadowable video region
-              // Odd banks (incl. RAMWRT-redirected even banks) use the aux rules.
-              if (video_shadow) begin
-                slowram_ce = 1;  // Enable shadow write to E0 (even) or E1 (odd)
+          end
+          if (shadow_all && is_ext_ram_bank && we && video_shadow && ~rom1_ce && ~rom2_ce) begin
+            slowram_ce = 1;  // Enable shadow write to E0 (even) or E1 (odd)
 `ifdef DEBUG_IO
-                $display("FPI_SHADOW: bank%02x addr=%04x data=%02x -> E%d shadow (CYAREG[4]=1)",
-                         bank_log, addr_log, dbg_wdata, bank_log[0]);
+            $display("FPI_SHADOW: bank%02x addr=%04x data=%02x -> E%d shadow (CYAREG[4]=1)",
+                     bank_log, addr_log, dbg_wdata, bank_log[0]);
 `endif
-              end
-            end
           end
         end
       endcase

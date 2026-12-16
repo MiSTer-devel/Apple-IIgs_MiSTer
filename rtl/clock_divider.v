@@ -15,6 +15,7 @@ module clock_divider (
     input wire valid,                  // VPA|VDA: bus cycle is valid (address bus meaningful)
     input wire is_rom_access,          // True when accessing ROM (refresh hidden)
     input wire rom_select,             // 1 = ROM1 (no TXT2 shadow), 0 = ROM3
+    input wire pal_mode,               // 1 = PAL 50Hz (910 ticks/line, no PH0 stretch)
 
     // Fast-cycle length in CLK_14M ticks minus one (accelerator speed step).
     // 4 = native 5-tick / 2.864 MHz; 3 = 3.58; 2 = 4.77; 1 = 7.16; 0 = 14.32.
@@ -125,24 +126,34 @@ end
 // so the hold can never trigger and native timing is bit-identical.
 // $C058-$C05F while the Zip registers are unlocked: on-card, full speed
 wire zipreg_access = zipregs_fast && (addr[15:3] == 13'b1100000001011);
-wire fpi_shd_bank  = (bank == 8'h00 || bank == 8'h01 || (cyareg[4] && bank >= 8'h02 && bank <= 8'h7F));
+wire is_ext_ram_bk = (bank >= 8'h02 && bank < 8'hE0) || (bank >= 8'hE2 && bank < 8'hF0);
+wire fpi_shd_bank  = (bank == 8'h00 || bank == 8'h01 || (cyareg[4] && is_ext_ram_bk));
 wire fpi_io_bank   = fpi_shd_bank && !shadow[6];
 wire any_io_bank   = fpi_io_bank || (bank == 8'hE0) || (bank == 8'hE1);
 wire odd_fpi_bank  = bank[0];
 
+wire fpi_fast_c0_now = (addr == 16'hC02D && !we) ||
+                       (addr == 16'hC035) ||
+                       (addr == 16'hC036) ||
+                       (addr == 16'hC037) ||
+                       (addr == 16'hC068 && !we) ||
+                       (addr >= 16'hC071 && addr <= 16'hC07F && !we);
+wire e0e1_fpi_fast_now = (addr[15:8] == 8'hC0 && fpi_fast_c0_now) ||
+                         (!we && addr[15:12] == 4'hC && addr[11:8] != 4'h0 && !slot_access);
+
+wire fpi_fast_c0_reg = (addr == 16'hC02D && !we_reg) ||
+                       (addr == 16'hC035) ||
+                       (addr == 16'hC036) ||
+                       (addr == 16'hC037) ||
+                       (addr == 16'hC068 && !we_reg) ||
+                       (addr >= 16'hC071 && addr <= 16'hC07F && !we_reg);
+wire e0e1_fpi_fast_reg = (addr[15:8] == 8'hC0 && fpi_fast_c0_reg) ||
+                         (!we_reg && addr[15:12] == 4'hC && addr[11:8] != 4'h0 && !slot_access);
+
 wire slow_class_now = valid && !zipreg_access && (
      slot_access ||
-     (bank == 8'hE0 || bank == 8'hE1) ||
-     ( fpi_io_bank && addr[15:8] == 8'hC0 &&
-       !(
-         (addr == 16'hC02D && !we) ||
-         (addr == 16'hC035) ||
-         (addr == 16'hC036) ||
-         (addr == 16'hC037) ||
-         (addr == 16'hC068 && !we) ||
-         (addr >= 16'hC071 && addr <= 16'hC07F)
-       )
-     ) ||
+     ((bank == 8'hE0 || bank == 8'hE1) && !e0e1_fpi_fast_now) ||
+     (fpi_io_bank && addr[15:8] == 8'hC0 && !fpi_fast_c0_now) ||
      (we && fpi_shd_bank &&
         (
             (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||
@@ -417,17 +428,8 @@ always @(posedge clk_14M) begin
         slowMem <= 1'b0;
         if ( valid && !zipreg_access && (
              slot_access ||
-             (bank == 8'hE0 || bank == 8'hE1) ||
-             ( fpi_io_bank && addr[15:8] == 8'hC0 &&
-               !(
-                 (addr == 16'hC02D && !we_reg) ||   // Slot ROM Select: read-fast, write-slow
-                 (addr == 16'hC035) ||               // Shadow register: always fast
-                 (addr == 16'hC036) ||               // Speed register: always fast
-                 (addr == 16'hC037) ||               // DMA register: always fast
-                 (addr == 16'hC068 && !we_reg) ||    // State register: read-fast, write-slow
-                 (addr >= 16'hC071 && addr <= 16'hC07F)  // Interrupt ROM: always fast
-               )
-             ) ||
+             ((bank == 8'hE0 || bank == 8'hE1) && !e0e1_fpi_fast_reg) ||
+             (fpi_io_bank && addr[15:8] == 8'hC0 && !fpi_fast_c0_reg) ||
              (we_reg && fpi_shd_bank &&
                 (
                     (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||
@@ -471,7 +473,7 @@ always @(posedge clk_14M) begin
         if (ph0_anchor_en && line_stb_vid) begin
             ph0_counter_next = 4'd0;
             scanline_ph0_ctr <= 7'd0;
-        end else if (ph0_counter == ((scanline_ph0_ctr == 7'd64) ? 4'd15 : 4'd13)) begin
+        end else if (ph0_counter == ((!pal_mode && scanline_ph0_ctr == 7'd2) ? 4'd15 : 4'd13)) begin
             ph0_counter_next = 4'd0;
             if (scanline_ph0_ctr == 7'd64) begin
                 scanline_ph0_ctr <= 7'd0;
@@ -527,7 +529,8 @@ always @(posedge clk_14M) begin
 		if (ph2_counter < 4'd15)
 			ph2_counter <= ph2_counter + 4'd1;
 
-		if (ph0_counter_next == 4'd0 && ph2_counter >= 4'd13) begin
+		if (ph0_counter_next == 4'd0 &&
+		    ph2_counter >= ((!pal_mode && scanline_ph0_ctr == 7'd2) ? 4'd15 : 4'd13)) begin
 			ph2_en_r <= 1'b1;
 			ph2_counter <= 4'd0;
 			refresh_pending <= ref_tick_wrap;
@@ -541,20 +544,18 @@ always @(posedge clk_14M) begin
 		end
 	end else begin
         // Fast mode:
-        // At ph2_counter == 0 (first tick of the new cycle, once address/VPA/VDA
-        // have settled and before RAS), consume any pending DRAM refresh:
-        //   - Native Fast-RAM cycle (valid && !is_rom_access && active_thresh==4):
-        //     extend PH2 high by +5 ticks (10 ticks total: 5 refresh + 5 RAM).
-        //   - Non-Fast-RAM cycle (ROM, internal VPA=VDA=0, fast FPI reg) or
-        //     accelerated cache cycle: refresh runs hidden with 0 penalty!
+        // Sample the NEW CPU cycle's is_fastram_cycle at ph2_counter == 1 (1 tick
+        // after P65C816 updates A_OUT/VPA/VDA on the ph2_en posedge; or == 0 at
+        // 14.32 MHz 1-tick cycles where refresh is hidden anyway):
         ph2_counter <= ph2_counter + 1'b1;
 
-        if (ph2_counter == 4'd0 && refresh_pending && !slow_class_now) begin
+        if (((active_thresh == 4'd0) ? (ph2_counter == 4'd0) : (ph2_counter == 4'd1)) &&
+            refresh_pending && !slow_class_now) begin
             refresh_pending  <= ref_tick_wrap;
             cycle_is_refresh <= is_fastram_cycle && (active_thresh == 4'd4);
         end
 
-        if ((cycle_is_refresh || (ph2_counter == 4'd0 && refresh_pending && !slow_class_now && is_fastram_cycle && active_thresh == 4'd4))
+        if (cycle_is_refresh
             ? (ph2_counter >= 4'd9)
             : (ph2_counter >= active_thresh && !(slow_class_now && active_thresh != 4'd4))) begin
             ph2_counter <= 4'd0;

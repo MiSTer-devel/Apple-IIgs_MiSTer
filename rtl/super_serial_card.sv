@@ -27,6 +27,8 @@ module super_serial_card (
     // CPU bus interface
     input  wire        io_sel,        // 1 = $C0A0-$C0AF device select
     input  wire        rom_sel,       // 1 = $C200-$C2FF slot ROM select
+    input  wire        c8_sel,        // 1 = $C800-$CFFF expansion ROM select
+    input  wire [10:0] addr11,        // CPU address[10:0]
     input  wire  [7:0] addr,          // CPU address[7:0]
     input  wire        we,            // 1 = write, 0 = read
     input  wire  [7:0] din,           // CPU write data
@@ -64,10 +66,8 @@ module super_serial_card (
     reg [7:0] tx_hold_data;
     reg       tx_hold_valid;
 
-    // 32-byte internal RX safety FIFO behind 6551 RDR
-    reg [7:0] rx_buf [0:31];
-    reg       rx_fe  [0:31];
-    reg       rx_pe  [0:31];
+    // 32x10 packed internal RX safety FIFO ({pe, fe, data[7:0]}) behind 6551 RDR
+    reg [9:0] rx_fifo [0:31];
     reg [4:0] rx_wptr;
     reg [4:0] rx_rptr;
     wire [4:0] rx_cnt   = rx_wptr - rx_rptr;
@@ -89,7 +89,7 @@ module super_serial_card (
     // Baud rate generator (1.8432 MHz 6551 XTAL mapped onto 14.318181 MHz clk)
     always @(*) begin
         case (ctrl_reg[3:0])
-            4'h0: baud_div = turbo_57k6 ? 24'd248 : 24'd124; // 115,200 (or 57,600 in Turbo SSC mode)
+            4'h0: baud_div = 24'd124;    // 115,200 bps (always 115.2K; turbo_57k6 only scales 4'hF!)
             4'h1: baud_div = 24'd286364; // 50
             4'h2: baud_div = 24'd190909; // 75
             4'h3: baud_div = 24'd130165; // 110
@@ -228,13 +228,11 @@ module super_serial_card (
                 status_irq_lat <= 1'b1;
             end
 
-            // Enqueue incoming serial byte from rxuart into 32-byte safety buffer
+            // Enqueue incoming serial byte from rxuart into 32x10 packed safety buffer
             if (uart_rx_stb) begin
                 if (!rx_full) begin
-                    rx_buf[rx_wptr] <= uart_rx_byte;
-                    rx_fe[rx_wptr]  <= uart_rx_fe | rx_fe_d;
-                    rx_pe[rx_wptr]  <= uart_rx_pe | rx_pe_d;
-                    rx_wptr         <= rx_wptr + 5'd1;
+                    rx_fifo[rx_wptr] <= {uart_rx_pe | rx_pe_d, uart_rx_fe | rx_fe_d, uart_rx_byte};
+                    rx_wptr          <= rx_wptr + 5'd1;
                 end else begin
                     ovrn_lat <= 1'b1;
                 end
@@ -294,9 +292,9 @@ module super_serial_card (
                 end
             end else if (!rdrf && !rx_empty) begin
                 // Pop next buffered byte into 6551 RDR when idle between CPU register accesses
-                rx_data <= rx_buf[rx_rptr];
-                fe_lat  <= rx_fe[rx_rptr];
-                pe_lat  <= rx_pe[rx_rptr];
+                pe_lat  <= rx_fifo[rx_rptr][9];
+                fe_lat  <= rx_fifo[rx_rptr][8];
+                rx_data <= rx_fifo[rx_rptr][7:0];
                 rx_rptr <= rx_rptr + 5'd1;
                 rdrf    <= 1'b1;
             end
@@ -333,14 +331,14 @@ module super_serial_card (
             8'h08: ssc_rom_byte = 8'hEA; 8'h09: ssc_rom_byte = 8'hEA; 8'h0A: ssc_rom_byte = 8'hEA; 8'h0B: ssc_rom_byte = 8'h01;
             8'h0C: ssc_rom_byte = 8'h31; 8'h0D: ssc_rom_byte = 8'h6E; 8'h0E: ssc_rom_byte = 8'h83; 8'h0F: ssc_rom_byte = 8'h91;
             8'h10: ssc_rom_byte = 8'hA1;
-            // BASIC_ENTRY ($C216): auto-init 6551 from SW1 if DTR=0, hook KSW ($38)/CSW ($36)
+            // BASIC_ENTRY ($C216): auto-init 6551 + Ctrl-A screen holes via $C984 if DTR=0, hook KSW ($38)/CSW ($36)
             8'h16: ssc_rom_byte = 8'h48; 8'h17: ssc_rom_byte = 8'hAD; 8'h18: ssc_rom_byte = 8'hAA; 8'h19: ssc_rom_byte = 8'hC0;
             8'h1A: ssc_rom_byte = 8'h29; 8'h1B: ssc_rom_byte = 8'h01; 8'h1C: ssc_rom_byte = 8'hD0; 8'h1D: ssc_rom_byte = 8'h11;
-            8'h1E: ssc_rom_byte = 8'hAD; 8'h1F: ssc_rom_byte = 8'hA1; 8'h20: ssc_rom_byte = 8'hC0; 8'h21: ssc_rom_byte = 8'h4A;
-            8'h22: ssc_rom_byte = 8'h4A; 8'h23: ssc_rom_byte = 8'h4A; 8'h24: ssc_rom_byte = 8'h4A; 8'h25: ssc_rom_byte = 8'h09;
-            8'h26: ssc_rom_byte = 8'h10; 8'h27: ssc_rom_byte = 8'h8D; 8'h28: ssc_rom_byte = 8'hAB; 8'h29: ssc_rom_byte = 8'hC0;
-            8'h2A: ssc_rom_byte = 8'hA9; 8'h2B: ssc_rom_byte = 8'h0B; 8'h2C: ssc_rom_byte = 8'h8D; 8'h2D: ssc_rom_byte = 8'hAA;
-            8'h2E: ssc_rom_byte = 8'hC0; 8'h2F: ssc_rom_byte = 8'hA5; 8'h30: ssc_rom_byte = 8'h39; 8'h31: ssc_rom_byte = 8'hC9;
+            8'h1E: ssc_rom_byte = 8'h20; 8'h1F: ssc_rom_byte = 8'h84; 8'h20: ssc_rom_byte = 8'hC9; 8'h21: ssc_rom_byte = 8'hEA;
+            8'h22: ssc_rom_byte = 8'hEA; 8'h23: ssc_rom_byte = 8'hEA; 8'h24: ssc_rom_byte = 8'hEA; 8'h25: ssc_rom_byte = 8'hEA;
+            8'h26: ssc_rom_byte = 8'hEA; 8'h27: ssc_rom_byte = 8'hEA; 8'h28: ssc_rom_byte = 8'hEA; 8'h29: ssc_rom_byte = 8'hEA;
+            8'h2A: ssc_rom_byte = 8'hEA; 8'h2B: ssc_rom_byte = 8'hEA; 8'h2C: ssc_rom_byte = 8'hEA; 8'h2D: ssc_rom_byte = 8'hEA;
+            8'h2E: ssc_rom_byte = 8'hEA; 8'h2F: ssc_rom_byte = 8'hA5; 8'h30: ssc_rom_byte = 8'h39; 8'h31: ssc_rom_byte = 8'hC9;
             8'h32: ssc_rom_byte = 8'hC2; 8'h33: ssc_rom_byte = 8'hD0; 8'h34: ssc_rom_byte = 8'h0C; 8'h35: ssc_rom_byte = 8'hA5;
             8'h36: ssc_rom_byte = 8'h38; 8'h37: ssc_rom_byte = 8'hD0; 8'h38: ssc_rom_byte = 8'h08; 8'h39: ssc_rom_byte = 8'hA9;
             8'h3A: ssc_rom_byte = 8'h61; 8'h3B: ssc_rom_byte = 8'h85; 8'h3C: ssc_rom_byte = 8'h38; 8'h3D: ssc_rom_byte = 8'h68;
@@ -349,8 +347,8 @@ module super_serial_card (
             8'h46: ssc_rom_byte = 8'h08; 8'h47: ssc_rom_byte = 8'hA5; 8'h48: ssc_rom_byte = 8'h36; 8'h49: ssc_rom_byte = 8'hD0;
             8'h4A: ssc_rom_byte = 8'h04; 8'h4B: ssc_rom_byte = 8'hA9; 8'h4C: ssc_rom_byte = 8'h50; 8'h4D: ssc_rom_byte = 8'h85;
             8'h4E: ssc_rom_byte = 8'h36; 8'h4F: ssc_rom_byte = 8'h68;
-            // BASIC_OUT ($C250) & BASIC_IN ($C261)
-            8'h50: ssc_rom_byte = 8'h48; 8'h51: ssc_rom_byte = 8'hAD; 8'h52: ssc_rom_byte = 8'hA9; 8'h53: ssc_rom_byte = 8'hC0;
+            // BASIC_OUT ($C250 -> JMP $C800 Ctrl-A processor!) & BASIC_IN ($C261)
+            8'h50: ssc_rom_byte = 8'h4C; 8'h51: ssc_rom_byte = 8'h00; 8'h52: ssc_rom_byte = 8'hC8; 8'h53: ssc_rom_byte = 8'hEA;
             8'h54: ssc_rom_byte = 8'h29; 8'h55: ssc_rom_byte = 8'h10; 8'h56: ssc_rom_byte = 8'hF0; 8'h57: ssc_rom_byte = 8'hF9;
             8'h58: ssc_rom_byte = 8'h68; 8'h59: ssc_rom_byte = 8'h48; 8'h5A: ssc_rom_byte = 8'h29; 8'h5B: ssc_rom_byte = 8'h7F;
             8'h5C: ssc_rom_byte = 8'h8D; 8'h5D: ssc_rom_byte = 8'hA8; 8'h5E: ssc_rom_byte = 8'hC0; 8'h5F: ssc_rom_byte = 8'h68;
@@ -382,6 +380,21 @@ module super_serial_card (
         endcase
     endfunction
 
-    assign dout = rom_sel ? ssc_rom_byte(addr) : (addr[3] ? acia_dout : dip_dout);
+    // 2 KB $C800-$CFFF expansion ROM (1 synchronous M10K, 0 ALMs; settles 13 ticks before 1MHz phi2)
+    wire [7:0] c8_rom_q;
+    rom #(
+        .AW(11),
+        .DW(8),
+        .memfile("rtl/roms/ssc_c8_rom.hex")
+    ) ssc_c8_rom_inst (
+        .clock   (clk),
+        .ce      (1'b1),
+        .address (addr11),
+        .q       (c8_rom_q)
+    );
+
+    assign dout = c8_sel  ? c8_rom_q :
+                  rom_sel ? ssc_rom_byte(addr) :
+                  (addr[3] ? acia_dout : dip_dout);
 
 endmodule
