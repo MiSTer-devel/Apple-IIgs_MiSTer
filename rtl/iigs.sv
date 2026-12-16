@@ -2682,6 +2682,15 @@ wire ready_out;
   wire use_vmodem = modem_enable & ~serial_loopback;
 
   wire mdm_scc_rxd, mdm_scc_cts_n, mdm_scc_dcd;
+  // UART_CTS/UART_DSR come from the HPS UART asynchronously: synchronize them
+  // before they reach the SCC status latches, interrupt logic, and modem TX gate.
+  reg [1:0] uart_cts_sync = 2'b00;
+  reg [1:0] uart_dsr_sync = 2'b00;
+  always @(posedge CLK_14M) begin
+    uart_cts_sync <= {uart_cts_sync[0], UART_CTS};
+    uart_dsr_sync <= {uart_dsr_sync[0], UART_DSR};
+  end
+
   wire mdm_hps_txd, mdm_hps_rts_n, mdm_hps_dtr_n;
 
   hayes_modem hayes_modem_inst (
@@ -2702,7 +2711,7 @@ wire ready_out;
       .hps_txd        (mdm_hps_txd),
       .hps_rxd        (UART_RXD),
       .hps_rts_n      (mdm_hps_rts_n),
-      .hps_cts_n      (UART_CTS),
+      .hps_cts_n      (uart_cts_sync[1]),
       .hps_dtr_n      (mdm_hps_dtr_n),
       .hps_dsr_n      (UART_DSR),
       .hps_uart_speed (hps_uart_speed)
@@ -2714,8 +2723,8 @@ wire ready_out;
 
   // In Direct UART mode: when MiSTer UART Mode is None (0), keep CTS=0/DCD=1
   // so unconnected ports never stall ROM/GS/OS serial drivers.
-  wire raw_cts_n = (hps_uart_mode == 8'd0) ? 1'b0 : UART_CTS;
-  wire raw_dcd   = (hps_uart_mode == 8'd0) ? 1'b1 : ~UART_DSR;
+  wire raw_cts_n = (hps_uart_mode == 8'd0) ? 1'b0 : uart_cts_sync[1];
+  wire raw_dcd   = (hps_uart_mode == 8'd0) ? 1'b1 : ~uart_dsr_sync[1];
 
   wire act_rxd_in   = use_vmodem ? mdm_scc_rxd   : UART_RXD;
   wire act_cts_n_in = use_vmodem ? mdm_scc_cts_n : raw_cts_n;
