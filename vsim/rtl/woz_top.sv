@@ -18,7 +18,7 @@ module woz_top (
     output wire        tw_sel,
     output wire [7:0]  tw_dout,
 
-    // --- WOZ Floppy Controller DUT ports ---
+    // --- 5.25" WOZ Floppy Controller DUT ports ---
     output wire [31:0] woz_sd_lba,
     output wire        woz_sd_rd,
     output wire        woz_sd_wr,
@@ -36,6 +36,7 @@ module woz_top (
     output wire        woz_ready,
     output wire        woz_busy,
     input  wire        woz_active,
+    input  wire        woz_flush_req,
     output wire [31:0] woz_bit_count,
     input  wire [15:0] woz_bit_addr,
     output wire [7:0]  woz_bit_data,
@@ -44,7 +45,50 @@ module woz_top (
     input  wire [15:0] woz_bit_wr_addr,
     output wire        woz_is_flux,
     output wire [31:0] woz_flux_size,
-    output wire        woz_wp
+    output wire        woz_wp,
+
+    // --- 3.5" WOZ Controller + IWM/Flux DUT ports ---
+    output wire [31:0] woz35_sd_lba,
+    output wire        woz35_sd_rd,
+    output wire        woz35_sd_wr,
+    input  wire        woz35_sd_ack,
+    input  wire [8:0]  woz35_sd_buff_addr,
+    input  wire [4:0]  woz35_sd_buff_blk,
+    output wire [5:0]  woz35_sd_blk_cnt,
+    input  wire [7:0]  woz35_sd_buff_dout,
+    output wire [7:0]  woz35_sd_buff_din,
+    input  wire        woz35_sd_buff_wr,
+    input  wire        woz35_img_mounted,
+    input  wire        woz35_img_readonly,
+    input  wire [63:0] woz35_img_size,
+    input  wire        woz35_flush_req,
+    output wire        woz35_ready,
+    output wire        woz35_busy,
+
+    input  wire        iwm_clk_7m_en,
+    input  wire        iwm_ph2,
+    input  wire        iwm_dev_sel,
+    input  wire        iwm_wr_cycle,
+    input  wire [15:0] iwm_addr,
+    input  wire [7:0]  iwm_din,
+    output wire [7:0]  iwm_dout,
+    input  wire [7:0]  iwm_disk35,
+    input  wire        ext_flux_en,
+    input  wire        ext_flux_pulse,
+    output wire        iwm_35_stable_side,
+    output wire [7:0]  iwm_35_track_id,
+    output wire        flux525_transition_out,
+
+    // --- Direct iwm_flux probe ports (for PLL & latch_hold_cnt unit tests) ---
+    input  wire [7:0]  probe_mode,
+    input  wire        probe_is35,
+    input  wire        probe_cen,
+    input  wire        probe_rd,
+    input  wire [3:0]  probe_addr,
+    output wire [7:0]  probe_dout,
+    output wire        probe_byte_valid,
+    output wire [6:0]  probe_sr525_timer,
+    output wire [3:0]  probe_latch_hold_cnt
 );
 
     twgs_card dut_twgs (
@@ -80,6 +124,8 @@ module woz_top (
         .bk_q()
     );
 
+    wire [15:0] iwm_525_bit_addr;
+    wire        woz_load_complete_w;
     /* verilator lint_off PINMISSING */
     woz_floppy_controller #(
         .IS_35_INCH(0)
@@ -104,14 +150,15 @@ module woz_top (
         .disk_mounted(),
         .busy(woz_busy),
         .active(woz_active),
+        .flush_req(woz_flush_req),
         .bit_count(woz_bit_count),
-        .bit_addr(woz_bit_addr),
+        .bit_addr(ext_flux_en ? iwm_525_bit_addr : woz_bit_addr),
         .stable_side(1'b0),
         .bit_data(woz_bit_data),
         .bit_data_in(woz_bit_data_in),
         .bit_we(woz_bit_we),
         .bit_wr_addr(woz_bit_wr_addr),
-        .track_load_complete(),
+        .track_load_complete(woz_load_complete_w),
         .is_flux_track(woz_is_flux),
         .flux_data_size(woz_flux_size),
         .flux_total_ticks(),
@@ -123,6 +170,194 @@ module woz_top (
         .dbg_load_bytes(),
         .dbg_load_blocks()
     );
+
+    wire        woz35_disk_mounted;
+    wire [31:0] woz35_bit_count, woz35_flux_size, woz35_flux_total_ticks;
+    wire [7:0]  woz35_bit_data, woz35_bit_data_in;
+    wire [15:0] woz35_bit_addr, woz35_bit_wr_addr;
+    wire        woz35_bit_we, woz35_load_complete, woz35_is_flux, woz35_data_valid, woz35_wp;
+    wire        floppy35_motor_on;
+    reg         woz35_stable_side_r;
+    always @(posedge clk) woz35_stable_side_r <= iwm_35_stable_side;
+
+    woz_floppy_controller #(
+        .IS_35_INCH(1)
+    ) dut_woz35 (
+        .clk(clk),
+        .reset(reset),
+        .sd_lba(woz35_sd_lba),
+        .sd_rd(woz35_sd_rd),
+        .sd_wr(woz35_sd_wr),
+        .sd_ack(woz35_sd_ack),
+        .sd_buff_addr(woz35_sd_buff_addr),
+        .sd_buff_blk(woz35_sd_buff_blk),
+        .sd_blk_cnt(woz35_sd_blk_cnt),
+        .sd_buff_dout(woz35_sd_buff_dout),
+        .sd_buff_din(woz35_sd_buff_din),
+        .sd_buff_wr(woz35_sd_buff_wr),
+        .img_mounted(woz35_img_mounted),
+        .img_readonly(woz35_img_readonly),
+        .img_size(woz35_img_size),
+        .track_id(iwm_35_track_id),
+        .ready(woz35_ready),
+        .disk_mounted(woz35_disk_mounted),
+        .busy(woz35_busy),
+        .active(floppy35_motor_on),
+        .flush_req(woz35_flush_req),
+        .bit_count(woz35_bit_count),
+        .bit_addr(woz35_bit_addr),
+        .stable_side(woz35_stable_side_r),
+        .bit_data(woz35_bit_data),
+        .bit_data_in(woz35_bit_data_in),
+        .bit_we(woz35_bit_we),
+        .bit_wr_addr(woz35_bit_wr_addr),
+        .track_load_complete(woz35_load_complete),
+        .is_flux_track(woz35_is_flux),
+        .flux_data_size(woz35_flux_size),
+        .flux_total_ticks(woz35_flux_total_ticks),
+        .track_data_valid(woz35_data_valid),
+        .disk_type_mismatch(),
+        .disk_write_protected(woz35_wp),
+        .optimal_bit_timing(),
+        .dbg_load_sum(),
+        .dbg_load_bytes(),
+        .dbg_load_blocks()
+    );
+
+    iwm_woz dut_iwm (
+        .CLK_14M(clk),
+        .CLK_7M_EN(iwm_clk_7m_en),
+        .Q3(1'b0),
+        .PH0(1'b0),
+        .PH2(iwm_ph2),
+        .RESET(reset),
+        .IO_SELECT(1'b0),
+        .DEVICE_SELECT(iwm_dev_sel),
+        .WR_CYCLE(iwm_wr_cycle),
+        .VDA(1'b1),
+        .A(iwm_addr),
+        .D_IN(iwm_din),
+        .D_OUT(iwm_dout),
+        .DISK_READY({1'b0, woz35_disk_mounted, 1'b0, 1'b1}),
+        .DISK35(iwm_disk35),
+        .WRITE_PROTECT(1'b0),
+        .WOZ_TRACK3(iwm_35_track_id),
+        .WOZ_TRACK3_BIT_ADDR(woz35_bit_addr),
+        .WOZ_TRACK3_STABLE_SIDE(iwm_35_stable_side),
+        .WOZ_TRACK3_BIT_DATA(woz35_bit_data),
+        .WOZ_TRACK3_BIT_COUNT(woz35_bit_count),
+        .WOZ_TRACK3_READY(woz35_ready),
+        .WOZ_TRACK3_DATA_VALID(woz35_data_valid),
+        .WOZ_TRACK3_LOAD_COMPLETE(woz35_load_complete),
+        .WOZ_TRACK3_IS_FLUX(woz35_is_flux),
+        .WOZ_TRACK3_FLUX_SIZE(woz35_flux_size),
+        .WOZ_TRACK3_FLUX_TOTAL_TICKS(woz35_flux_total_ticks),
+        .WOZ_TRACK3_WP(woz35_wp),
+        .WOZ_TRACK3_BIT_DATA_IN(woz35_bit_data_in),
+        .WOZ_TRACK3_BIT_WE(woz35_bit_we),
+        .WOZ_TRACK3_BIT_WR_ADDR(woz35_bit_wr_addr),
+        .WOZ_TRACK1(),
+        .WOZ_TRACK1_QTRACK(),
+        .WOZ_TRACK1_DATA_VALID(1'b1),
+        .WOZ_TRACK1_BIT_ADDR(iwm_525_bit_addr),
+        .WOZ_TRACK1_BIT_DATA(woz_bit_data),
+        .WOZ_TRACK1_BIT_COUNT(ext_flux_en ? woz_bit_count : 32'd0),
+        .WOZ_TRACK1_LOAD_COMPLETE(woz_load_complete_w),
+        .WOZ_TRACK1_IS_FLUX(woz_is_flux),
+        .WOZ_525_BIT_TIMING(8'd32),
+        .WOZ_TRACK1_FLUX_SIZE(woz_flux_size),
+        .WOZ_TRACK1_FLUX_TOTAL_TICKS(32'd0),
+        .WOZ_TRACK1_WP(1'b0),
+        .WOZ_TRACK1_BIT_DATA_IN(),
+        .WOZ_TRACK1_BIT_WE(),
+        .WOZ_TRACK1_BIT_WR_ADDR(),
+        .WOZ_TRACK4(),
+        .WOZ_TRACK4_BIT_ADDR(),
+        .WOZ_TRACK4_STABLE_SIDE(),
+        .WOZ_TRACK4_BIT_DATA(8'h00),
+        .WOZ_TRACK4_BIT_COUNT(32'd0),
+        .WOZ_TRACK4_READY(1'b0),
+        .WOZ_TRACK4_DATA_VALID(1'b0),
+        .WOZ_TRACK4_LOAD_COMPLETE(1'b0),
+        .WOZ_TRACK4_IS_FLUX(1'b0),
+        .WOZ_TRACK4_FLUX_SIZE(32'd0),
+        .WOZ_TRACK4_FLUX_TOTAL_TICKS(32'd0),
+        .WOZ_TRACK4_WP(1'b1),
+        .WOZ_TRACK4_BIT_DATA_IN(),
+        .WOZ_TRACK4_BIT_WE(),
+        .WOZ_TRACK4_BIT_WR_ADDR(),
+        .WOZ_TRACK2(),
+        .WOZ_TRACK2_QTRACK(),
+        .WOZ_TRACK2_DATA_VALID(1'b0),
+        .WOZ_TRACK2_BIT_ADDR(),
+        .WOZ_TRACK2_BIT_DATA(8'h00),
+        .WOZ_TRACK2_BIT_COUNT(32'd0),
+        .WOZ_TRACK2_LOAD_COMPLETE(1'b0),
+        .WOZ_TRACK2_IS_FLUX(1'b0),
+        .WOZ_525_2_BIT_TIMING(8'd0),
+        .WOZ_TRACK2_FLUX_SIZE(32'd0),
+        .WOZ_TRACK2_FLUX_TOTAL_TICKS(32'd0),
+        .WOZ_TRACK2_WP(1'b1),
+        .WOZ_TRACK2_BIT_DATA_IN(),
+        .WOZ_TRACK2_BIT_WE(),
+        .WOZ_TRACK2_BIT_WR_ADDR(),
+        .FLOPPY_MOTOR_ON(),
+        .FLOPPY525_2_MOTOR_ON(),
+        .IWM_ENBL(),
+        .FLOPPY35_MOTOR_ON(floppy35_motor_on),
+        .FLOPPY35_2_MOTOR_ON(),
+        .DRIVE35_EJECT_REQ(),
+        .DRIVE35_2_EJECT_REQ()
+    );
+
+    assign flux525_transition_out = dut_iwm.flux_transition_525;
+
+    iwm_flux dut_iwm_probe (
+        .CLK_14M(clk),
+        .CLK_7M_EN(iwm_clk_7m_en),
+        .RESET(reset),
+        .CEN(probe_cen),
+        .ADDR(probe_addr),
+        .RD(probe_rd),
+        .WR(1'b0),
+        .DATA_IN(8'h00),
+        .DATA_OUT(probe_dout),
+        .SW_PHASES(4'b0000),
+        .SW_MOTOR_ON(1'b1),
+        .SW_DRIVE_SEL(1'b0),
+        .SW_Q6(probe_addr[3:1] == 3'b110 ? probe_addr[0] : 1'b0),
+        .SW_Q7(probe_addr[3:1] == 3'b111 ? probe_addr[0] : 1'b0),
+        .SW_Q7_MODE(1'b0),
+        .SW_MODE(probe_mode),
+        .FLUX_TRANSITION(ext_flux_pulse),
+        .MOTOR_ACTIVE(1'b1),
+        .MOTOR_SPINNING(1'b1),
+        .DISK_READY(1'b1),
+        .DISK_MOUNTED(1'b1),
+        .IS_35_INCH(probe_is35),
+        .OPTIMAL_BIT_TIMING(8'd32),
+        .SENSE_BIT(1'b0),
+        .LATCHED_SENSE_REG(3'd0),
+        .DISKREG_SEL(1'b0),
+        .DISK_BIT_POSITION(17'd100),
+        .FLUX_BIT_TIMER(6'd28),
+        .FLUX_WRITE(),
+        .FLUX_WRITE_STROBE(),
+        .FLUX_WRITE_MODE(),
+        .SP_WR_STROBE(),
+        .SP_WR_DATA(),
+        .SP_RD_STROBE(),
+        .SP_RD_DATA_VALID(1'b0),
+        .SP_RD_DATA(8'h00),
+        .SP_BSY(1'b1),
+        .SP_REQ(),
+        .CBUS_ENABLE2(1'b0),
+        .DEBUG_RSH(),
+        .DEBUG_STATE(),
+        .DEBUG_BYTE_VALID(probe_byte_valid)
+    );
+    assign probe_sr525_timer    = dut_iwm_probe.sr525_timer;
+    assign probe_latch_hold_cnt = dut_iwm_probe.latch_hold_cnt;
     /* verilator lint_on PINMISSING */
 
 endmodule

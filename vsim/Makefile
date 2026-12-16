@@ -191,10 +191,10 @@ scctest:
 	(cd obj_dir_scc8530; make -f Vscc_top.mk)
 	./obj_dir_scc8530/Vscc_tb
 
-# Standalone TransWarp GS 0-BRAM diagnostic windows + WOZ 16KB/ping-pong unit test.
+# Standalone TransWarp GS 0-BRAM diagnostic windows + IWM/Flux/WOZ accuracy & format unit test.
 woztest:
-	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl --top-module woz_top --Mdir ./obj_dir_woz -CFLAGS "-O2" \
-		rtl/woz_top.sv ../rtl/bram.sv ../rtl/twgs_regs.sv ../rtl/twgs_nvram.sv ../rtl/twgs_rom.sv ../rtl/twgs_card.sv ../rtl/woz_floppy_controller.sv woz_tb.cpp -o Vwoz_tb
+	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl +incdir+../rtl --top-module woz_top --Mdir ./obj_dir_woz -CFLAGS "-O2" \
+		rtl/woz_top.sv ../rtl/bram.sv ../rtl/twgs_regs.sv ../rtl/twgs_nvram.sv ../rtl/twgs_rom.sv ../rtl/twgs_card.sv ../rtl/woz_floppy_controller.sv ../rtl/flux_drive.v ../rtl/iwm_flux.v ../rtl/smartport_dev.v ../rtl/iwm_woz.v woz_tb.cpp -o Vwoz_tb
 	(cd obj_dir_woz; make -f Vwoz_top.mk)
 	./obj_dir_woz/Vwoz_tb
 

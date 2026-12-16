@@ -863,6 +863,10 @@ reg         woz_ctrl_mount = 0;
 reg         woz_ctrl_remount_pending = 0;
 reg         woz_ctrl_change = 0;
 reg         woz_ctrl_ro = 0;
+reg  [63:0] woz_ctrl_size = 64'd0;
+reg  [63:0] woz_ctrl_525_size = 64'd0;
+reg  [63:0] woz_ctrl_2_size = 64'd0;
+reg  [63:0] woz_ctrl_525_2_size = 64'd0;
 reg         drive35_eject_pend = 0;
 reg  [1:0]  drive35_eject_wait = 2'd0;
 
@@ -883,6 +887,7 @@ always @(posedge clk_sys) begin
         end
     end else if (~img_mounted5_d & img_mounted[5]) begin
         woz_ctrl_ro <= img_readonly;
+        woz_ctrl_size <= img_size;
         if (woz_ctrl_mount) begin
             // Already mounted: force unmount first, then remount next cycle
             woz_ctrl_mount <= 0;
@@ -923,7 +928,7 @@ woz_floppy_controller #(
     // Disk Status
     .img_mounted(woz_ctrl_mount),
     .img_readonly(woz_ctrl_ro),
-    .img_size(img_size),
+    .img_size(woz_ctrl_size),
 
     // Drive Interface - use immediate track_id for correct bit_count timing
     // The woz_floppy_controller needs immediate track_id for position calculations.
@@ -932,6 +937,7 @@ woz_floppy_controller #(
     .disk_mounted(woz_ctrl_disk_mounted),
     .busy(woz_ctrl_busy),
     .active(floppy35_motor_on & ~drive35_eject_pend),  // 3.5" motor state; drops on eject to flush dirty tracks
+    .flush_req(1'b0),
 
     // Bitstream Interface - use same bit_addr as C++ path
     // Use REGISTERED stable_side to match C++ timing.
@@ -997,6 +1003,7 @@ always @(posedge clk_sys) begin
     img_mounted4_d <= img_mounted[4];
     if (~img_mounted4_d & img_mounted[4]) begin
         woz_ctrl_525_ro <= img_readonly;
+        woz_ctrl_525_size <= img_size;
         if (woz_ctrl_525_mount) begin
             woz_ctrl_525_mount <= 0;
             woz_ctrl_525_remount_pending <= (img_size != 0);
@@ -1033,7 +1040,7 @@ woz_floppy_controller #(
     // Disk Status
     .img_mounted(woz_ctrl_525_mount),
     .img_readonly(woz_ctrl_525_ro),
-    .img_size(img_size),
+    .img_size(woz_ctrl_525_size),
 
     // Drive Interface
     .track_id(woz_track1_id),          // Quarter-track TMAP index (half-track aware; see woz_track1_id)
@@ -1041,6 +1048,7 @@ woz_floppy_controller #(
     .disk_mounted(woz_ctrl_525_disk_mounted),
     .busy(woz_ctrl_525_busy),
     .active(floppy_motor_on),
+    .flush_req(1'b0),
 
     // Bitstream Interface
     .bit_count(woz_ctrl_525_bit_count),
@@ -1099,6 +1107,7 @@ always @(posedge clk_sys) begin
         end
     end else if (~img_mounted7_d & img_mounted[7]) begin
         woz_ctrl_2_ro <= img_readonly;
+        woz_ctrl_2_size <= img_size;
         if (woz_ctrl_2_mount) begin
             woz_ctrl_2_mount <= 0;
             woz_ctrl_2_remount_pending <= (img_size != 0);
@@ -1113,6 +1122,7 @@ always @(posedge clk_sys) begin
     img_mounted6_d <= img_mounted[6];
     if (~img_mounted6_d & img_mounted[6]) begin
         woz_ctrl_525_2_ro <= img_readonly;
+        woz_ctrl_525_2_size <= img_size;
         if (woz_ctrl_525_2_mount) begin
             woz_ctrl_525_2_mount <= 0;
             woz_ctrl_525_2_remount_pending <= (img_size != 0);
@@ -1142,12 +1152,13 @@ woz_floppy_controller #(
     .sd_buff_wr(sd_buff_wr),
     .img_mounted(woz_ctrl_2_mount),
     .img_readonly(woz_ctrl_2_ro),
-    .img_size(img_size),
+    .img_size(woz_ctrl_2_size),
     .track_id(WOZ_TRACK4),
     .ready(WOZ_TRACK4_READY),
     .disk_mounted(woz_ctrl_2_disk_mounted),
     .busy(woz_ctrl_2_busy),
     .active(floppy35_2_motor_on & ~drive35_2_eject_pend),
+    .flush_req(1'b0),
     .bit_count(WOZ_TRACK4_BIT_COUNT),
     .bit_addr(WOZ_TRACK4_BIT_ADDR),
     .stable_side(woz4_stable_side_reg),
@@ -1185,12 +1196,13 @@ woz_floppy_controller #(
     .sd_buff_wr(sd_buff_wr),
     .img_mounted(woz_ctrl_525_2_mount),
     .img_readonly(woz_ctrl_525_2_ro),
-    .img_size(img_size),
+    .img_size(woz_ctrl_525_2_size),
     .track_id(woz_track2_id),
     .ready(),
     .disk_mounted(woz_ctrl_525_2_disk_mounted),
     .busy(woz_ctrl_525_2_busy),
     .active(floppy525_2_motor_on),
+    .flush_req(1'b0),
     .bit_count(WOZ_TRACK2_BIT_COUNT),
     .bit_addr(WOZ_TRACK2_BIT_ADDR),
     .stable_side(1'b0),
