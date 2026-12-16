@@ -68,6 +68,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "sim/stb_image_write.h"
 #include "sim/sim_uthernet2.h"
+#include "sim/sim_modem.h"
 
 // Global flag for kernel trace activation (set by APPLEDISK trap)
 // 0=inactive, 1=active (tracing), 2=armed (waiting for driver return to activate)
@@ -197,6 +198,9 @@ static inline void hdd_ring_record(unsigned char pbr, unsigned short pc, unsigne
 
 // ROM version selection (0=ROM3, 1=ROM1, default ROM3)
 int initial_rom_select = 0;
+int initial_ram_banks  = 128;
+int monitor_type_flag  = 0;
+int midi_mode_flag     = 0;
 
 // --speed CPU speed step (shared state with the ZipGS $C058-$C05F interface):
 // 0=native 2.86MHz, 1=3.58, 2=4.77, 3=7.16, 4=14.32
@@ -219,7 +223,17 @@ bool twgs_flag = false;           // --twgs: Accelerator card = TransWarp GS
 // be captured to a file and replayed through mister_printerd by hand.
 // --uthernet <3|4>: Uthernet II card in that slot, on a virtual network (sim/sim_uthernet2.cpp)
 int uthernet_slot = 0;
+// --modem / --modem-port <port> / --modem-auto-answer / --modem-dir <file>: USRobotics Courier HST Virtual Telnet Modem
+bool modem_enabled_flag = false;
+int  modem_listen_port  = 0;
+bool modem_auto_ans_flag = false;
+std::string modem_dir_file;
 bool serial_port_printer_flag = false;     // false = Modem (ch B), true = Printer (ch A)
+bool ssc_enable_flag = false;              // true = Slot 2 Apple Super Serial Card
+bool ssc_turbo_flag  = false;              // true = Slot 2 SSC 57.6K Turbo mode
+int  phasor_mode_flag = 0;                 // 0=Off, 1=Phasor (SW), 2=Mockingboard, 3=Echo+
+int  phasor_slot_flag = 4;                 // 4 or 5
+int  phasor_vol_flag  = 0;                 // 0=100%, 1=75%, 2=50%, 3=25%
 FILE* serial_out_file = nullptr;
 const char* serial_out_path = nullptr;
 int serial_baud = 9600;
@@ -1244,8 +1258,10 @@ int verilate() {
 			int kr = top->keyboard_reset ? 1 : 0;
 			if (kr && !keyboard_reset_prev && !top->reset) {
 				reset_pending = 1;
-				reset_pending_cold = top->keyboard_cold_reset ? 1 : 0;
-				fprintf(stderr, "Keyboard reset: Ctrl+F11 pressed (cold=%d)\n", reset_pending_cold);
+				// Real hardware keeps CYAREG[6]=0 on Ctrl+OpenApple+Reset; the ROM
+				// detects Open-Apple ($C061[7]=1) itself to force reboot while preserving /RAM5.
+				reset_pending_cold = 0;
+				fprintf(stderr, "Keyboard reset: Ctrl+F11 pressed (open_apple=%d)\n", top->keyboard_cold_reset ? 1 : 0);
 			}
 			keyboard_reset_prev = kr;
 		}
@@ -1277,7 +1293,23 @@ int verilate() {
 		top->serial_loopback = serial_loopback_flag ? 1 : 0;
 		top->twgs_card = twgs_flag ? 1 : 0;
 		top->serial_port_printer = serial_port_printer_flag ? 1 : 0;
+		top->ssc_enable = ssc_enable_flag ? 1 : 0;
+		top->ssc_turbo = ssc_turbo_flag ? 1 : 0;
+		top->modem_enable = modem_enabled_flag ? 1 : 0;
+		top->modem_listen_enable = (modem_listen_port > 0) ? 1 : 0;
+		top->modem_auto_answer = modem_auto_ans_flag ? 1 : 0;
+		if (!modem_enabled_flag) {
+			top->uart_rxd = 1;
+			top->uart_cts = 0;
+			top->uart_dsr = 1;
+		}
 		top->uth_slot = uthernet_slot;
+		top->phasor_mode = phasor_mode_flag & 3;
+		top->phasor_slot_sel = (phasor_slot_flag == 5) ? 1 : 0;
+		top->phasor_vol = phasor_vol_flag & 3;
+		top->monitor_type = monitor_type_flag & 7;
+		top->midi_mode = midi_mode_flag & 7;
+		top->midi_rx = 1;
 
 		// CPU speed step (--speed). Level signal; zipgs_regs applies it on change.
 		// --speed-after <frame>:<code> models the REAL MiSTer boot, where the
@@ -1341,17 +1373,23 @@ int verilate() {
 				if (g_hdd_readlog && CLK_14M.IsRising()) {
 					static unsigned char prev_ds = 0;
 					unsigned char ds = VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__dma_state;
-					if (ds == 1 && prev_ds == 0) {  // ST_IDLE -> ST_RD_ACK: a read began
-						unsigned blk = (VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_block_h << 8)
-						             |  VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_block_l;
-						unsigned mem = (VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_mem_h << 8)
-						             |  VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_mem_l;
-						unsigned bank = VERTOPINTERN->emu__DOT__iigs__DOT__DMAREG;
-						unsigned unit = VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_unit;
+					if (ds == 1 && prev_ds != 1) {  // -> ST_RD_ACK: a read began
+						unsigned blk = ((unsigned)VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_block_3 << 24)
+						             | ((unsigned)VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_block_2 << 16)
+						             | ((unsigned)VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_block_h << 8)
+						             |  (unsigned)VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_block_l;
+						unsigned mem = VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__sp_mode_active
+						             ? VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__sp_dma_addr
+						             : ((VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_mem_h << 8)
+						              |  VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__reg_mem_l);
+						unsigned bank = VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__sp_mode_active
+						              ? VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__sp_dma_bank
+						              : VERTOPINTERN->emu__DOT__iigs__DOT__DMAREG;
+						unsigned unit = VERTOPINTERN->emu__DOT__iigs__DOT__hdd__DOT__dma_unit;
 						unsigned rdrom  = VERTOPINTERN->emu__DOT__iigs__DOT__RDROM;
 						unsigned lcram2 = VERTOPINTERN->emu__DOT__iigs__DOT__LCRAM2;
 						unsigned lcwe   = VERTOPINTERN->emu__DOT__iigs__DOT__LC_WE;
-						fprintf(stderr, "HDDREAD frame=%d blk=%u(0x%04X) dst=%02X/%04X unit=%02X  LC[RDROM=%u LCRAM2=%u LC_WE=%u]\n",
+						fprintf(stderr, "HDDREAD frame=%d blk=%u(0x%08X) dst=%02X/%04X unit=%u  LC[RDROM=%u LCRAM2=%u LC_WE=%u]\n",
 						        video.count_frame, blk, blk, bank, mem, unit, rdrom, lcram2, lcwe);
 					}
 					prev_ds = ds;
@@ -4138,6 +4176,8 @@ int verilate() {
 		// stale files from earlier windowed runs.
         if (serial_out_file && CLK_14M.IsRising())
             serial_rx_clock(g_tick14, top->uart_txd);
+        if (modem_enabled_flag && CLK_14M.IsRising())
+            sim_modem_clock(top);
         if (uthernet_slot && CLK_14M.IsRising())
             sim_uthernet2_clock(top);
 
@@ -4237,12 +4277,18 @@ bool memory_dump_mode = false;
 
 // SmartPort Block I/O Handler
 // ---------------------------
-// Disk image support (supports 2 HDD units - ProDOS limit)
+// Disk image support (supports 4 SmartPort / Extended SmartPort HDD units)
 // ---------------------------
 std::string disk_image = "";   // HDD unit 0 (--disk)
 std::string disk_image2 = "";  // HDD unit 1 (--disk2)
-std::string woz_image = "";  // WOZ disk image (flux-based)
-int woz_mount_index = -1;     // Auto-detected: 4=5.25", 5=3.5"
+std::string disk_image3 = "";  // HDD unit 2 (--disk3)
+std::string disk_image4 = "";  // HDD unit 3 (--disk4)
+std::string woz_image = "";  // Primary WOZ disk image (for --woz-mount-frame)
+int woz_mount_index = -1;     // Auto-detected D1: 4=5.25" D1, 5=3.5" D1
+// Per-drive WOZ images for indices 4..7:
+//   [0] = index 4 (5.25" D1), [1] = index 5 (3.5" D1),
+//   [2] = index 6 (5.25" D2), [3] = index 7 (3.5" D2).
+std::string woz_drive_images[4];
 int disk_mount_frame = -1;    // --disk-mount-frame: mount the --disk HDD at this frame (models an MGL mounting after the ROM starts)
 int woz_mount_frame = -1;     // --woz-mount-frame: insert the WOZ disk at this frame (models mounting while the ROM is booting)
 // --woz-swap <frame>:<file>: mount another floppy at a frame (models an OSD disk swap).
@@ -4765,14 +4811,26 @@ void show_help() {
 	printf("  --reset-at-frame <frame>      Trigger warm reset at specified frame\n");
 	printf("  --cold-reset-at-frame <frame> Trigger cold reset at specified frame\n");
 	printf("  --rom <1|3|rom1|rom3>         Select ROM version (default: rom3)\n");
+	printf("  --ram <8m|4m|1.25m|1m|256k>   Select Fast RAM size (default: 8m = 128 banks)\n");
+	printf("  --monitor <rgb|composite|white|green|amber> Select VGC monitor type (default: rgb)\n");
 	printf("  --selftest                    Enable self-test mode\n");
-	printf("  --uthernet <3|4>              Uthernet II card in slot 3 or 4 on a virtual network\n");
+	printf("  --uthernet <1..5>             Uthernet II card in slot 1..5 on a virtual network\n");
 	printf("  --serial-loopback             Cross-wire SCC ports A<->B (external loopback cable)\n");
 	printf("  --twgs                        Accelerator card = TransWarp GS (default ZipGS)\n");
-	printf("  --serial-port <modem|printer> OSD Serial Port selector (default modem = SCC ch B)\n");
+	printf("  --serial-port <modem|printer|ssc|ssc-turbo> OSD Serial Port selector (default modem)\n");
 	printf("  --printer                     Same as --serial-port printer\n");
 	printf("  --serial-out <file>           Decode the MiSTer UART TX pin (8N1) into <file>\n");
 	printf("  --serial-baud <n>             Baud rate for --serial-out (default 9600)\n");
+	printf("  --modem                       Enable USRobotics Courier HST Virtual Telnet Modem on active serial port\n");
+	printf("  --modem-port <port>           Enable Virtual Modem + listen for incoming Telnet calls on <port>\n");
+	printf("  --modem-auto-answer           Force auto-answer on 1st ring for incoming calls\n");
+	printf("  --modem-dir <file>            Optional speed-dial alias directory (MidiLink.DIR key = host:port format)\n");
+	printf("  --phasor                      Enable Phasor 12-Voice stereo sound card (software-selectable mode)\n");
+	printf("  --mockingboard                Enable sound card locked to Mockingboard mode (6-voice)\n");
+	printf("  --echoplus                    Enable sound card locked to Echo+ mode (6-voice dual-mono)\n");
+	printf("  --phasor-slot <4|5>           Select sound card expansion slot (default 4)\n");
+	printf("  --phasor-vol <0..3>           Select sound card volume: 0=100%%, 1=75%%, 2=50%%, 3=25%% (default 0)\n");
+	printf("  --midi <apple-s2|apple-s1|passport-s2|passport-s4> Enable MIDI interface\n");
 	printf("  --speed <step|MHz>            CPU accelerator speed: 0-4 or 2.8/3.6/4.8/7.2/14.3 (MHz).\n");
 	printf("                                Fast cycles only; I/O + banks E0/E1 stay 1 MHz (ZipGS-style).\n");
 	printf("                                Shares state with the ZipGS $C058-$C05F software interface.\n");
@@ -4782,7 +4840,10 @@ void show_help() {
 	printf("  --trace-after <frame>         Quiet until <frame>, then print the CPU trace\n");
 	printf("  --disk <filename>             Use specified HDD image (slot 7 unit 0, no disk mounted by default)\n");
 	printf("  --disk2 <filename>            Use specified HDD image for slot 7 unit 1\n");
-	printf("  --woz <filename>              Floppy image: .woz, or .po/.dsk/.do/.nib/.2mg (auto-converted to WOZ)\n");
+	printf("  --disk3 <filename>            Use specified HDD image for slot 7 unit 2\n");
+	printf("  --disk4 <filename>            Use specified HDD image for slot 7 unit 3\n");
+	printf("  --woz <filename>              Floppy image (D1, repeatable for up to 4 drives: 2x 3.5\" + 2x 5.25\")\n");
+	printf("  --woz2 <filename>             Floppy image (D2, repeatable: 3.5\" S5,D2 and/or 5.25\" S6,D2)\n");
 	printf("  --woz-mount-frame <frame>     Insert the --woz disk at this frame instead of at power-on (headless)\n");
 	printf("  --disk-mount-frame <frame>    Mount the --disk HDD at this frame instead of at power-on\n");
 	printf("  --woz-swap <frame>:<file>     Mount another floppy at a frame, like an OSD disk swap (repeatable, headless)\n");
@@ -5033,14 +5094,46 @@ int main(int argc, char** argv, char** env) {
 				return 1;
 			}
 			i++;
+		} else if (strcmp(argv[i], "--ram") == 0 && i + 1 < argc) {
+			std::string ram_arg = argv[++i];
+			if (ram_arg == "8m" || ram_arg == "8mb" || ram_arg == "8192") initial_ram_banks = 128;
+			else if (ram_arg == "4m" || ram_arg == "4mb" || ram_arg == "4096") initial_ram_banks = 64;
+			else if (ram_arg == "1.25m" || ram_arg == "1.25mb" || ram_arg == "1280") initial_ram_banks = 20;
+			else if (ram_arg == "1m" || ram_arg == "1mb" || ram_arg == "1024") initial_ram_banks = 16;
+			else if (ram_arg == "256k" || ram_arg == "256kb" || ram_arg == "256") initial_ram_banks = 4;
+			else {
+				fprintf(stderr, "Error: --ram requires '8m', '4m', '1.25m', '1m', or '256k'\n");
+				return 1;
+			}
+			printf("Fast RAM configured: %d x 64KB banks (%d KB)\n", initial_ram_banks, initial_ram_banks * 64);
+		} else if (strcmp(argv[i], "--monitor") == 0 && i + 1 < argc) {
+			std::string m_arg = argv[++i];
+			if (m_arg == "rgb" || m_arg == "0") monitor_type_flag = 0;
+			else if (m_arg == "composite" || m_arg == "ntsc" || m_arg == "1") monitor_type_flag = 1;
+			else if (m_arg == "white" || m_arg == "mono" || m_arg == "2") monitor_type_flag = 2;
+			else if (m_arg == "green" || m_arg == "3") monitor_type_flag = 3;
+			else if (m_arg == "amber" || m_arg == "4") monitor_type_flag = 4;
+			else {
+				fprintf(stderr, "Error: --monitor requires 'rgb', 'composite', 'white', 'green', or 'amber'\n");
+				return 1;
+			}
+			printf("Monitor type selected: %s (%d)\n", m_arg.c_str(), monitor_type_flag);
 		} else if (strcmp(argv[i], "--selftest") == 0) {
 			selftest_mode = true;
 			printf("Self-test mode enabled - will simulate Command+Option+Control+Reset\n");
 		} else if (strcmp(argv[i], "--uthernet") == 0 && i + 1 < argc) {
 			uthernet_slot = atoi(argv[++i]);
-			if (uthernet_slot != 3 && uthernet_slot != 4) { fprintf(stderr, "Error: --uthernet takes 3 or 4\n"); return 1; }
+			if (uthernet_slot < 1 || uthernet_slot > 5) { fprintf(stderr, "Error: --uthernet takes slot 1..5\n"); return 1; }
 			sim_uthernet2_init();
 			printf("Uthernet II in slot %d on the virtual network (router 10.0.2.2)\n", uthernet_slot);
+		} else if (strcmp(argv[i], "--midi") == 0 && i + 1 < argc) {
+			std::string md = argv[++i];
+			if (md == "apple-s2" || md == "1") midi_mode_flag = 1;
+			else if (md == "apple-s1" || md == "2") midi_mode_flag = 2;
+			else if (md == "passport-s2" || md == "passport" || md == "3") midi_mode_flag = 3;
+			else if (md == "passport-s4" || md == "4") midi_mode_flag = 4;
+			else { fprintf(stderr, "Error: --midi takes 'apple-s2', 'apple-s1', 'passport-s2', or 'passport-s4'\n"); return 1; }
+			printf("MIDI Interface enabled: %s (mode %d)\n", md.c_str(), midi_mode_flag);
 		} else if (strcmp(argv[i], "--twgs") == 0) {
 			twgs_flag = true;
 			printf("Accelerator card: TransWarp GS\n");
@@ -5049,9 +5142,11 @@ int main(int argc, char** argv, char** env) {
 			printf("Serial loopback enabled - SCC channels A<->B cross-wired (external loopback cable)\n");
 		} else if (strcmp(argv[i], "--serial-port") == 0 && i + 1 < argc) {
 			const char* p = argv[++i];
-			if (strcmp(p, "printer") == 0) serial_port_printer_flag = true;
-			else if (strcmp(p, "modem") == 0) serial_port_printer_flag = false;
-			else { fprintf(stderr, "Error: --serial-port takes 'printer' or 'modem'\n"); return 1; }
+			if (strcmp(p, "printer") == 0) { serial_port_printer_flag = true; ssc_enable_flag = false; ssc_turbo_flag = false; }
+			else if (strcmp(p, "modem") == 0) { serial_port_printer_flag = false; ssc_enable_flag = false; ssc_turbo_flag = false; }
+			else if (strcmp(p, "ssc") == 0) { serial_port_printer_flag = false; ssc_enable_flag = true; ssc_turbo_flag = false; }
+			else if (strcmp(p, "ssc-turbo") == 0) { serial_port_printer_flag = false; ssc_enable_flag = true; ssc_turbo_flag = true; }
+			else { fprintf(stderr, "Error: --serial-port takes 'modem', 'printer', 'ssc', or 'ssc-turbo'\n"); return 1; }
 		} else if (strcmp(argv[i], "--printer") == 0) {
 			serial_port_printer_flag = true;          // older spelling of --serial-port printer
 		} else if (strcmp(argv[i], "--serial-baud") == 0 && i + 1 < argc) {
@@ -5063,6 +5158,44 @@ int main(int argc, char** argv, char** env) {
 			if (!serial_out_file) { perror(serial_out_path); return 1; }
 			atexit(serial_rx_report);
 			printf("Capturing MiSTer UART TX to %s\n", serial_out_path);
+		} else if (strcmp(argv[i], "--modem") == 0) {
+			modem_enabled_flag = true;
+			printf("USRobotics Courier HST Virtual Telnet Modem enabled\n");
+		} else if (strcmp(argv[i], "--modem-port") == 0 && i + 1 < argc) {
+			modem_enabled_flag = true;
+			modem_listen_port = atoi(argv[++i]);
+			if (modem_listen_port <= 0 || modem_listen_port > 65535) {
+				fprintf(stderr, "Error: --modem-port takes 1..65535\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--modem-auto-answer") == 0) {
+			modem_enabled_flag = true;
+			modem_auto_ans_flag = true;
+		} else if (strcmp(argv[i], "--modem-dir") == 0 && i + 1 < argc) {
+			modem_enabled_flag = true;
+			modem_dir_file = argv[++i];
+		} else if (strcmp(argv[i], "--phasor") == 0) {
+			phasor_mode_flag = 1;
+			printf("Sound card: Phasor 12-Voice (SW-selectable) in slot %d\n", phasor_slot_flag);
+		} else if (strcmp(argv[i], "--mockingboard") == 0) {
+			phasor_mode_flag = 2;
+			printf("Sound card: Mockingboard (locked) in slot %d\n", phasor_slot_flag);
+		} else if (strcmp(argv[i], "--echoplus") == 0) {
+			phasor_mode_flag = 3;
+			printf("Sound card: Echo+ (locked) in slot %d\n", phasor_slot_flag);
+		} else if (strcmp(argv[i], "--phasor-slot") == 0 && i + 1 < argc) {
+			phasor_slot_flag = atoi(argv[++i]);
+			if (phasor_slot_flag != 4 && phasor_slot_flag != 5) {
+				fprintf(stderr, "Error: --phasor-slot takes 4 or 5\n");
+				return 1;
+			}
+			printf("Sound card slot: %d\n", phasor_slot_flag);
+		} else if (strcmp(argv[i], "--phasor-vol") == 0 && i + 1 < argc) {
+			phasor_vol_flag = atoi(argv[++i]);
+			if (phasor_vol_flag < 0 || phasor_vol_flag > 3) {
+				fprintf(stderr, "Error: --phasor-vol takes 0..3 (0=100%%, 1=75%%, 2=50%%, 3=25%%)\n");
+				return 1;
+			}
 		} else if (strcmp(argv[i], "--fixed-time") == 0) {
 			if (i + 1 < argc && argv[i+1][0] >= '0' && argv[i+1][0] <= '9') {
 				fixed_time = (time_t)atoll(argv[++i]);
@@ -5116,6 +5249,14 @@ int main(int argc, char** argv, char** env) {
             disk_image2 = argv[i + 1];
             printf("Using HDD unit 1 image: %s\n", disk_image2.c_str());
             i++; // Skip the next argument since it's the filename
+        } else if (strcmp(argv[i], "--disk3") == 0 && i + 1 < argc) {
+            disk_image3 = argv[i + 1];
+            printf("Using HDD unit 2 image: %s\n", disk_image3.c_str());
+            i++;
+        } else if (strcmp(argv[i], "--disk4") == 0 && i + 1 < argc) {
+            disk_image4 = argv[i + 1];
+            printf("Using HDD unit 3 image: %s\n", disk_image4.c_str());
+            i++;
         } else if (strcmp(argv[i], "--woz-swap") == 0 && i + 1 < argc) {
             std::string arg = argv[i + 1];
             size_t colon_pos = arg.find(':');
@@ -5148,10 +5289,27 @@ int main(int argc, char** argv, char** env) {
             i++;
         } else if (strcmp(argv[i], "--woz") == 0 && i + 1 < argc) {
             // Accept any floppy format: convert .po/.dsk/.do/.nib/.2mg to WOZ.
-            woz_image = prepareFloppyImage(argv[i + 1]);
+            // Assigns Drive 1 of that media type (5.25" index 4 / 3.5" index 5) first;
+            // if Drive 1 of that media type is already filled, promotes to Drive 2 (index 6 / 7)
+            // so up to 4 --woz flags can mount all four floppy drives simultaneously.
+            std::string img = prepareFloppyImage(argv[i + 1]);
+            int dt = detectWozType(img.c_str());
+            if (dt < 0) dt = 5;  // Default to 3.5"
+            int slot_d1 = (dt == 4) ? 0 : 1;  // 0->idx 4 (5.25" D1), 1->idx 5 (3.5" D1)
+            int slot_d2 = (dt == 4) ? 2 : 3;  // 2->idx 6 (5.25" D2), 3->idx 7 (3.5" D2)
+            if (woz_drive_images[slot_d1].empty()) {
+                woz_drive_images[slot_d1] = img;
+                if (woz_image.empty()) { woz_image = img; woz_mount_index = 4 + slot_d1; }
+            } else {
+                woz_drive_images[slot_d2] = img;
+            }
             i++;
-            woz_mount_index = detectWozType(woz_image.c_str());
-            if (woz_mount_index < 0) woz_mount_index = 5;  // Default to 3.5"
+        } else if (strcmp(argv[i], "--woz2") == 0 && i + 1 < argc) {
+            std::string img = prepareFloppyImage(argv[i + 1]);
+            i++;
+            int dt = detectWozType(img.c_str());
+            int slot_d2 = (dt == 4) ? 2 : 3;  // 2->idx 6 (5.25" D2), 3->idx 7 (3.5" D2)
+            woz_drive_images[slot_d2] = img;
         } else if (strcmp(argv[i], "--send-keys") == 0 && i + 1 < argc) {
             // Parse frame:keys format
             std::string arg = argv[i + 1];
@@ -5297,6 +5455,11 @@ int main(int argc, char** argv, char** env) {
 	top = new Vemu();
 	Verilated::commandArgs(argc, argv);
 
+	if (modem_enabled_flag) {
+		sim_modem_init(modem_listen_port, modem_dir_file.empty() ? nullptr : modem_dir_file.c_str());
+		atexit(sim_modem_shutdown);
+	}
+
 	if (dump_vcd_after_frame > -1) {
 #if VM_TRACE_VCD
 		Verilated::traceEverOn(true);
@@ -5343,6 +5506,7 @@ int main(int argc, char** argv, char** env) {
 
 	// Set initial ROM selection from command line (--rom option)
 	top->rom_select = initial_rom_select;
+	top->ram_banks  = initial_ram_banks;
 
 	input.ps2_key = &top->ps2_key;
 
@@ -5351,9 +5515,13 @@ int main(int argc, char** argv, char** env) {
 	blockdevice.sd_lba[1] = &top->sd_lba[1];
 	blockdevice.sd_lba[2] = &top->sd_lba[2];
 	blockdevice.sd_lba[3] = &top->sd_lba[3];  // HDD unit 1
-	blockdevice.sd_lba[4] = &top->sd_lba[4];  // HDD unit 2
-	blockdevice.sd_lba[5] = &top->sd_lba[5];  // HDD unit 3
-	for (int i = 0; i < 6; i++) blockdevice.sd_blk_cnt[i] = &top->sd_blk_cnt[i];
+	blockdevice.sd_lba[4] = &top->sd_lba[4];  // 5.25" D1
+	blockdevice.sd_lba[5] = &top->sd_lba[5];  // 3.5" D1
+	blockdevice.sd_lba[6] = &top->sd_lba[6];  // 5.25" D2
+	blockdevice.sd_lba[7] = &top->sd_lba[7];  // 3.5" D2
+	blockdevice.sd_lba[8] = &top->sd_lba[8];  // HDD unit 2
+	blockdevice.sd_lba[9] = &top->sd_lba[9];  // HDD unit 3
+	for (int i = 0; i < 10; i++) blockdevice.sd_blk_cnt[i] = &top->sd_blk_cnt[i];
 	blockdevice.sd_rd = &top->sd_rd;
 	blockdevice.sd_wr = &top->sd_wr;
 	blockdevice.sd_ack = &top->sd_ack;
@@ -5363,8 +5531,12 @@ int main(int argc, char** argv, char** env) {
 	blockdevice.sd_buff_din[1] = &top->sd_buff_din[1];
 	blockdevice.sd_buff_din[2] = &top->sd_buff_din[2];
 	blockdevice.sd_buff_din[3] = &top->sd_buff_din[3];  // HDD unit 1
-	blockdevice.sd_buff_din[4] = &top->sd_buff_din[4];  // HDD unit 2
-	blockdevice.sd_buff_din[5] = &top->sd_buff_din[5];  // HDD unit 3
+	blockdevice.sd_buff_din[4] = &top->sd_buff_din[4];  // 5.25" D1
+	blockdevice.sd_buff_din[5] = &top->sd_buff_din[5];  // 3.5" D1
+	blockdevice.sd_buff_din[6] = &top->sd_buff_din[6];  // 5.25" D2
+	blockdevice.sd_buff_din[7] = &top->sd_buff_din[7];  // 3.5" D2
+	blockdevice.sd_buff_din[8] = &top->sd_buff_din[8];  // HDD unit 2
+	blockdevice.sd_buff_din[9] = &top->sd_buff_din[9];  // HDD unit 3
 	blockdevice.sd_buff_wr = &top->sd_buff_wr;
 	blockdevice.img_mounted = &top->img_mounted;
 	blockdevice.img_readonly = &top->img_readonly;
@@ -5426,12 +5598,27 @@ int main(int argc, char** argv, char** env) {
         printf("Mounting disk image: %s to index 3 (HDD slot 7 unit 1)\n", disk_image2.c_str());
         blockdevice.MountDisk(disk_image2.c_str(), 3);
     }
-    if (!woz_image.empty() && woz_mount_index >= 0 && woz_mount_frame < 0) {
-        printf("Mounting WOZ image: %s to index %d\n", woz_image.c_str(), woz_mount_index);
-        blockdevice.MountDisk(woz_image.c_str(), woz_mount_index);
+    if (!disk_image3.empty()) {
+        printf("Mounting disk image: %s to index 8 (HDD slot 7 unit 2)\n", disk_image3.c_str());
+        blockdevice.MountDisk(disk_image3.c_str(), 8);
+    }
+    if (!disk_image4.empty()) {
+        printf("Mounting disk image: %s to index 9 (HDD slot 7 unit 3)\n", disk_image4.c_str());
+        blockdevice.MountDisk(disk_image4.c_str(), 9);
+    }
+    bool any_woz = false;
+    for (int s = 0; s < 4; s++) {
+        if (!woz_drive_images[s].empty()) {
+            any_woz = true;
+            int idx = 4 + s;
+            if (woz_mount_frame >= 0 && idx == woz_mount_index) continue;
+            printf("Mounting WOZ image: %s to index %d (%s D%d)\n",
+                   woz_drive_images[s].c_str(), idx, (s & 1) ? "3.5\"" : "5.25\"", (s >= 2) ? 2 : 1);
+            blockdevice.MountDisk(woz_drive_images[s].c_str(), idx);
+        }
     }
 
-    if (disk_image.empty() && disk_image2.empty() && woz_image.empty()) {
+    if (disk_image.empty() && disk_image2.empty() && disk_image3.empty() && disk_image4.empty() && !any_woz) {
         printf("No disk images specified - booting without disk\n");
     }
 

@@ -37,7 +37,6 @@ module emu
 ///////// Default values for ports not used in this core /////////
 
 assign ADC_BUS  = 'Z;
-assign USER_OUT = '1;
 
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 `ifdef DEBUG_DDR_TRACE
@@ -89,11 +88,12 @@ localparam CONF_STR = {
 	"-;",
 	"S0,HDVPO 2MG;",
 	"S1,HDVPO 2MG;",
-	"S2,WOZPO 2MG,WOZ 3.5;",
-	"S3,WOZDSKDO PO NIB2MG,WOZ 5.25;",
+	"S2,WOZPO 2MG,WOZ 3.5 D1;",
+	"S5,WOZPO 2MG,WOZ 3.5 D2;",
+	"S3,WOZDSKDO PO NIB2MG,WOZ 5.25 D1;",
+	"S6,WOZDSKDO PO NIB2MG,WOZ 5.25 D2;",
 	"-;",
 	"O[14:12],CPU Speed,2.8 MHz (Std),3.6 MHz,4.8 MHz,7.2 MHz,14.3 MHz;",
-	"O[26],Serial Port,Modem (Slot 2),Printer (Slot 1);",
 	"P1,Accelerator;",
 	"P1-;",
 	"P1O[16:15],Card,ZipGS,TransWarp GS,None (OSD speed only);",
@@ -107,27 +107,46 @@ localparam CONF_STR = {
 	"P2,System;",
 	"P2-;",
 	"P2O[11],ROM Version,ROM1,ROM3;",
+	"P2O[55:53],Fast RAM,8 MB (Std),4 MB,1.25 MB,1 MB (ROM3),256 KB (ROM1);",
 	"P2O[10],Force Self Test,OFF,ON;",
+	"P2O[44:43],Audio Output,Auto (Stereo/Mono),Stereo Card,Mono (Stock IIgs);",
+	"P2-;",
+	"P2S7,HDVPO 2MG,Hard Disk 3;",
+	"P2S8,HDVPO 2MG,Hard Disk 4;",
 	"P2-;",
 	"P2SC4,RAM,PRAM NVRAM;",
 	"P2R[21],Save NVRAM;",
 	"P2R[22],Load NVRAM;",
 	"P2-;",
-	"P2O[28:27],Uthernet II,Off,Slot 3,Slot 4;",
+	"P2O[61:59],Uthernet II,Off,Slot 3,Slot 4,Slot 1,Slot 2,Slot 5;",
 	"P2O[30:29],Network,eth0,macvlan,tap0,eth1;",
 	"P3,Video;",
 	"P3-;",
+	"P3O[47:45],Monitor,Color RGB (Std),Composite ($C021),Mono White,Mono Green,Mono Amber;",
 	"P3O[122:121],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"P3O[32:31],Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
 	"P3O[33],Vertical crop,Off,216p(5x);",
 	"P3O[36:34],Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	"P4,Serial & Modem;",
+	"P4-;",
+	"P4O[41:40],Serial Port,IIgs Modem (S2),Super Serial S2,IIgs Printer S1;",
+	"h1P4O[42],SSC Speed,57.6K Turbo,Stock (19.2K);",
+	"P4O[37],Modem,USR Courier HST,Direct UART;",
+	"h2P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
+	"P5,Sound & MIDI;",
+	"P5-;",
+	"P5O[49:48],Sound Card,Off,Phasor (12-Voice),Mockingboard,Echo+;",
+	"h3P5O[50],Card Slot,Slot 4,Slot 5;",
+	"h3P5O[52:51],Card Volume,100%,75%,50%,25%;",
+	"P5-;",
+	"P5O[58:56],MIDI Interface,Off,Apple MIDI (Modem S2),Apple MIDI (Printer S1),Passport MIDI (Slot 2),Passport MIDI (Slot 4);",
 	"-;",
 
 	"R0,Warm Reset;",
 	"R1,Cold Reset;",
-	"JA,Fire 1,Fire 2,Fire 3;",
-	"jn,A|P,B,Y;",
-	"jp,Y|P,B,Y;",
+	"JA,Fire 1,Fire 2,Fire 3,Fire 4;",
+	"jn,A|P,B,Y,X;",
+	"jp,Y|P,B,Y,X;",
 	"V,v",`BUILD_DATE
 };
 
@@ -135,29 +154,34 @@ wire forced_scandoubler;
 wire  [1:0] buttons;
 wire [127:0] status;
 
-wire [31:0] sd_lba[5];
-reg   [3:0] sd_rd;         // slots 0-3 (disks); slot 4 = bk_sd_rd below
-reg   [3:0] sd_wr;
-wire  [4:0] sd_ack;
+wire [31:0] sd_lba[9];
+reg   [8:0] sd_rd;         // slots 0-3,5-8 (disks); slot 4 = bk_sd_rd below
+reg   [8:0] sd_wr;
+wire  [8:0] sd_ack;
 wire [13:0] sd_buff_addr;   // [13:9] = block index within a multi-block request
-wire  [5:0] sd_blk_cnt[5];
+wire  [5:0] sd_blk_cnt[9];
 assign sd_blk_cnt[0] = 6'd0;
 assign sd_blk_cnt[1] = 6'd0;
 assign sd_blk_cnt[4] = 6'd0;
+assign sd_blk_cnt[7] = 6'd0;
+assign sd_blk_cnt[8] = 6'd0;
 wire  [7:0] sd_buff_dout;
-wire  [7:0] sd_buff_din[5];
+wire  [7:0] sd_buff_din[9];
 wire        sd_buff_wr;
-wire  [4:0] img_mounted;
+wire  [8:0] img_mounted;
 wire        img_readonly;
 wire [63:0] img_size;    
 
 
 wire [32:0] TIMESTAMP;
-wire [15:0] joystick_0;
-//wire [15:0] joystick_a0;
+wire [31:0] joystick_0;
+wire [31:0] joystick_1;
 wire [15:0] joystick_l_analog_0;
 wire [15:0] joystick_l_analog_1;
 wire  [7:0] paddle_0;
+wire  [7:0] paddle_1;
+wire  [7:0] paddle_2;
+wire  [7:0] paddle_3;
 
 wire [10:0] ps2_key;
 wire [24:0] ps2_mouse;
@@ -169,7 +193,7 @@ wire [7:0] ioctl_dout;
 wire [15:0] ioctl_index;
 reg ioctl_wait = 0;
 
-hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
+hps_io #(.CONF_STR(CONF_STR),.VDNUM(9)) hps_io
 (
 	.clk_sys(clk_sys),
 	.HPS_BUS(HPS_BUS),
@@ -180,8 +204,8 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 
 	.sd_lba(sd_lba),
 	.sd_blk_cnt(sd_blk_cnt),
-	.sd_rd({bk_sd_rd, sd_rd}),
-	.sd_wr({bk_sd_wr, sd_wr}),
+	.sd_rd({sd_rd[8:5], bk_sd_rd, sd_rd[3:0]}),
+	.sd_wr({sd_wr[8:5], bk_sd_wr, sd_wr[3:0]}),
 	.sd_ack(sd_ack),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
@@ -197,7 +221,10 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.status(status),
 	// bit0: 1 = TransWarp GS selected -> the delay/CPS toggles hide (a real
 	// TWGS's slowdowns are automatic and always on; the RTL forces them).
-	.status_menumask({15'd0, accel_card == 2'd1}),
+	// bit1: 1 = Super Serial S2 selected -> show SSC Speed option.
+	// bit2: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
+	// bit3: 1 = Sound Card enabled -> show Card Slot and Card Volume options.
+	.status_menumask({12'd0, status[49:48] != 2'd0, ~status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -213,9 +240,13 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.ps2_kbd_led_use(3'b001),
 
 	.joystick_0(joystick_0),
+	.joystick_1(joystick_1),
 	.joystick_l_analog_0(joystick_l_analog_0),
 	.joystick_l_analog_1(joystick_l_analog_1),
 	.paddle_0(paddle_0),
+	.paddle_1(paddle_1),
+	.paddle_2(paddle_2),
+	.paddle_3(paddle_3),
 
 	.ioctl_download(ioctl_download),
 	.ioctl_wr(ioctl_wr),
@@ -224,11 +255,23 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(5)) hps_io
 	.ioctl_index(ioctl_index),
 	.ioctl_wait(ioctl_wait),
 
-	.uart_mode(hps_uart_mode)
+	.uart_mode(hps_uart_mode),
+	.uart_speed(hps_uart_speed)
 
 );
 
-wire [7:0] hps_uart_mode;
+wire  [7:0] hps_uart_mode;
+wire [31:0] hps_uart_speed;
+// Serial & Modem OSD page (P4):
+//   status[41:40] Serial Port:    0 = IIgs Modem (S2), 1 = Super Serial S2, 2 = IIgs Printer S1
+//   status[42]    SSC Speed:      0 = 57.6K Turbo, 1 = Stock (19.2K / 115.2K ext)
+//   status[37]    Modem:          0 = USR Courier HST (yields only to Linux Console=2 / MIDI=3), 1 = Direct UART
+//   status[39:38] Incoming Calls: 0 = Ring / ATA, 1 = Auto-Answer, 2 = Off
+// Note: MiSTer Main user_io.cpp maps UART Mode 'Modem' (SetUARTMode(4)) to spi code 1 (same as PPP),
+// while Console = 2 and MIDI = 3. Keep USR HST enabled whenever mode != 2 and mode != 3.
+wire modem_enable        = ~status[37] && (hps_uart_mode != 8'd2 && hps_uart_mode != 8'd3);
+wire modem_listen_enable = (status[39:38] != 2'd2);
+wire modem_auto_answer   = (status[39:38] == 2'd1);
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
@@ -261,17 +304,32 @@ wire capslock_led;
 
 // Combine all reset sources
 // Include ~locked to hold reset until PLL is stable (critical for FPGA)
+// Note: Ctrl+OpenApple+Reset (keyboard_cold_reset) asserts /RESET + Open-Apple ($C061)
+// without setting power-on CYAREG[6], matching real Apple IIgs hardware.
 wire warm_reset_trigger = status[0] | keyboard_reset | nv_load_reset;
 // ioctl_download: hold the machine in cold reset while ROM is uploading so
 // CPU SDRAM traffic can't collide with the upload channel
-wire cold_reset_trigger = status[1] | keyboard_cold_reset | rom_switch_reset | ioctl_download;
+wire cold_reset_trigger = status[1] | rom_switch_reset | ioctl_download;
 wire reset = RESET | ~locked | warm_reset_trigger | cold_reset_trigger | buttons[1];
 
-// cold_reset is 1 for power-on (RESET/~locked) or explicit cold reset or ROM switch, 0 for warm reset
+// cold_reset is 1 for power-on (RESET/~locked) or explicit OSD cold reset or ROM switch, 0 for warm reset
 wire cold_reset = RESET | ~locked | cold_reset_trigger;
 
-
-wire selftest_override = status[10];
+// Auto-release Force Self Test (~1.5s after reset deasserts or OSD toggle) so the
+// diagnostic pass doesn't loop forever or see stuck joystick buttons 0 & 1.
+reg [24:0] selftest_hold_cnt = 25'd0;
+reg        status10_prev = 1'b0;
+always @(posedge clk_sys) begin
+	status10_prev <= status[10];
+	if (!status[10]) begin
+		selftest_hold_cnt <= 25'd0;
+	end else if (reset || (status[10] && !status10_prev)) begin
+		selftest_hold_cnt <= 25'd21_477_272; // ~1.50 s at 14.318 MHz
+	end else if (selftest_hold_cnt != 25'd0) begin
+		selftest_hold_cnt <= selftest_hold_cnt - 25'd1;
+	end
+end
+wire selftest_override = status[10] && (reset || (selftest_hold_cnt != 25'd0));
 wire rom_select = ~status[11];  // iigs.sv: 0=ROM3, 1=ROM1 (status=0 default -> ROM1)
 
 // OSD CPU speed (shares state with the ZipGS $C058-$C05F software interface):
@@ -294,8 +352,12 @@ wire        uth_ddr_busy = 1'b1;
 wire [63:0] uth_ddr_dout = 64'd0;
 wire        uth_ddr_dout_ready = 1'b0;
 `else
-wire  [2:0] uth_slot = (status[28:27] == 2'd1) ? 3'd3 :
-                       (status[28:27] == 2'd2) ? 3'd4 : 3'd0;
+wire [2:0] uth_opt  = (status[61:59] != 3'd0) ? status[61:59] : {1'b0, status[28:27]};
+wire [2:0] uth_slot = (uth_opt == 3'd1) ? 3'd3 :
+                      (uth_opt == 3'd2) ? 3'd4 :
+                      (uth_opt == 3'd3) ? 3'd1 :
+                      (uth_opt == 3'd4) ? 3'd2 :
+                      (uth_opt == 3'd5) ? 3'd5 : 3'd0;
 wire        uth_ddr_busy = DDRAM_BUSY;
 wire [63:0] uth_ddr_dout = DDRAM_DOUT;
 wire        uth_ddr_dout_ready = DDRAM_DOUT_READY;
@@ -345,7 +407,9 @@ wire osd_twgs_snd   = ~status[25];  // 0 = On (TWGS NVRAM config bit3)
 // Reference: Apple IIgs Hardware Reference Chapter 7 (Built-in I/O Ports) and Chapter 8 (Slot Register $C02D).
 // Note: Classic Apple II assigns Slot 1 = Printer, Slot 2 = Modem. Unlike Macintosh (where Ch A=Modem, Ch B=Printer),
 // Apple IIgs uses SCC Channel A for Slot 1 (Printer) and Channel B for Slot 2 (Modem).
-wire serial_port_printer = status[26]; // 0 = Modem (Slot 2), 1 = Printer (Slot 1)
+wire serial_port_printer = (status[41:40] == 2'd2);
+wire ssc_enable          = (status[41:40] == 2'd1);
+wire ssc_turbo           = ssc_enable & ~status[42];
 
 // OSD status write-back ("the OSD is a live display"): when software (Zip CP
 // via $C059/$C05C/$C05D, TWGS via $BC0000) changes the accelerator state, push
@@ -406,17 +470,79 @@ always @(posedge clk_sys) begin
 	end
 end
 
-// Detect ROM version change and trigger cold reset
-reg rom_select_prev;
-always @(posedge clk_sys) rom_select_prev <= rom_select;
-wire rom_switch_reset = (rom_select != rom_select_prev);
+// Detect ROM version or Fast RAM size change and trigger cold reset
+wire [7:0] ram_banks = (status[55:53] == 3'd1) ? 8'd64  :
+                       (status[55:53] == 3'd2) ? 8'd20  :
+                       (status[55:53] == 3'd3) ? 8'd16  :
+                       (status[55:53] == 3'd4) ? 8'd4   : 8'd128;
+reg       rom_select_prev;
+reg [7:0] ram_banks_prev = 8'd128;
+reg [4:0] cfg_reset_cnt  = 5'd0;
+always @(posedge clk_sys) begin
+	rom_select_prev <= rom_select;
+	ram_banks_prev  <= ram_banks;
+	if ((rom_select != rom_select_prev) || (ram_banks != ram_banks_prev))
+		cfg_reset_cnt <= 5'd31;
+	else if (cfg_reset_cnt != 5'd0)
+		cfg_reset_cnt <= cfg_reset_cnt - 5'd1;
+end
+wire rom_switch_reset = (rom_select != rom_select_prev) ||
+                        (ram_banks  != ram_banks_prev)  ||
+                        (cfg_reset_cnt != 5'd0);
 
 wire phi2;
 wire phi0;
 wire clk_7M;
 wire drive35_eject_req;
+wire drive35_2_eject_req;
 wire [7:0] iigs_r, iigs_g, iigs_b;
 wire       iigs_shrg;
+
+wire [15:0] iigs_audio_l, iigs_audio_r;
+wire [15:0] mt32_i2s_l, mt32_i2s_r;
+wire        mt32_available;
+wire        mt32_midi_rx;
+wire        midi_tx;
+wire  [2:0] midi_mode = status[58:56];
+wire        midi_hps_en = (midi_mode != 3'd0) && (hps_uart_mode == 8'd3);
+wire        midi_rx = mt32_midi_rx & (midi_hps_en ? UART_RXD : 1'b1);
+wire        iigs_uart_txd;
+assign      UART_TXD = midi_hps_en ? midi_tx : iigs_uart_txd;
+
+mt32pi mt32pi_inst (
+	.CLK_AUDIO       (CLK_AUDIO),
+	.CLK_VIDEO       (CLK_VIDEO),
+	.CE_PIXEL        (CE_PIXEL),
+	.VGA_VS          (VGA_VS),
+	.VGA_DE          (VGA_DE),
+	.USER_IN         (USER_IN),
+	.USER_OUT        (USER_OUT),
+	.reset           (reset),
+	.midi_tx         ((midi_mode != 3'd0) ? midi_tx : 1'b1),
+	.midi_rx         (mt32_midi_rx),
+	.mt32_i2s_r      (mt32_i2s_r),
+	.mt32_i2s_l      (mt32_i2s_l),
+	.mt32_available  (mt32_available),
+	.mt32_mode_req   (1'b0),
+	.mt32_rom_req    (2'd0),
+	.mt32_sf_req     (8'd0),
+	.mt32_mode       (),
+	.mt32_rom        (),
+	.mt32_sf         (),
+	.mt32_newmode    (),
+	.mt32_lcd_en     (),
+	.mt32_lcd_pix    (),
+	.mt32_lcd_update ()
+);
+
+wire signed [16:0] final_aud_l = $signed({iigs_audio_l[15], iigs_audio_l}) +
+                                 ((mt32_available && midi_mode != 3'd0) ? $signed({mt32_i2s_l[15], mt32_i2s_l}) : 17'sd0);
+wire signed [16:0] final_aud_r = $signed({iigs_audio_r[15], iigs_audio_r}) +
+                                 ((mt32_available && midi_mode != 3'd0) ? $signed({mt32_i2s_r[15], mt32_i2s_r}) : 17'sd0);
+assign AUDIO_L = (final_aud_l > 17'sd32767)  ? 16'h7FFF :
+                 (final_aud_l < -17'sd32768) ? 16'h8000 : final_aud_l[15:0];
+assign AUDIO_R = (final_aud_r > 17'sd32767)  ? 16'h7FFF :
+                 (final_aud_r < -17'sd32768) ? 16'h8000 : final_aud_r[15:0];
 
 iigs iigs (
 	.reset(reset),
@@ -438,20 +564,20 @@ iigs iigs (
 	.HS(hsync),
 	.VS(vsync),
 	.SHRG(iigs_shrg),
-	.AUDIO_L(AUDIO_L),
-	.AUDIO_R(AUDIO_R),
-	/* hard drive (supports 2 units - ProDOS limit) */
+	.AUDIO_L(iigs_audio_l),
+	.AUDIO_R(iigs_audio_r),
+	/* hard drive (supports 4 SmartPort / Extended SmartPort units, 32-bit LBA) */
 	.HDD_SECTOR(hdd_sector),
-	.HDD_READ({sd_rd[1:0]}),
-	.HDD_WRITE(sd_wr[1:0]),
-	.HDD_MOUNTED(img_mounted[1:0]),
+	.HDD_READ({sd_rd[8:7], sd_rd[1:0]}),
+	.HDD_WRITE({sd_wr[8:7], sd_wr[1:0]}),
+	.HDD_MOUNTED({img_mounted[8:7], img_mounted[1:0]}),
 	.img_readonly(img_readonly),
 	.img_size(img_size),
 	.HDD_RAM_ADDR(sd_buff_addr[8:0]),
 	.HDD_RAM_DI(sd_buff_dout),
 	.HDD_RAM_DO(hdd_ram_do),
-	.HDD_RAM_WE(sd_buff_wr & (|sd_ack[1:0])),
-	.HDD_ACK(sd_ack[1:0]),
+	.HDD_RAM_WE(sd_buff_wr & (|{sd_ack[8:7], sd_ack[1:0]})),
+	.HDD_ACK({sd_ack[8:7], sd_ack[1:0]}),
 	//-- WOZ bit interfaces for flux-based IWM
 	// 3.5" drive 1
 	.WOZ_TRACK3(WOZ_TRACK3),
@@ -469,6 +595,22 @@ iigs iigs (
 	.WOZ_TRACK3_BIT_DATA_IN(WOZ_TRACK3_BIT_DATA_IN),
 	.WOZ_TRACK3_BIT_WE(WOZ_TRACK3_BIT_WE),
 	.WOZ_TRACK3_BIT_WR_ADDR(WOZ_TRACK3_BIT_WR_ADDR),
+	// 3.5" drive 2
+	.WOZ_TRACK4(WOZ_TRACK4),
+	.WOZ_TRACK4_BIT_ADDR(WOZ_TRACK4_BIT_ADDR),
+	.WOZ_TRACK4_STABLE_SIDE(WOZ_TRACK4_STABLE_SIDE),
+	.WOZ_TRACK4_BIT_DATA(WOZ_TRACK4_BIT_DATA),
+	.WOZ_TRACK4_BIT_COUNT(WOZ_TRACK4_BIT_COUNT),
+	.WOZ_TRACK4_LOAD_COMPLETE(WOZ_TRACK4_LOAD_COMPLETE),
+	.WOZ_TRACK4_IS_FLUX(WOZ_TRACK4_IS_FLUX),
+	.WOZ_TRACK4_FLUX_SIZE(WOZ_TRACK4_FLUX_SIZE),
+	.WOZ_TRACK4_FLUX_TOTAL_TICKS(WOZ_TRACK4_FLUX_TOTAL_TICKS),
+	.WOZ_TRACK4_WP(WOZ_TRACK4_WP),
+	.WOZ_TRACK4_READY(WOZ_TRACK4_READY),
+	.WOZ_TRACK4_DATA_VALID(WOZ_TRACK4_DATA_VALID),
+	.WOZ_TRACK4_BIT_DATA_IN(WOZ_TRACK4_BIT_DATA_IN),
+	.WOZ_TRACK4_BIT_WE(WOZ_TRACK4_BIT_WE),
+	.WOZ_TRACK4_BIT_WR_ADDR(WOZ_TRACK4_BIT_WR_ADDR),
 	// 5.25" drive 1
 	.WOZ_TRACK1(WOZ_TRACK1),
 	.WOZ_TRACK1_QTRACK(WOZ_TRACK1_QTRACK),
@@ -485,12 +627,31 @@ iigs iigs (
 	.WOZ_TRACK1_BIT_DATA_IN(WOZ_TRACK1_BIT_DATA_IN),
 	.WOZ_TRACK1_BIT_WE(WOZ_TRACK1_BIT_WE),
 	.WOZ_TRACK1_BIT_WR_ADDR(WOZ_TRACK1_BIT_WR_ADDR),
+	// 5.25" drive 2
+	.WOZ_TRACK2(WOZ_TRACK2),
+	.WOZ_TRACK2_QTRACK(WOZ_TRACK2_QTRACK),
+	.WOZ_TRACK2_DATA_VALID(WOZ_TRACK2_DATA_VALID),
+	.WOZ_TRACK2_BIT_ADDR(WOZ_TRACK2_BIT_ADDR),
+	.WOZ_TRACK2_BIT_DATA(WOZ_TRACK2_BIT_DATA),
+	.WOZ_TRACK2_BIT_COUNT(WOZ_TRACK2_BIT_COUNT),
+	.WOZ_TRACK2_LOAD_COMPLETE(WOZ_TRACK2_LOAD_COMPLETE),
+	.WOZ_TRACK2_IS_FLUX(WOZ_TRACK2_IS_FLUX),
+	.WOZ_525_2_BIT_TIMING(WOZ_525_2_BIT_TIMING),
+	.WOZ_TRACK2_FLUX_SIZE(WOZ_TRACK2_FLUX_SIZE),
+	.WOZ_TRACK2_FLUX_TOTAL_TICKS(WOZ_TRACK2_FLUX_TOTAL_TICKS),
+	.WOZ_TRACK2_WP(WOZ_TRACK2_WP),
+	.WOZ_TRACK2_BIT_DATA_IN(WOZ_TRACK2_BIT_DATA_IN),
+	.WOZ_TRACK2_BIT_WE(WOZ_TRACK2_BIT_WE),
+	.WOZ_TRACK2_BIT_WR_ADDR(WOZ_TRACK2_BIT_WR_ADDR),
 	// Disk ready to IWM (all 4 drives)
 	.DISK_READY(DISK_READY),
 	// Floppy motor status
 	.floppy_motor_on(floppy_motor_on),
+	.floppy525_2_motor_on(floppy525_2_motor_on),
 	.floppy35_motor_on(floppy35_motor_on),
+	.floppy35_2_motor_on(floppy35_2_motor_on),
 	.drive35_eject_req(drive35_eject_req),
+	.drive35_2_eject_req(drive35_2_eject_req),
 	.top_addr(addr_bus),
 	.rom_bankaddr(rom_bankaddr),
 	.top_din(sdram_dout),
@@ -532,22 +693,37 @@ iigs iigs (
 
 	// Joystick and paddle inputs
 	.joystick_0(joystick_0),
-	// .joystick_1(joystick_1),
-	 .joystick_l_analog_0(joystick_l_analog_0),
-	 .joystick_l_analog_1(joystick_l_analog_1),
+	.joystick_1(joystick_1),
+	.joystick_l_analog_0(joystick_l_analog_0),
+	.joystick_l_analog_1(joystick_l_analog_1),
 	.paddle_0(paddle_0),
-	// .paddle_1(paddle_1),
-	// .paddle_2(paddle_2),
-	// .paddle_3(paddle_3)
+	.paddle_1(paddle_1),
+	.paddle_2(paddle_2),
+	.paddle_3(paddle_3),
 
-	.UART_TXD(UART_TXD),
-	.UART_RXD(UART_RXD),
+	.UART_TXD(iigs_uart_txd),
+	.UART_RXD(midi_hps_en ? 1'b1 : UART_RXD),
 	.UART_RTS(UART_RTS),
 	.UART_CTS(UART_CTS),
 	.UART_DTR(UART_DTR),
 	.UART_DSR(UART_DSR),
 	.serial_port_printer(serial_port_printer),
+	.ssc_enable(ssc_enable),
+	.ssc_turbo(ssc_turbo),
+	.modem_enable(modem_enable),
+	.modem_listen_enable(modem_listen_enable),
+	.modem_auto_answer(modem_auto_answer),
 	.hps_uart_mode(hps_uart_mode),
+	.hps_uart_speed(hps_uart_speed),
+	.audio_mode(status[44:43]),
+	.monitor_type(status[47:45]),
+	.phasor_mode(status[49:48]),
+	.phasor_slot_sel(status[50]),
+	.phasor_vol(status[52:51]),
+	.ram_banks(ram_banks),
+	.midi_mode(midi_mode),
+	.midi_tx(midi_tx),
+	.midi_rx(midi_rx),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),
@@ -807,9 +983,15 @@ always @(posedge clk_vid) begin
 	ce_pix <= !div;
 end
 */
-reg ce_pix;
-always @(posedge clk_vid) begin	
-	ce_pix <= ~ce_pix;
+// Deterministically lock ce_pix (14.318 MHz on 28.636 MHz clk_vid) to clk_sys
+// so video_timing/vgc edges always coincide with posedge clk_sys across boots.
+reg sys_tgl_ce = 1'b0;
+reg sys_tgl_v  = 1'b0;
+reg ce_pix     = 1'b0;
+always @(posedge clk_sys) sys_tgl_ce <= ~sys_tgl_ce;
+always @(posedge clk_vid) begin
+	sys_tgl_v <= sys_tgl_ce;
+	ce_pix    <= (sys_tgl_ce != sys_tgl_v);
 end
 
 wire hsync,vsync;
@@ -1026,19 +1208,19 @@ video_mixer #(.LINE_LENGTH(832), .GAMMA(1)) video_mixer
 
 
 
-// HARD DRIVE PARTS (supports 2 units - ProDOS limit)
-wire [15:0] hdd_sector;
+// HARD DRIVE PARTS (supports 4 SmartPort / Extended SmartPort units, 32-bit LBA)
+wire [31:0] hdd_sector;
 
-// Both HDD units share the same sector (routed to their block device indices)
-assign sd_lba[0] = {16'b0, hdd_sector};  // Unit 0
-assign sd_lba[1] = {16'b0, hdd_sector};  // Unit 1
+// All 4 HDD units share the 32-bit sector bus (routed to their block device indices)
+assign sd_lba[0] = hdd_sector;  // Unit 0 (S0)
+assign sd_lba[1] = hdd_sector;  // Unit 1 (S1)
 assign sd_lba[2] = woz_sd_lba;
 assign sd_lba[3] = woz_sd_525_lba;
-// Per-ROM image: ROM1 and ROM3 use different PRAM layouts/checksums, so each
-// would invalidate (and re-default) the other's saved image. The file is two
-// 512-byte blocks — block 0 = ROM3, block 1 = ROM1 — selected by the live ROM
-// switch, so each ROM only ever sees its own image.
 assign sd_lba[4] = {31'd0, rom_select};  // rom_select: 0=ROM3, 1=ROM1
+assign sd_lba[5] = woz_sd_2_lba;
+assign sd_lba[6] = woz_sd_525_2_lba;
+assign sd_lba[7] = hdd_sector;  // Unit 2 (S7)
+assign sd_lba[8] = hdd_sector;  // Unit 3 (S8)
 
 // ---- PRAM / TWGS NVRAM save-restore (slot 4) ----------------------------
 // X68000-style: mountable SD file (SC4: remounted automatically at core
@@ -1094,10 +1276,12 @@ always @(posedge clk_sys) begin
 	end
 end
 
-// HDD RAM output - shared buffer routed to both HDD unit indices
+// HDD RAM output - shared buffer routed to all 4 HDD unit indices
 wire [7:0] hdd_ram_do;
 assign sd_buff_din[0] = hdd_ram_do;  // Unit 0
 assign sd_buff_din[1] = hdd_ram_do;  // Unit 1
+assign sd_buff_din[7] = hdd_ram_do;  // Unit 2
+assign sd_buff_din[8] = hdd_ram_do;  // Unit 3
 
 // Route sd_rd/sd_wr to the correct index based on active unit
 always @(*) begin
@@ -1105,6 +1289,12 @@ always @(*) begin
        sd_wr[2] = woz_sd_wr;
        sd_rd[3] = woz_sd_525_rd;
        sd_wr[3] = woz_sd_525_wr;
+       sd_rd[4] = 1'b0;
+       sd_wr[4] = 1'b0;
+       sd_rd[5] = woz_sd_2_rd;
+       sd_wr[5] = woz_sd_2_wr;
+       sd_rd[6] = woz_sd_525_2_rd;
+       sd_wr[6] = woz_sd_525_2_wr;
 end
 
 wire fd_disk_1;
@@ -1159,7 +1349,55 @@ wire [15:0] WOZ_TRACK1_BIT_WR_ADDR;  // Write address (latched)
 
 // Floppy motor state (for dirty track flush on motor-off)
 wire        floppy_motor_on;
+wire        floppy525_2_motor_on;
 wire        floppy35_motor_on;
+wire        floppy35_2_motor_on;
+
+// 3.5" drive 2 WOZ bit interface
+wire [7:0]  WOZ_TRACK4;
+wire [15:0] WOZ_TRACK4_BIT_ADDR;
+wire        WOZ_TRACK4_STABLE_SIDE;
+wire [7:0]  WOZ_TRACK4_BIT_DATA;
+wire [31:0] WOZ_TRACK4_BIT_COUNT;
+wire        WOZ_TRACK4_LOAD_COMPLETE;
+wire        WOZ_TRACK4_IS_FLUX;
+wire [31:0] WOZ_TRACK4_FLUX_SIZE;
+wire [31:0] WOZ_TRACK4_FLUX_TOTAL_TICKS;
+wire        WOZ_TRACK4_WP;
+wire        WOZ_TRACK4_READY;
+wire        WOZ_TRACK4_DATA_VALID;
+wire [7:0]  WOZ_TRACK4_BIT_DATA_IN;
+wire        WOZ_TRACK4_BIT_WE;
+wire [15:0] WOZ_TRACK4_BIT_WR_ADDR;
+wire        woz_ctrl_2_ready, woz_ctrl_2_disk_mounted, woz_ctrl_2_busy;
+wire [31:0] woz_sd_2_lba;
+wire        woz_sd_2_rd, woz_sd_2_wr;
+reg         img_mounted5_d = 0, woz_ctrl_2_mount = 0, woz_ctrl_2_remount_pending = 0, woz_ctrl_2_ro = 0;
+reg         woz4_stable_side_reg = 0;
+reg         drive35_2_eject_pend = 0;
+reg  [1:0]  drive35_2_eject_wait = 2'd0;
+
+// 5.25" drive 2 WOZ bit interface
+wire [5:0]  WOZ_TRACK2;
+wire [8:0]  WOZ_TRACK2_QTRACK;
+wire        WOZ_TRACK2_DATA_VALID;
+wire [7:0]  woz_track2_id = (WOZ_TRACK2_QTRACK >= 9'd2) ? (WOZ_TRACK2_QTRACK[7:0] - 8'd2) : 8'd0;
+wire [15:0] WOZ_TRACK2_BIT_ADDR;
+wire [7:0]  WOZ_TRACK2_BIT_DATA;
+wire [31:0] WOZ_TRACK2_BIT_COUNT;
+wire        WOZ_TRACK2_LOAD_COMPLETE;
+wire        WOZ_TRACK2_IS_FLUX;
+wire [31:0] WOZ_TRACK2_FLUX_SIZE;
+wire [31:0] WOZ_TRACK2_FLUX_TOTAL_TICKS;
+wire        WOZ_TRACK2_WP;
+wire [7:0]  WOZ_525_2_BIT_TIMING;
+wire [7:0]  WOZ_TRACK2_BIT_DATA_IN;
+wire        WOZ_TRACK2_BIT_WE;
+wire [15:0] WOZ_TRACK2_BIT_WR_ADDR;
+wire        woz_ctrl_525_2_ready, woz_ctrl_525_2_disk_mounted, woz_ctrl_525_2_busy;
+wire [31:0] woz_sd_525_2_lba;
+wire        woz_sd_525_2_rd, woz_sd_525_2_wr;
+reg         img_mounted6_d = 0, woz_ctrl_525_2_mount = 0, woz_ctrl_525_2_remount_pending = 0, woz_ctrl_525_2_ro = 0;
 
 wire [3:0] DISK_READY;
 
@@ -1197,13 +1435,34 @@ reg         woz3_stable_side_reg;
 reg         img_mounted3_d = 0;
 reg         woz_ctrl_525_mount = 0;
 reg         woz_ctrl_525_remount_pending = 0;
+reg         woz_ctrl_ro = 0;
+reg         woz_ctrl_525_ro = 0;
+reg  [63:0] woz_ctrl_size = 64'd0;
+reg  [63:0] woz_ctrl_525_size = 64'd0;
+reg  [63:0] woz_ctrl_2_size = 64'd0;
+reg  [63:0] woz_ctrl_525_2_size = 64'd0;
+reg         drive35_eject_pend = 0;
+reg  [1:0]  drive35_eject_wait = 2'd0;
+reg  [1:0]  osd_status_sync = 2'd0;
 
 always @(posedge clk_sys) begin
+	osd_status_sync <= {osd_status_sync[0], OSD_STATUS};
 	img_mounted2_d <= img_mounted[2];
-	if (drive35_eject_req) begin
-		woz_ctrl_mount <= 1'b0;
+	if (drive35_eject_req && woz_ctrl_mount && !drive35_eject_pend) begin
+		// Drop motor-active first so woz_ctrl flushes any dirty track before unmount
+		drive35_eject_pend <= 1'b1;
+		drive35_eject_wait <= 2'd3;
 		woz_ctrl_remount_pending <= 1'b0;
+	end else if (drive35_eject_pend) begin
+		if (drive35_eject_wait != 2'd0)
+			drive35_eject_wait <= drive35_eject_wait - 2'd1;
+		else if (!woz_ctrl_busy) begin
+			woz_ctrl_mount <= 1'b0;
+			drive35_eject_pend <= 1'b0;
+		end
 	end else if (~img_mounted2_d & img_mounted[2]) begin
+		woz_ctrl_ro <= img_readonly;
+		woz_ctrl_size <= img_size;
 		if (woz_ctrl_mount) begin
 			// Already mounted: force unmount first, then remount next cycle
 			woz_ctrl_mount <= 0;
@@ -1220,6 +1479,8 @@ always @(posedge clk_sys) begin
 
 	img_mounted3_d <= img_mounted[3];
 	if (~img_mounted3_d & img_mounted[3]) begin
+		woz_ctrl_525_ro <= img_readonly;
+		woz_ctrl_525_size <= img_size;
 		if (woz_ctrl_525_mount) begin
 			woz_ctrl_525_mount <= 0;
 			woz_ctrl_525_remount_pending <= (img_size != 0);
@@ -1229,6 +1490,50 @@ always @(posedge clk_sys) begin
 	end else if (woz_ctrl_525_remount_pending) begin
 		woz_ctrl_525_mount <= 1;
 		woz_ctrl_525_remount_pending <= 0;
+	end
+
+	// 3.5" Drive 2 (SD index 5)
+	img_mounted5_d <= img_mounted[5];
+	if (drive35_2_eject_req && woz_ctrl_2_mount && !drive35_2_eject_pend) begin
+		drive35_2_eject_pend <= 1'b1;
+		drive35_2_eject_wait <= 2'd3;
+		woz_ctrl_2_remount_pending <= 1'b0;
+	end else if (drive35_2_eject_pend) begin
+		if (drive35_2_eject_wait != 2'd0)
+			drive35_2_eject_wait <= drive35_2_eject_wait - 2'd1;
+		else if (!woz_ctrl_2_busy) begin
+			woz_ctrl_2_mount <= 1'b0;
+			drive35_2_eject_pend <= 1'b0;
+		end
+	end else if (~img_mounted5_d & img_mounted[5]) begin
+		woz_ctrl_2_ro <= img_readonly;
+		woz_ctrl_2_size <= img_size;
+		if (woz_ctrl_2_mount) begin
+			woz_ctrl_2_mount <= 0;
+			woz_ctrl_2_remount_pending <= (img_size != 0);
+		end else begin
+			woz_ctrl_2_mount <= (img_size != 0);
+		end
+	end else if (woz_ctrl_2_remount_pending) begin
+		woz_ctrl_2_mount <= 1;
+		woz_ctrl_2_remount_pending <= 0;
+	end
+	woz4_stable_side_reg <= WOZ_TRACK4_STABLE_SIDE;
+
+	// 5.25" Drive 2 (SD index 6)
+	img_mounted6_d <= img_mounted[6];
+	if (~img_mounted6_d & img_mounted[6]) begin
+		woz_ctrl_525_2_ro <= img_readonly;
+		woz_ctrl_525_2_size <= img_size;
+		if (woz_ctrl_525_2_mount) begin
+			woz_ctrl_525_2_mount <= 0;
+			woz_ctrl_525_2_remount_pending <= (img_size != 0);
+		end else begin
+			woz_ctrl_525_2_mount <= (img_size != 0);
+		end
+	end else if (woz_ctrl_525_2_remount_pending) begin
+		woz_ctrl_525_2_mount <= 1;
+		woz_ctrl_525_2_remount_pending <= 0;
 	end
 end
 
@@ -1245,9 +1550,9 @@ assign WOZ_TRACK1_FLUX_SIZE = woz_ctrl_525_flux_size;
 assign WOZ_TRACK1_FLUX_TOTAL_TICKS = woz_ctrl_525_flux_total_ticks;
 
 assign DISK_READY[0] = woz_ctrl_525_disk_mounted;
-assign DISK_READY[1] = 1'b0;
+assign DISK_READY[1] = woz_ctrl_525_2_disk_mounted;
 assign DISK_READY[2] = woz_ctrl_disk_mounted;
-assign DISK_READY[3] = 1'b0;
+assign DISK_READY[3] = woz_ctrl_2_disk_mounted;
 
 woz_floppy_controller #(
 	.IS_35_INCH(1)
@@ -1269,15 +1574,16 @@ woz_floppy_controller #(
 
 	// Disk Status
 	.img_mounted(woz_ctrl_mount),
-	.img_readonly(img_readonly),
-	.img_size(img_size),
+	.img_readonly(woz_ctrl_ro),
+	.img_size(woz_ctrl_size),
 
 	// Drive Interface
 	.track_id(WOZ_TRACK3),
 	.ready(woz_ctrl_ready),
 	.disk_mounted(woz_ctrl_disk_mounted),
 	.busy(woz_ctrl_busy),
-	.active(floppy35_motor_on),  // 3.5" motor state (not 5.25" inertia)
+	.active(floppy35_motor_on & ~drive35_eject_pend),  // 3.5" motor state; drops on eject to flush dirty tracks
+	.flush_req(osd_status_sync[1]),
 
 	// Bitstream Interface
 	.bit_count(woz_ctrl_bit_count),
@@ -1332,8 +1638,8 @@ woz_floppy_controller #(
 
 	// Disk Status
 	.img_mounted(woz_ctrl_525_mount),
-	.img_readonly(img_readonly),
-	.img_size(img_size),
+	.img_readonly(woz_ctrl_525_ro),
+	.img_size(woz_ctrl_525_size),
 
 	// Drive Interface
 	.track_id(woz_track1_id),          // Quarter-track TMAP index (half-track aware; see woz_track1_id)
@@ -1341,6 +1647,7 @@ woz_floppy_controller #(
 	.disk_mounted(woz_ctrl_525_disk_mounted),
 	.busy(woz_ctrl_525_busy),
 	.active(floppy_motor_on),
+	.flush_req(osd_status_sync[1]),
 
 	// Bitstream Interface
 	.bit_count(woz_ctrl_525_bit_count),
@@ -1368,6 +1675,100 @@ woz_floppy_controller #(
 	// Write-protect flag from WOZ INFO chunk
 	.disk_write_protected(WOZ_TRACK1_WP),
 	.optimal_bit_timing(WOZ_525_BIT_TIMING),
+	.dbg_load_sum(),
+	.dbg_load_bytes(),
+	.dbg_load_blocks()
+);
+
+// =========================================================================
+// 3.5" Drive 2 WOZ Floppy Controller (SD index 5)
+// =========================================================================
+woz_floppy_controller #(
+	.IS_35_INCH(1)
+) woz_ctrl_2 (
+	.clk(clk_sys),
+	.reset(reset),
+	.sd_lba(woz_sd_2_lba),
+	.sd_rd(woz_sd_2_rd),
+	.sd_wr(woz_sd_2_wr),
+	.sd_ack(sd_ack[5]),
+	.sd_buff_addr(sd_buff_addr[8:0]),
+	.sd_buff_blk(sd_buff_addr[13:9]),
+	.sd_blk_cnt(sd_blk_cnt[5]),
+	.sd_buff_dout(sd_buff_dout),
+	.sd_buff_din(sd_buff_din[5]),
+	.sd_buff_wr(sd_buff_wr),
+	.img_mounted(woz_ctrl_2_mount),
+	.img_readonly(woz_ctrl_2_ro),
+	.img_size(woz_ctrl_2_size),
+	.track_id(WOZ_TRACK4),
+	.ready(WOZ_TRACK4_READY),
+	.disk_mounted(woz_ctrl_2_disk_mounted),
+	.busy(woz_ctrl_2_busy),
+	.active(floppy35_2_motor_on & ~drive35_2_eject_pend),
+	.flush_req(osd_status_sync[1]),
+	.bit_count(WOZ_TRACK4_BIT_COUNT),
+	.bit_addr(WOZ_TRACK4_BIT_ADDR),
+	.stable_side(woz4_stable_side_reg),
+	.bit_data(WOZ_TRACK4_BIT_DATA),
+	.bit_data_in(WOZ_TRACK4_BIT_DATA_IN),
+	.bit_we(WOZ_TRACK4_BIT_WE),
+	.bit_wr_addr(WOZ_TRACK4_BIT_WR_ADDR),
+	.track_load_complete(WOZ_TRACK4_LOAD_COMPLETE),
+	.is_flux_track(WOZ_TRACK4_IS_FLUX),
+	.flux_data_size(WOZ_TRACK4_FLUX_SIZE),
+	.flux_total_ticks(WOZ_TRACK4_FLUX_TOTAL_TICKS),
+	.track_data_valid(WOZ_TRACK4_DATA_VALID),
+	.disk_type_mismatch(),
+	.disk_write_protected(WOZ_TRACK4_WP),
+	.optimal_bit_timing(),
+	.dbg_load_sum(),
+	.dbg_load_bytes(),
+	.dbg_load_blocks()
+);
+
+// =========================================================================
+// 5.25" Drive 2 WOZ Floppy Controller (SD index 6)
+// =========================================================================
+woz_floppy_controller #(
+	.IS_35_INCH(0)
+) woz_ctrl_525_2 (
+	.clk(clk_sys),
+	.reset(reset),
+	.sd_lba(woz_sd_525_2_lba),
+	.sd_rd(woz_sd_525_2_rd),
+	.sd_wr(woz_sd_525_2_wr),
+	.sd_ack(sd_ack[6]),
+	.sd_buff_addr(sd_buff_addr[8:0]),
+	.sd_buff_blk(sd_buff_addr[13:9]),
+	.sd_blk_cnt(sd_blk_cnt[6]),
+	.sd_buff_dout(sd_buff_dout),
+	.sd_buff_din(sd_buff_din[6]),
+	.sd_buff_wr(sd_buff_wr),
+	.img_mounted(woz_ctrl_525_2_mount),
+	.img_readonly(woz_ctrl_525_2_ro),
+	.img_size(woz_ctrl_525_2_size),
+	.track_id(woz_track2_id),
+	.ready(woz_ctrl_525_2_ready),
+	.disk_mounted(woz_ctrl_525_2_disk_mounted),
+	.busy(woz_ctrl_525_2_busy),
+	.active(floppy525_2_motor_on),
+	.flush_req(osd_status_sync[1]),
+	.bit_count(WOZ_TRACK2_BIT_COUNT),
+	.bit_addr(WOZ_TRACK2_BIT_ADDR),
+	.stable_side(1'b0),
+	.bit_data(WOZ_TRACK2_BIT_DATA),
+	.bit_data_in(WOZ_TRACK2_BIT_DATA_IN),
+	.bit_we(WOZ_TRACK2_BIT_WE),
+	.bit_wr_addr(WOZ_TRACK2_BIT_WR_ADDR),
+	.track_load_complete(WOZ_TRACK2_LOAD_COMPLETE),
+	.is_flux_track(WOZ_TRACK2_IS_FLUX),
+	.flux_data_size(WOZ_TRACK2_FLUX_SIZE),
+	.flux_total_ticks(WOZ_TRACK2_FLUX_TOTAL_TICKS),
+	.track_data_valid(WOZ_TRACK2_DATA_VALID),
+	.disk_type_mismatch(),
+	.disk_write_protected(WOZ_TRACK2_WP),
+	.optimal_bit_timing(WOZ_525_2_BIT_TIMING),
 	.dbg_load_sum(),
 	.dbg_load_bytes(),
 	.dbg_load_blocks()
