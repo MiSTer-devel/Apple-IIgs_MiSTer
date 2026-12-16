@@ -20,7 +20,7 @@
 
 module woz_floppy_controller #(
     parameter IS_35_INCH = 0,
-    parameter BRAM_ADDR_WIDTH = IS_35_INCH ? 16 : 15  // 64KB for 3.5", 32KB for 5.25" (supports FLUX tracks)
+    parameter BRAM_ADDR_WIDTH = 14  // 16KB per buffer (bitstream <=10KB; >16KB FLUX streams via 2x8KB ping-pong)
 ) (
     input             clk,
     input             reset,
@@ -48,6 +48,7 @@ module woz_floppy_controller #(
     output wire       disk_mounted,  // High when valid WOZ is loaded (stays high, doesn't toggle during seeks)
     output reg        busy,          // High during load/save operations
     input             active,        // Motor active (used for save triggers)
+    input             flush_req,     // Pre-swap / OSD open immediate flush request
 
     // Bitstream Interface (to IWM)
     output wire [31:0] bit_count,    // Number of bits in current track (combinational mux)
@@ -98,20 +99,23 @@ module woz_floppy_controller #(
     // Internal State
     //=========================================================================
     
-    // Meta RAM: 2KB (Stores Blocks 0-3 of WOZ file)
-    // - Header: 0-11
-    // - INFO: 20-79
-    // - TMAP: 88-247
-    // - TRKS: 256-1535 (160 entries * 8 bytes)
+    // Meta RAM: 2KB (Stores exact LBA 0..2 = bytes 0..1535 of standard WOZ2, or LBA 0 of WOZ1, plus FLUX map)
+    // - Header: 0-11 (CRC32 at 8-11)
+    // - INFO:   12-79 (payload 20-79)
+    // - TMAP:   80-247 (payload 88-247 = META_TMAP_BASE)
+    // - TRKS:   248-255 hdr + 256-1535 table (= META_TRKS_BASE; in WOZ1, 256-511 mirrors LBA 0 bytes 256-511)
+    // - FLUX:   1536-1695 (= META_FLUX_BASE)
     reg  [10:0] meta_addr;
     wire [7:0]  meta_dout;
     reg         meta_we;
     reg  [7:0]  meta_din;
-    
+    wire        saving_meta_active;
+    wire [10:0] meta_addr_a;
+
     bram #(.width_a(8), .widthad_a(11)) meta_ram (
         .clock_a(clk),
-        .address_a(meta_addr),
-        .wren_a(meta_we),
+        .address_a(meta_addr_a),
+        .wren_a(meta_we && !saving_meta_active),
         .data_a(meta_din),
         .q_a(meta_dout),
         .clock_b(clk),
@@ -144,16 +148,53 @@ module woz_floppy_controller #(
     // During S_SAVE_TRACK, sd_buff_addr drives BRAM directly. Port A is synchronous, so
     // q_a updates on clk edges; register the save-side output before handing it to the
     // block device so the address/data pairing is stable at the simulator boundary.
-    wire [BRAM_ADDR_WIDTH-1:0] save_bram_addr = {blocks_processed[BRAM_ADDR_WIDTH-10:0], sd_buff_addr};
+    // For WOZ1 (trks_byte_offset != 0, typically 256), track N's 6656 bytes sit at
+    // raw offset [trks_byte_offset .. trks_byte_offset+6655] inside the 14-block span,
+    // while [0 .. trks_byte_offset-1] (WOZ1 header/TMAP or prev track) were stashed at
+    // BRAM [6656 .. 6656+trks_byte_offset-1] and [trks_byte_offset+6656 .. 7167] (next
+    // track) were stashed at BRAM [trks_byte_offset+6656 .. 7167] during S_READ_TRACK.
+    wire [15:0] raw_save_off = {blocks_processed[6:0], sd_buff_addr};
+    wire [15:0] v1_save_off  = (raw_save_off < {7'd0, trks_byte_offset})
+                             ? (16'd6656 + raw_save_off)
+                             : ((raw_save_off - {7'd0, trks_byte_offset}) < 16'd6656)
+                               ? (raw_save_off - {7'd0, trks_byte_offset})
+                               : raw_save_off;
+    wire [BRAM_ADDR_WIDTH-1:0] save_bram_addr = is_woz_v1
+        ? v1_save_off[BRAM_ADDR_WIDTH-1:0]
+        : {blocks_processed[BRAM_ADDR_WIDTH-10:0], sd_buff_addr};
     wire saving_active = (state == S_SAVE_TRACK);
+    assign saving_meta_active = (state == S_SAVE_META) || (state == S_WRITE_CRC);
+    assign meta_addr_a = saving_meta_active ? {blocks_processed[1:0], sd_buff_addr} : meta_addr;
     wire [BRAM_ADDR_WIDTH-1:0] bram_addr_a = saving_active ? save_bram_addr : track_load_addr[BRAM_ADDR_WIDTH-1:0];
 
     // sd_buff_din is always registered. In save mode this avoids exposing BRAM q_a as a raw
     // combinational path to the C++ block-device shim, which can otherwise sample stale data
     // around sd_buff_addr changes.
     reg  [7:0]  sd_buff_din_reg;
-    wire [7:0]  save_din = (IS_35_INCH && save_side) ? track_ram_dout1 : track_ram_dout0;
+    reg  [10:0] save_meta_addr_d1;
+    reg  [31:0] crc_reg;
+    reg  [31:0] crc_final;
+    wire [7:0]  save_trk_din = (IS_35_INCH && save_side) ? track_ram_dout1 : track_ram_dout0;
+    wire [7:0]  crc_override_byte =
+        (save_meta_addr_d1 == 11'd8)  ? ((state == S_WRITE_CRC) ? crc_final[7:0]   : 8'h00) :
+        (save_meta_addr_d1 == 11'd9)  ? ((state == S_WRITE_CRC) ? crc_final[15:8]  : 8'h00) :
+        (save_meta_addr_d1 == 11'd10) ? ((state == S_WRITE_CRC) ? crc_final[23:16] : 8'h00) :
+                                        ((state == S_WRITE_CRC) ? crc_final[31:24] : 8'h00);
+    wire [7:0]  save_meta_din = (save_meta_addr_d1 >= 11'd8 && save_meta_addr_d1 <= 11'd11)
+                              ? crc_override_byte : meta_dout;
+    wire [7:0]  save_din = saving_meta_active ? save_meta_din : save_trk_din;
     assign sd_buff_din = sd_buff_din_reg;
+
+    function automatic [31:0] crc32_byte(input [31:0] c, input [7:0] d);
+        integer i;
+        reg [31:0] v;
+        begin
+            v = c ^ {24'd0, d};
+            for (i = 0; i < 8; i = i + 1)
+                v = v[0] ? ((v >> 1) ^ 32'hEDB88320) : (v >> 1);
+            crc32_byte = v;
+        end
+    endfunction
 
     // Per-side dirty flags (track which side was modified by IWM writes)
     reg         dirty_side0;
@@ -177,9 +218,30 @@ module woz_floppy_controller #(
     // Using the latched address ensures the modified byte is written back to the correct location.
     // TMAP and FLUX each have 160 entries. Leave cached tracks and any
     // pending save intact if the mechanism reports an out-of-range index.
+    // Tagged 2x8KB ping-pong FLUX chunk cache inside the 16KB track BRAM:
+    // Bitstream tracks (<=16KB) address [13:0] linearly. FLUX tracks >16KB map
+    // two 8KB halves (half 0 = 0x0000..0x1FFF, half 1 = 0x2000..0x3FFF) by 8KB
+    // chunk tag (bit_addr[15:13]) so the idle half reloads ahead of playback
+    // without ever overwriting the active half.
+    reg  [3:0]  flux_h0_chunk_s0, flux_h1_chunk_s0;
+    reg  [3:0]  flux_h0_chunk_s1, flux_h1_chunk_s1;
+    reg         chunk_target_half;
+    reg  [3:0]  chunk_target_id;
+
+    reg         latched_readonly;
+    wire        write_side_is_flux = (IS_35_INCH && track_id[0]) ? is_flux_side1 : is_flux_side0;
+    wire        write_blocked      = latched_readonly || (info_wp != 8'd0) || write_side_is_flux;
     wire track_id_in_map = track_id < 8'd160;
-    wire mapped_bit_we = bit_we && track_id_in_map;
-    wire [15:0] bram_addr_b = mapped_bit_we ? bit_wr_addr : bit_addr;
+    wire mapped_bit_we = bit_we && track_id_in_map && woz_valid && !write_blocked;
+    wire [15:0] raw_addr_b = mapped_bit_we ? bit_wr_addr : bit_addr;
+    wire        flux_rd_h1_s0 = is_flux_side0 && (flux_size_side0 > 32'd16384) && ({1'b0, bit_addr[15:13]} == flux_h1_chunk_s0);
+    wire        flux_rd_h1_s1 = is_flux_side1 && (flux_size_side1 > 32'd16384) && ({1'b0, bit_addr[15:13]} == flux_h1_chunk_s1);
+    wire [BRAM_ADDR_WIDTH-1:0] bram_addr_b_s0 = (is_flux_side0 && (flux_size_side0 > 32'd16384))
+                                              ? {flux_rd_h1_s0, bit_addr[12:0]}
+                                              : raw_addr_b[BRAM_ADDR_WIDTH-1:0];
+    wire [BRAM_ADDR_WIDTH-1:0] bram_addr_b_s1 = (is_flux_side1 && (flux_size_side1 > 32'd16384))
+                                              ? {flux_rd_h1_s1, bit_addr[12:0]}
+                                              : raw_addr_b[BRAM_ADDR_WIDTH-1:0];
 
     // Dual port RAM for Track Data (Side 0) — used by both 3.5" and 5.25"
     bram #(.width_a(8), .widthad_a(BRAM_ADDR_WIDTH)) track_ram_side0 (
@@ -190,7 +252,7 @@ module woz_floppy_controller #(
         .q_a(track_ram_dout0),
 
         .clock_b(clk),
-        .address_b(bram_addr_b[BRAM_ADDR_WIDTH-1:0]),
+        .address_b(bram_addr_b_s0),
         .wren_b(mapped_bit_we && (!IS_35_INCH || (track_id[0] == 1'b0))),
         .data_b(bit_data_in),
         .q_b(bit_data0)
@@ -207,7 +269,7 @@ module woz_floppy_controller #(
                 .q_a(track_ram_dout1),
 
                 .clock_b(clk),
-                .address_b(bram_addr_b),
+                .address_b(bram_addr_b_s1),
                 .wren_b(mapped_bit_we && (track_id[0] == 1'b1)),
                 .data_b(bit_data_in),
                 .q_b(bit_data1)
@@ -272,17 +334,25 @@ module woz_floppy_controller #(
                                            (is_loading && pending_is_flux ? pending_flux_total_ticks : selected_flux_total_ticks)) : 32'd0;
 
     // State Machine
-    localparam S_INIT        = 0;
-    localparam S_DETECT      = 1;
-    localparam S_SCAN_WOZ    = 2; // Scan header + chunks to cache INFO/TMAP/TRKS
-    localparam S_IDLE        = 3;
-    localparam S_SEEK_LOOKUP = 4;
-    localparam S_READ_TRACK  = 5;
-    localparam S_SAVE_TRACK  = 6;
+    localparam S_INIT             = 4'd0;
+    localparam S_DETECT           = 4'd1;
+    localparam S_SCAN_WOZ         = 4'd2; // Scan header + chunks to cache INFO/TMAP/TRKS
+    localparam S_IDLE             = 4'd3;
+    localparam S_SEEK_LOOKUP      = 4'd4;
+    localparam S_READ_TRACK       = 4'd5;
+    localparam S_SAVE_TRACK       = 4'd6;
+    localparam S_READ_FLUX_CHUNK  = 4'd7; // Background 8KB ping-pong prefetch for FLUX tracks >16KB
+    localparam S_ZERO_EMPTY_TRACK = 4'd8; // Zero-fill BRAM for unmapped (TMAP==FF) track before IDLE
+    localparam S_PREP_WOZ1_SAVE   = 4'd9; // Populate WOZ1 footer & neighbor prefix/suffix before saving new slot
+    localparam S_SAVE_META        = 4'd10;// Write updated TMAP/TRKS metadata (LBA 0 or LBA 0..2)
+    localparam S_CALC_CRC         = 4'd11;// Stream file bytes 12..EOF through IEEE CRC-32 on flush
+    localparam S_WRITE_CRC        = 4'd12;// Commit updated header CRC32 at LBA 0 bytes 8..11
 
     reg [3:0] state = S_INIT;
     reg [7:0] current_track_id_side0;
     reg [7:0] current_track_id_side1;
+    reg [7:0] cached_trks_idx_side0 = 8'hFF;
+    reg [7:0] pending_trks_idx      = 8'hFF;
     reg [7:0] pending_track_id;
     reg       woz_valid;
     reg       old_ack;
@@ -339,16 +409,75 @@ module woz_floppy_controller #(
 
     // Disk type mismatch: WOZ INFO disk_type 1=5.25", 2=3.5"
     assign disk_type_mismatch = woz_valid && ((IS_35_INCH && info_disk_type == 8'd1) || (!IS_35_INCH && info_disk_type == 8'd2));
-    assign disk_write_protected = woz_valid && (info_wp != 8'd0);
+    assign disk_write_protected = woz_valid && ((info_wp != 8'd0) || latched_readonly || selected_is_flux);
     assign optimal_bit_timing   = woz_valid ? info_bit_timing : 8'd0;
 
     // WOZ Parsing
     reg [10:0] meta_read_addr;
     wire [7:0] meta_read_data;
 
-    localparam [10:0] META_TMAP_BASE = 11'd0;
+    localparam [10:0] META_TMAP_BASE = 11'd88;
     localparam [10:0] META_TRKS_BASE = 11'd256;
     localparam [10:0] META_FLUX_BASE = 11'd1536;  // After TRKS (256 + 160*8 = 1536)
+
+    // Unmapped-track dynamic formatting & header CRC32 tracking
+    reg [159:0] trks_used_bitmap;
+    reg [15:0]  next_free_block;
+    reg [31:0]  trks_chunk_size;
+    reg         seen_trks_hdr;
+    reg         have_chunk_after_trks;
+    reg         std_header_layout;
+    reg [15:0]  info_largest_trk;
+    reg [31:0]  latched_img_size;
+    reg [15:0]  scan_trk_start;
+    reg [7:0]   scan_trk_blks_lo;
+    reg         meta_dirty;
+    reg         crc_dirty;
+    reg         woz1_new_side0;
+    reg  [1:0]  woz1_prep_step;
+    reg  [13:0] zero_fill_cnt;
+
+    // Background 17-clock micro-sequencer to commit newly formatted TMAP/TRKS entry into meta_ram
+    reg  [4:0]  meta_upd_step;
+    reg  [7:0]  upd_track_id;
+    reg  [7:0]  upd_trks_idx;
+    reg  [15:0] upd_start_blk;
+    reg  [15:0] upd_blks;
+    reg  [31:0] upd_bits;
+
+    reg [7:0] free_trks_idx;
+    reg       has_free_trks;
+    always @(*) begin : blk_find_free_trks
+        integer k;
+        free_trks_idx = 8'hFF;
+        has_free_trks = 1'b0;
+        for (k = 159; k >= 0; k = k - 1) begin
+            if (!trks_used_bitmap[k]) begin
+                free_trks_idx = k[7:0];
+                has_free_trks = 1'b1;
+            end
+        end
+    end
+
+    wire [15:0] alloc_zone_blks = IS_35_INCH ?
+        ((track_id[7:5] == 3'd0) ? 16'd19 :
+         (track_id[7:5] == 3'd1) ? 16'd18 :
+         (track_id[7:5] == 3'd2) ? 16'd16 :
+         (track_id[7:5] == 3'd3) ? 16'd15 : 16'd13) :
+        (is_woz_v1 && (trks_byte_offset != 9'd0) ? 16'd14 : 16'd13);
+    wire [31:0] alloc_zone_bits = IS_35_INCH ?
+        ((track_id[7:5] == 3'd0) ? 32'd76928 :
+         (track_id[7:5] == 3'd1) ? 32'd70592 :
+         (track_id[7:5] == 3'd2) ? 32'd64192 :
+         (track_id[7:5] == 3'd3) ? 32'd57856 : 32'd51456) :
+        32'd51200;
+    wire [31:0] trks_pool_blocks_32 = (trks_chunk_size >= 32'd1280) ? ((trks_chunk_size - 32'd1280) >> 9) : 32'd0;
+    wire [15:0] trks_pool_end_blk   = 16'd3 + trks_pool_blocks_32[15:0];
+    wire [15:0] img_total_blocks    = latched_img_size[24:9];
+    wire [15:0] woz2_alloc_blk_lim  = have_chunk_after_trks ? trks_pool_end_blk : img_total_blocks;
+    wire [31:0] woz1_alloc_byte_lim = have_chunk_after_trks ? (32'd256 + trks_chunk_size) : latched_img_size;
+    wire [15:0] crc_total_blocks    = (latched_img_size == 32'd0) ? 16'd0 :
+                                      16'((latched_img_size + 32'd511) >> 9);
 
     // Streaming WOZ parser: caches INFO/TMAP/TRKS by scanning file chunks (WOZ1/WOZ2).
     reg        have_info;
@@ -392,9 +521,10 @@ module woz_floppy_controller #(
     reg        scan_skip_active;   // Skip is in progress
     reg        scan_skip_discard;  // Discard remaining bytes in current block after skip
 
-    // WOZ v1 support: v1 TRKS contains raw track data inline (35 × 6656 bytes),
-    // not the v2 metadata table. We compute track locations directly.
-    reg        is_woz_v1;              // WOZ v1 format flag
+    // WOZ v1 support (5.25" only): v1 TRKS contains raw track data inline (35 × 6656 bytes),
+    // not the v2 metadata table. Gate with !IS_35_INCH so Quartus sweeps v1 logic from 3.5".
+    reg        is_woz_v1_r;            // WOZ v1 format latch
+    wire       is_woz_v1 = (!IS_35_INCH) && is_woz_v1_r;
     reg [15:0] trks_base_block;        // File block number where TRKS data starts
     reg [8:0]  trks_byte_offset;       // Byte offset within that block
     reg [15:0] v1_bit_count;           // Captured bit count during v1 DMA (from track bytes 6648-6649)
@@ -415,7 +545,7 @@ module woz_floppy_controller #(
     wire [15:0] rd_blocks_left = trk_block_count - blocks_processed;
     wire [5:0]  rd_chunk_m1    = (rd_blocks_left > 16'd32) ? 6'd31 :
                                  (rd_blocks_left == 16'd0) ? 6'd0 : rd_blocks_left[5:0] - 6'd1;
-    assign sd_blk_cnt = (state == S_READ_TRACK) ? rd_chunk_m1 : 6'd0;
+    assign sd_blk_cnt = (state == S_READ_TRACK || state == S_READ_FLUX_CHUNK || state == S_CALC_CRC) ? rd_chunk_m1 : 6'd0;
     // Main may answer with fewer blocks than requested: its IIgs disk layer
     // (support/a2/iigs_disk.cpp iigs_read, used for zipped WOZ and for floppies
     // it converts to WOZ in RAM) always sends exactly one block. Advance by the
@@ -475,6 +605,8 @@ module woz_floppy_controller #(
 `endif
             current_track_id_side0 <= 8'hFF;
             current_track_id_side1 <= 8'hFF;
+            cached_trks_idx_side0  <= 8'hFF;
+            pending_trks_idx       <= 8'hFF;
 	            pending_track_id <= 8'h00;
 	            load_side <= 1'b0;
 	            track_load_side <= 1'b0;
@@ -501,6 +633,30 @@ module woz_floppy_controller #(
             track_load_complete <= 1'b0;
 	            // bit_count is now a wire (combinational mux), no reset needed
 	            sd_buff_din_reg <= 8'h00;
+	            save_meta_addr_d1 <= 11'd0;
+	            crc_reg <= 32'hFFFF_FFFF;
+	            crc_final <= 32'd0;
+	            trks_used_bitmap <= 160'd0;
+	            next_free_block <= 16'd3;
+	            trks_chunk_size <= 32'd0;
+	            seen_trks_hdr <= 1'b0;
+	            have_chunk_after_trks <= 1'b0;
+	            std_header_layout <= 1'b1;
+	            info_largest_trk <= 16'd0;
+	            latched_img_size <= 32'd0;
+	            scan_trk_start <= 16'd0;
+	            scan_trk_blks_lo <= 8'd0;
+	            meta_dirty <= 1'b0;
+	            crc_dirty <= 1'b0;
+	            woz1_new_side0 <= 1'b0;
+	            woz1_prep_step <= 2'd0;
+	            zero_fill_cnt <= 14'd0;
+	            meta_upd_step <= 5'd0;
+	            upd_track_id <= 8'd0;
+	            upd_trks_idx <= 8'd0;
+	            upd_start_blk <= 16'd0;
+	            upd_blks <= 16'd0;
+	            upd_bits <= 32'd0;
 	            have_info <= 1'b0;
 	            have_tmap <= 1'b0;
 	            have_trks <= 1'b0;
@@ -526,10 +682,15 @@ module woz_floppy_controller #(
                 flux_size_side0 <= 32'd0;
                 flux_size_side1 <= 32'd0;
                 scan_failed <= 1'b0;
-                is_woz_v1 <= 1'b0;
+                is_woz_v1_r <= 1'b0;
                 trks_base_block <= 16'd0;
                 trks_byte_offset <= 9'd0;
                 v1_bit_count <= 16'd0;
+                latched_readonly <= 1'b0;
+                flux_h0_chunk_s0 <= 4'd0; flux_h1_chunk_s0 <= 4'd1;
+                flux_h0_chunk_s1 <= 4'd0; flux_h1_chunk_s1 <= 4'd1;
+                chunk_target_half <= 1'b0;
+                chunk_target_id <= 4'd0;
 	        end else begin
 
             // Default signals
@@ -541,9 +702,17 @@ module woz_floppy_controller #(
             // deassert during the transfer to avoid re-triggering when the transfer ends.
             sd_rd <= 1'b0;
             sd_wr <= 1'b0;
-            if (saving_active) begin
+            save_meta_addr_d1 <= {blocks_processed[1:0], sd_buff_addr};
+            if (saving_active || saving_meta_active) begin
                 if (sd_ack) begin
                     sd_buff_din_reg <= save_din;
+                    // Keep WOZ1 LBA 0 bytes 256..511 mirrored in meta_ram so subsequent
+                    // S_SAVE_META / S_WRITE_CRC writes to LBA 0 preserve Track 0 data!
+                    if (saving_active && is_woz_v1 && (sd_lba == 32'd0) && (sd_buff_addr >= 9'd256)) begin
+                        meta_addr <= {2'b00, sd_buff_addr};
+                        meta_din  <= save_trk_din;
+                        meta_we   <= 1'b1;
+                    end
                 end
             end else begin
                 sd_buff_din_reg <= 8'h00;
@@ -560,24 +729,43 @@ module woz_floppy_controller #(
                 last_debug_track_id <= track_id;
             end
 
-            // Default: ready when the selected side is cached for the current track_id
+            // Default: ready when the selected side is cached for the current track_id.
+            // Keep ready asserted during S_READ_FLUX_CHUNK so background 8KB ping-pong
+            // prefetch does not interrupt active FLUX playback!
             if (IS_35_INCH) begin
-                ready <= woz_valid && track_id_in_map && (state == S_IDLE) &&
+                ready <= woz_valid && track_id_in_map && (state == S_IDLE || state == S_READ_FLUX_CHUNK) &&
                          ((track_id[0] ? current_track_id_side1 : current_track_id_side0) == track_id);
             end else begin
-                ready <= woz_valid && track_id_in_map && (state == S_IDLE) && (current_track_id_side0 == track_id);
+                ready <= woz_valid && track_id_in_map && (state == S_IDLE || state == S_READ_FLUX_CHUNK) && (current_track_id_side0 == track_id);
             end
             
 	            // Mount detection
 	            if (img_mounted && !prev_mounted) begin
 	                state <= S_DETECT;
+	                latched_readonly <= img_readonly;
+	                latched_img_size <= img_size[31:0];
 	                ready <= 0;
 	                busy <= 1;
 	                woz_valid <= 0;
 	                dirty_side0 <= 0;
 	                dirty_side1 <= 0;
+	                dirty_flush_timer <= 24'd0;
+	                meta_dirty <= 1'b0;
+	                crc_dirty <= 1'b0;
+	                woz1_new_side0 <= 1'b0;
+	                woz1_prep_step <= 2'd0;
+	                meta_upd_step <= 5'd0;
+	                trks_used_bitmap <= 160'd0;
+	                next_free_block <= 16'd3;
+	                trks_chunk_size <= 32'd0;
+	                seen_trks_hdr <= 1'b0;
+	                have_chunk_after_trks <= 1'b0;
+	                std_header_layout <= 1'b1;
+	                info_largest_trk <= 16'd0;
 	                current_track_id_side0 <= 8'hFF;
 	                current_track_id_side1 <= 8'hFF;
+	                cached_trks_idx_side0  <= 8'hFF;
+	                pending_trks_idx       <= 8'hFF;
                 bit_count_side0 <= 32'd0;
                 bit_count_side1 <= 32'd0;
                 flux_total_ticks_side0 <= 32'd0;
@@ -613,7 +801,7 @@ module woz_floppy_controller #(
 	                flux_size_side0 <= 32'd0;
 	                flux_size_side1 <= 32'd0;
 	                scan_failed <= 1'b0;
-	                is_woz_v1 <= 1'b0;
+	                is_woz_v1_r <= 1'b0;
 	                trks_base_block <= 16'd0;
 	                trks_byte_offset <= 9'd0;
 	                v1_bit_count <= 16'd0;
@@ -621,12 +809,20 @@ module woz_floppy_controller #(
 	            // Unmount: drop validity immediately.
 	            if (!img_mounted && prev_mounted) begin
 	                woz_valid <= 1'b0;
+	                latched_readonly <= 1'b0;
 	                ready <= 1'b0;
 	                busy <= 1'b0;
 	                dirty_side0 <= 1'b0;
 	                dirty_side1 <= 1'b0;
+	                dirty_flush_timer <= 24'd0;
+	                meta_dirty <= 1'b0;
+	                crc_dirty <= 1'b0;
+	                woz1_new_side0 <= 1'b0;
+	                meta_upd_step <= 5'd0;
 	                current_track_id_side0 <= 8'hFF;
 	                current_track_id_side1 <= 8'hFF;
+	                cached_trks_idx_side0  <= 8'hFF;
+	                pending_trks_idx       <= 8'hFF;
                 bit_count_side0 <= 32'd0;
                 bit_count_side1 <= 32'd0;
                 flux_total_ticks_side0 <= 32'd0;
@@ -646,17 +842,148 @@ module woz_floppy_controller #(
 	            end
 	            prev_mounted <= img_mounted;
             
-            // Set per-side dirty flag on bit writes.
-            // Only if that side actually has mapped blocks: an unmapped (TMAP==FF)
-            // track has nowhere to be written back to, and marking it dirty would
-            // flush the BRAM over whichever track's blocks were last loaded.
+            // Global dirty-flush countdown (tracked across all states so writes arriving
+            // while loading the opposite 3.5" side still arm the 500ms flush timer).
+            if (mapped_bit_we)
+                dirty_flush_timer <= DIRTY_FLUSH_DELAY;
+            else if (dirty_flush_timer != 24'd0)
+                dirty_flush_timer <= dirty_flush_timer - 24'd1;
+
+            // Background 19-clock micro-sequencer committing newly formatted TMAP/TRKS into meta_ram
+            if ((meta_upd_step != 5'd0) && (state != S_SCAN_WOZ) && !saving_meta_active && (state != S_CALC_CRC)) begin
+                case (meta_upd_step)
+                    5'd1: begin
+                        meta_addr <= META_TMAP_BASE + {3'b000, upd_track_id};
+                        meta_din  <= upd_trks_idx;
+                        meta_we   <= 1'b1;
+                        meta_read_addr <= META_TMAP_BASE + {3'b000, upd_track_id} + 11'd1;
+                        meta_upd_step  <= 5'd2;
+                    end
+                    5'd2: meta_upd_step <= 5'd3;
+                    5'd3: begin
+                        if ((!IS_35_INCH) && (upd_track_id[1:0] == 2'b00) && (upd_track_id < 8'd159) && (meta_read_data == 8'hFF)) begin
+                            meta_addr <= META_TMAP_BASE + {3'b000, upd_track_id} + 11'd1;
+                            meta_din  <= upd_trks_idx;
+                            meta_we   <= 1'b1;
+                        end
+                        meta_read_addr <= (upd_track_id > 8'd0) ? (META_TMAP_BASE + {3'b000, upd_track_id} - 11'd1) : META_TMAP_BASE;
+                        meta_upd_step  <= 5'd4;
+                    end
+                    5'd4: meta_upd_step <= 5'd5;
+                    5'd5: begin
+                        if ((!IS_35_INCH) && (upd_track_id[1:0] == 2'b00) && (upd_track_id > 8'd0) && (meta_read_data == 8'hFF)) begin
+                            meta_addr <= META_TMAP_BASE + {3'b000, upd_track_id} - 11'd1;
+                            meta_din  <= upd_trks_idx;
+                            meta_we   <= 1'b1;
+                        end
+                        meta_upd_step <= is_woz_v1 ? 5'd14 : 5'd6;
+                    end
+                    5'd6:  begin meta_addr <= META_TRKS_BASE + {upd_trks_idx, 3'd0}; meta_din <= upd_start_blk[7:0];  meta_we <= 1'b1; meta_upd_step <= 5'd7;  end
+                    5'd7:  begin meta_addr <= META_TRKS_BASE + {upd_trks_idx, 3'd1}; meta_din <= upd_start_blk[15:8]; meta_we <= 1'b1; meta_upd_step <= 5'd8;  end
+                    5'd8:  begin meta_addr <= META_TRKS_BASE + {upd_trks_idx, 3'd2}; meta_din <= upd_blks[7:0];       meta_we <= 1'b1; meta_upd_step <= 5'd9;  end
+                    5'd9:  begin meta_addr <= META_TRKS_BASE + {upd_trks_idx, 3'd3}; meta_din <= upd_blks[15:8];      meta_we <= 1'b1; meta_upd_step <= 5'd10; end
+                    5'd10: begin meta_addr <= META_TRKS_BASE + {upd_trks_idx, 3'd4}; meta_din <= upd_bits[7:0];       meta_we <= 1'b1; meta_upd_step <= 5'd11; end
+                    5'd11: begin meta_addr <= META_TRKS_BASE + {upd_trks_idx, 3'd5}; meta_din <= upd_bits[15:8];      meta_we <= 1'b1; meta_upd_step <= 5'd12; end
+                    5'd12: begin meta_addr <= META_TRKS_BASE + {upd_trks_idx, 3'd6}; meta_din <= upd_bits[23:16];     meta_we <= 1'b1; meta_upd_step <= 5'd13; end
+                    5'd13: begin meta_addr <= META_TRKS_BASE + {upd_trks_idx, 3'd7}; meta_din <= upd_bits[31:24];     meta_we <= 1'b1; meta_upd_step <= 5'd14; end
+                    5'd14: begin meta_addr <= 11'd252; meta_din <= trks_chunk_size[7:0];   meta_we <= 1'b1; meta_upd_step <= 5'd15; end
+                    5'd15: begin meta_addr <= 11'd253; meta_din <= trks_chunk_size[15:8];  meta_we <= 1'b1; meta_upd_step <= 5'd16; end
+                    5'd16: begin meta_addr <= 11'd254; meta_din <= trks_chunk_size[23:16]; meta_we <= 1'b1; meta_upd_step <= 5'd17; end
+                    5'd17: begin
+                        meta_addr <= 11'd255;
+                        meta_din  <= trks_chunk_size[31:24];
+                        meta_we   <= 1'b1;
+                        meta_upd_step <= is_woz_v1 ? 5'd0 : 5'd18;
+                    end
+                    5'd18: begin meta_addr <= 11'd64; meta_din <= info_largest_trk[7:0];  meta_we <= 1'b1; meta_upd_step <= 5'd19; end
+                    5'd19: begin meta_addr <= 11'd65; meta_din <= info_largest_trk[15:8]; meta_we <= 1'b1; meta_upd_step <= 5'd0;  end
+                    default: meta_upd_step <= 5'd0;
+                endcase
+            end
+
+            // Set per-side dirty flag on bit writes, dynamically allocating a new TRKS entry
+            // and TMAP mapping when formatting an unmapped (TMAP==FF) track!
             if (mapped_bit_we) begin
                 if (IS_35_INCH && track_id[0]) begin
-                    if (trk_block_count_side1 != 16'd0)
-                        dirty_side1 <= 1;
+                    if (trk_block_count_side1 != 16'd0) begin
+                        dirty_side1 <= 1'b1;
+                    end else if (!is_woz_v1 && std_header_layout && (meta_upd_step == 5'd0) &&
+                                 has_free_trks && (current_track_id_side1 == track_id) &&
+                                 ({16'd0, next_free_block} + {16'd0, alloc_zone_blks} <= {16'd0, woz2_alloc_blk_lim})) begin
+                        trks_used_bitmap[free_trks_idx] <= 1'b1;
+                        trk_start_block_side1 <= next_free_block;
+                        trk_block_count_side1 <= alloc_zone_blks;
+                        bit_count_side1       <= alloc_zone_bits;
+                        next_free_block       <= next_free_block + alloc_zone_blks;
+                        if (!have_chunk_after_trks &&
+                            ((32'd1280 + ({16'd0, (next_free_block + alloc_zone_blks) - 16'd3} << 9)) > trks_chunk_size)) begin
+                            trks_chunk_size <= 32'd1280 + ({16'd0, (next_free_block + alloc_zone_blks) - 16'd3} << 9);
+                        end
+                        if (alloc_zone_blks > info_largest_trk)
+                            info_largest_trk <= alloc_zone_blks;
+                        upd_track_id  <= track_id;
+                        upd_trks_idx  <= free_trks_idx;
+                        upd_start_blk <= next_free_block;
+                        upd_blks      <= alloc_zone_blks;
+                        upd_bits      <= alloc_zone_bits;
+                        meta_upd_step <= 5'd1;
+                        meta_dirty    <= 1'b1;
+                        dirty_side1   <= 1'b1;
+                    end
                 end else begin
-                    if (trk_block_count_side0 != 16'd0)
-                        dirty_side0 <= 1;
+                    if (trk_block_count_side0 != 16'd0) begin
+                        dirty_side0 <= 1'b1;
+                    end else if (std_header_layout && (meta_upd_step == 5'd0) &&
+                                 has_free_trks && (current_track_id_side0 == track_id)) begin
+                        if (is_woz_v1) begin
+                            if ((32'd256 + ({24'd0, free_trks_idx} + 32'd1) * 32'd6656) <= woz1_alloc_byte_lim) begin
+                                reg [15:0] v1_alloc_blk;
+                                v1_alloc_blk = trks_base_block
+                                             + ({8'd0, free_trks_idx} << 3)
+                                             + ({8'd0, free_trks_idx} << 2)
+                                             + {8'd0, free_trks_idx};
+                                trks_used_bitmap[free_trks_idx] <= 1'b1;
+                                cached_trks_idx_side0 <= free_trks_idx;
+                                trk_start_block_side0 <= v1_alloc_blk;
+                                trk_block_count_side0 <= alloc_zone_blks;
+                                bit_count_side0       <= 32'd51200;
+                                if (!have_chunk_after_trks &&
+                                    ((({24'd0, free_trks_idx} + 32'd1) * 32'd6656) > trks_chunk_size)) begin
+                                    trks_chunk_size <= ({24'd0, free_trks_idx} + 32'd1) * 32'd6656;
+                                end
+                                upd_track_id   <= track_id;
+                                upd_trks_idx   <= free_trks_idx;
+                                upd_start_blk  <= v1_alloc_blk;
+                                upd_blks       <= alloc_zone_blks;
+                                upd_bits       <= 32'd51200;
+                                meta_upd_step  <= 5'd1;
+                                meta_dirty     <= 1'b1;
+                                woz1_new_side0 <= 1'b1;
+                                dirty_side0    <= 1'b1;
+                            end
+                        end else if ({16'd0, next_free_block} + {16'd0, alloc_zone_blks} <= {16'd0, woz2_alloc_blk_lim}) begin
+                            trks_used_bitmap[free_trks_idx] <= 1'b1;
+                            cached_trks_idx_side0 <= free_trks_idx;
+                            trk_start_block_side0 <= next_free_block;
+                            trk_block_count_side0 <= alloc_zone_blks;
+                            bit_count_side0       <= alloc_zone_bits;
+                            next_free_block       <= next_free_block + alloc_zone_blks;
+                            if (!have_chunk_after_trks &&
+                                ((32'd1280 + ({16'd0, (next_free_block + alloc_zone_blks) - 16'd3} << 9)) > trks_chunk_size)) begin
+                                trks_chunk_size <= 32'd1280 + ({16'd0, (next_free_block + alloc_zone_blks) - 16'd3} << 9);
+                            end
+                            if (alloc_zone_blks > info_largest_trk)
+                                info_largest_trk <= alloc_zone_blks;
+                            upd_track_id  <= track_id;
+                            upd_trks_idx  <= free_trks_idx;
+                            upd_start_blk <= next_free_block;
+                            upd_blks      <= alloc_zone_blks;
+                            upd_bits      <= alloc_zone_bits;
+                            meta_upd_step <= 5'd1;
+                            meta_dirty    <= 1'b1;
+                            dirty_side0   <= 1'b1;
+                        end
+                    end
                 end
 `ifdef DEBUG_VERBOSE
                 // Log dirty transitions (always) and first/periodic writes
@@ -750,51 +1077,16 @@ module woz_floppy_controller #(
 	                end
                 
                 S_IDLE: begin
-                    busy <= 0;
-
-                    // Dirty flush timer: after IWM writes stop for ~500ms, flush to disk.
-                    // This handles the case where the ROM writes volume structures to track 0
-                    // then reads them back without changing tracks or stopping the motor.
-                    // Without this, the dirty BRAM data is never saved to the WOZ file.
-                    if (mapped_bit_we)
-                        dirty_flush_timer <= DIRTY_FLUSH_DELAY;
-                    else if (dirty_flush_timer > 0)
-                        dirty_flush_timer <= dirty_flush_timer - 1'd1;
-
-                    // Dirty flush trigger: timer expired with dirty data
-                    if (dirty_flush_timer == 1 && (dirty_side0 || dirty_side1) && woz_valid) begin
-                        state <= S_SAVE_TRACK;
-                        busy <= 1;
-                        blocks_processed <= 0;
-                        old_ack <= sd_ack;
-                        transfer_active <= 1'b0;
-                        request_issued <= 1'b0;
-                        if (dirty_side0) begin
-                            save_side <= 1'b0;
-                            saving_second_side <= (IS_35_INCH != 0) & dirty_side1;
-                            sd_lba <= {16'b0, trk_start_block_side0};
-                            trk_block_count <= trk_block_count_side0;
-                        end else begin
-                            save_side <= 1'b1;
-                            saving_second_side <= 1'b0;
-                            sd_lba <= {16'b0, trk_start_block_side1};
-                            trk_block_count <= trk_block_count_side1;
-                        end
-                        sd_wr <= 1;
-                        save_is_flush <= 1'b1;
-`ifdef DEBUG_VERBOSE
-                        $display("WOZ_CTRL: Dirty timer flush (s0=%0d s1=%0d) start_blk=%0d",
-                                 dirty_side0, dirty_side1,
-                                 dirty_side0 ? trk_start_block_side0 : trk_start_block_side1);
-`endif
-                    end
-
-                    // Motor-off save trigger: flush dirty tracks when motor spins down
+                    busy <= (meta_upd_step != 5'd0);
                     prev_active <= active;
-                    if (prev_active && !active && (dirty_side0 || dirty_side1) && woz_valid) begin
-                        state <= S_SAVE_TRACK;
-                        busy <= 1;
-                        blocks_processed <= 0;
+
+                    // Flush dirty tracks & metadata on motor-off (!active), OSD pre-swap flush_req,
+                    // or 500ms write-idle timeout (once meta_upd_step has finished updating meta_ram).
+                    if ((meta_upd_step == 5'd0) && !mapped_bit_we && woz_valid &&
+                        (!active || flush_req || (dirty_flush_timer == 24'd1) || (dirty_flush_timer == 24'd0)) &&
+                        (dirty_side0 || dirty_side1)) begin
+                        busy <= 1'b1;
+                        blocks_processed <= 16'd0;
                         old_ack <= sd_ack;
                         transfer_active <= 1'b0;
                         request_issued <= 1'b0;
@@ -809,10 +1101,44 @@ module woz_floppy_controller #(
                             sd_lba <= {16'b0, trk_start_block_side1};
                             trk_block_count <= trk_block_count_side1;
                         end
-                        sd_wr <= 1;
                         save_is_flush <= 1'b1;
-                        $display("WOZ_CTRL: Motor off, flushing dirty tracks (s0=%0d s1=%0d)",
-                                 dirty_side0, dirty_side1);
+                        if (is_woz_v1 && woz1_new_side0 && dirty_side0) begin
+                            state <= S_PREP_WOZ1_SAVE;
+                            woz1_prep_step <= 2'd0;
+                            zero_fill_cnt <= 14'd0;
+                        end else begin
+                            state <= S_SAVE_TRACK;
+                            sd_wr <= 1'b1;
+                        end
+                    end else if ((meta_upd_step == 5'd0) && !mapped_bit_we && woz_valid &&
+                                 meta_dirty && std_header_layout &&
+                                 (!active || flush_req || (dirty_flush_timer == 24'd0))) begin
+                        // Dirty tracks were already saved on a seek; commit deferred TMAP/TRKS + CRC32 on flush
+                        state <= S_SAVE_META;
+                        busy <= 1'b1;
+                        save_is_flush <= 1'b1;
+                        sd_lba <= 32'd0;
+                        trk_block_count <= is_woz_v1 ? 16'd1 : 16'd3;
+                        blocks_processed <= 16'd0;
+                        old_ack <= sd_ack;
+                        transfer_active <= 1'b0;
+                        request_issued <= 1'b0;
+                        if (!sd_ack) sd_wr <= 1'b1;
+                    end else if ((meta_upd_step == 5'd0) && !mapped_bit_we && woz_valid &&
+                                 crc_dirty && std_header_layout && (crc_total_blocks != 16'd0) &&
+                                 (!active || flush_req || (dirty_flush_timer == 24'd0))) begin
+                        // Tracks & metadata were saved on a prior seek; now that drive is idle/flushing,
+                        // recompute and commit the WOZ header CRC32!
+                        state <= S_CALC_CRC;
+                        busy <= 1'b1;
+                        sd_lba <= 32'd0;
+                        trk_block_count <= crc_total_blocks;
+                        blocks_processed <= 16'd0;
+                        crc_reg <= 32'hFFFF_FFFF;
+                        old_ack <= sd_ack;
+                        transfer_active <= 1'b0;
+                        request_issued <= 1'b0;
+                        if (!sd_ack) sd_rd <= 1'b1;
                     end
 
                     // Settling time: track how long PHYSICAL track has been stable
@@ -857,7 +1183,7 @@ module woz_floppy_controller #(
 
                         // Only start loading if track is not cached AND head has settled
                         // This prevents thrashing during fast seeks (boot)
-                        if (track_id_in_map && !both_sides_cached && (settle_counter >= SETTLE_THRESHOLD)) begin
+                        if ((state == S_IDLE) && (meta_upd_step == 5'd0) && track_id_in_map && !both_sides_cached && (settle_counter >= SETTLE_THRESHOLD)) begin
                             $display("WOZ_SETTLE: Settled after %0d cycles, starting load for physical track %0d",
                                      settle_counter, requested_physical);
                             // Physical track change - need to load both sides
@@ -913,7 +1239,7 @@ module woz_floppy_controller #(
                     end else begin
                         // 5.25" SINGLE-SIDED:
                         // Only one side, simpler logic. Also use settling time.
-                        if (track_id_in_map && (track_id != current_track_id_side0) && (settle_counter >= settle_lim)) begin
+                        if ((state == S_IDLE) && (meta_upd_step == 5'd0) && track_id_in_map && (track_id != current_track_id_side0) && (settle_counter >= settle_lim)) begin
                             $display("WOZ_SETTLE: 5.25\" settled after %0d cycles, starting load for track %0d",
                                      settle_counter, track_id);
                             pending_track_id <= track_id;
@@ -923,7 +1249,6 @@ module woz_floppy_controller #(
 
                             // If dirty, save first (5.25" is single-sided, only side 0)
                             if (dirty_side0 && woz_valid) begin
-                                state <= S_SAVE_TRACK;
                                 busy <= 1;
                                 save_side <= 1'b0;
                                 saving_second_side <= 1'b0;
@@ -931,8 +1256,15 @@ module woz_floppy_controller #(
                                 trk_block_count <= trk_block_count_side0;
                                 blocks_processed <= 0;
                                 old_ack <= sd_ack;  // Prevent spurious falling edge detection
-                                sd_wr <= 1;
                                 save_is_flush <= 1'b0;
+                                if (is_woz_v1 && woz1_new_side0) begin
+                                    state <= S_PREP_WOZ1_SAVE;
+                                    woz1_prep_step <= 2'd0;
+                                    zero_fill_cnt <= 14'd0;
+                                end else begin
+                                    state <= S_SAVE_TRACK;
+                                    sd_wr <= 1;
+                                end
                                 $display("WOZ_CTRL: Track %0d is dirty, saving before seek", current_track_id_side0);
                             end else begin
                                 state <= S_SEEK_LOOKUP;
@@ -941,8 +1273,39 @@ module woz_floppy_controller #(
                             end
                         end
                     end
+
+                    // Background 8KB ping-pong FLUX chunk prefetch when track > 16KB
+                    begin : blk_flux_chunk_check
+                        reg [3:0] cur_c8k, next_c8k, h0_tag, h1_tag;
+                        reg [15:0] sel_start_blk, sel_blk_cnt, chunk_blk_off;
+                        cur_c8k = {1'b0, bit_addr[15:13]};
+                        next_c8k = ({15'd0, cur_c8k + 4'd1, 13'd0} < selected_flux_size) ? (cur_c8k + 4'd1) : 4'd0;
+                        h0_tag = (IS_35_INCH && stable_side) ? flux_h0_chunk_s1 : flux_h0_chunk_s0;
+                        h1_tag = (IS_35_INCH && stable_side) ? flux_h1_chunk_s1 : flux_h1_chunk_s0;
+                        sel_start_blk = (IS_35_INCH && stable_side) ? trk_start_block_side1 : trk_start_block_side0;
+                        sel_blk_cnt   = (IS_35_INCH && stable_side) ? trk_block_count_side1 : trk_block_count_side0;
+                        chunk_blk_off = {8'd0, next_c8k, 4'd0}; // next_c8k * 16 blocks (8KB)
+                        if (state == S_IDLE && woz_valid && selected_track_match && selected_is_flux &&
+                            (selected_flux_size > 32'd16384) &&
+                            (cur_c8k == h0_tag || cur_c8k == h1_tag) &&
+                            (next_c8k != h0_tag) && (next_c8k != h1_tag) &&
+                            (chunk_blk_off < sel_blk_cnt)) begin
+                            state <= S_READ_FLUX_CHUNK;
+                            busy <= 1'b1;
+                            chunk_target_half <= (cur_c8k == h0_tag) ? 1'b1 : 1'b0;
+                            chunk_target_id   <= next_c8k;
+                            track_load_side   <= (IS_35_INCH && stable_side) ? 1'b1 : 1'b0;
+                            sd_lba            <= {16'd0, sel_start_blk + chunk_blk_off};
+                            trk_block_count   <= ((sel_blk_cnt - chunk_blk_off) > 16'd16) ? 16'd16 : (sel_blk_cnt - chunk_blk_off);
+                            blocks_processed  <= 16'd0;
+                            old_ack           <= sd_ack;
+                            transfer_active   <= 1'b0;
+                            request_issued    <= 1'b0;
+                            if (!sd_ack) sd_rd <= 1'b1;
+                        end
+                    end
                 end
-                
+
                 // Lookup FLUX (if available) then TMAP, then TRKS
 	                S_SEEK_LOOKUP: begin
 	                    case (blocks_processed)
@@ -972,11 +1335,20 @@ module woz_floppy_controller #(
 
                              if (flux_index != 8'hFF) begin
                                  // FLUX data available for this track!
-                                 pending_is_flux <= 1'b1;
-                                 $display("WOZ_CTRL: Track %0d has FLUX data at TRKS entry %0d", pending_track_id, flux_index);
-                                 // Read TRKS entry for flux data (same structure as bitstream)
-                                 meta_read_addr <= META_TRKS_BASE + {flux_index, 3'b000};
-                                 blocks_processed <= 3;  // Continue to TRKS lookup
+                                 pending_is_flux  <= 1'b1;
+                                 pending_trks_idx <= flux_index;
+                                 if (!IS_35_INCH && (cached_trks_idx_side0 != 8'hFF) &&
+                                     (flux_index == cached_trks_idx_side0) && is_flux_side0 &&
+                                     (flux_size_side0 <= 32'd16384)) begin
+                                     // Quarter-track FLUX cache hit: 0 SD reads, preserve rotational phase!
+                                     current_track_id_side0 <= pending_track_id;
+                                     state <= S_IDLE;
+                                     busy  <= 1'b0;
+                                 end else begin
+                                     $display("WOZ_CTRL: Track %0d has FLUX data at TRKS entry %0d", pending_track_id, flux_index);
+                                     meta_read_addr <= META_TRKS_BASE + {flux_index, 3'b000};
+                                     blocks_processed <= 3;  // Continue to TRKS lookup
+                                 end
                              end else begin
                                  // No FLUX data - fall back to TMAP
                                  $display("WOZ_CTRL: No FLUX for track %0d (0xFF), checking TMAP", pending_track_id);
@@ -1014,6 +1386,7 @@ module woz_floppy_controller #(
                                      trk_block_count_side1 <= 16'd0;
                                  end else begin
                                      current_track_id_side0 <= pending_track_id;
+                                     cached_trks_idx_side0  <= 8'hFF;
                                      bit_count_side0 <= 32'd0;
                                      is_flux_side0 <= 1'b0;
                                      flux_size_side0 <= 32'd0;
@@ -1024,34 +1397,24 @@ module woz_floppy_controller #(
                                  // Clear dirty for the side being loaded (empty track replaces it)
                                  if (IS_35_INCH && pending_track_id[0])
                                      dirty_side1 <= 0;
-                                 else
+                                 else begin
                                      dirty_side0 <= 0;
-
-                                 // 3.5" DUAL-SIDE: Even for empty tracks, need to check/load side 1
-                                 if (IS_35_INCH && !loading_second_side) begin
-                                     // First check if physical track changed
-                                     if (track_id[7:1] != target_physical_track) begin
-                                         // Physical track changed - go to IDLE for settling
-                                         state <= S_IDLE;
-                                         busy <= 0;
-                                         settle_counter <= 20'd0;
-                                         $display("WOZ_CTRL: Physical track moved during empty track: %0d -> %0d, waiting for settle",
-                                                  target_physical_track, track_id[7:1]);
-                                     end else begin
-                                         loading_second_side <= 1'b1;
-                                         pending_track_id <= {target_physical_track, 1'b1};
-                                         load_side <= 1'b1;
-                                         blocks_processed <= 0;
-                                         $display("WOZ_CTRL: Side 0 empty, checking side 1 for physical track %0d",
-                                                  target_physical_track);
-                                     end
-                                     // Stay in S_SEEK_LOOKUP, will restart from step 0
-                                 end else begin
-                                     state <= S_IDLE;
-                                     busy <= 0;
-                                     loading_second_side <= 1'b0;
+                                     woz1_new_side0 <= 1'b0;
                                  end
+
+                                 // Zero-fill track BRAM (~0.68ms) so formatting an empty track starts clean
+                                 track_load_side <= load_side;
+                                 zero_fill_cnt   <= 14'd0;
+                                 state           <= S_ZERO_EMPTY_TRACK;
+	                             end else if (!IS_35_INCH && (cached_trks_idx_side0 != 8'hFF) &&
+	                                          (trks_index == cached_trks_idx_side0) && !is_flux_side0) begin
+	                                 // Quarter-track TMAP cache hit (e.g. 4t +/- 1 -> same TRKS entry):
+	                                 // Complete immediately with 0 SD reads and no rotational phase jump!
+	                                 current_track_id_side0 <= pending_track_id;
+	                                 state <= S_IDLE;
+	                                 busy  <= 1'b0;
 	                             end else if (is_woz_v1) begin
+	                                 pending_trks_idx <= trks_index;
 	                                 // WOZ v1: compute track parameters directly from file position.
 	                                 // Each v1 TRKS entry is 6656 bytes = 13 × 512 blocks.
 	                                 // Entry N starts at: trks_base_block + N * 13 (+ trks_byte_offset within block)
@@ -1065,6 +1428,7 @@ module woz_floppy_controller #(
 	                                 v1_bit_count <= 16'd0;
 	                                 blocks_processed <= 19;  // Skip to "done reading" step
 	                             end else begin
+	                                 pending_trks_idx <= trks_index;
 	                                 $display("WOZ_CTRL: Track %0d maps to TRKS entry %0d (bitstream)", pending_track_id, trks_index);
 	                                 // Start reading TRK entry (StartBlock, BlockCount, BitCount)
 	                                 meta_read_addr <= META_TRKS_BASE + {trks_index, 3'b000}; // Byte 0
@@ -1156,6 +1520,8 @@ module woz_floppy_controller #(
                              old_ack <= sd_ack;  // Prevent spurious falling edge detection on state entry
                              transfer_active <= 1'b0;  // Clear stale transfer_active from previous track load
                              track_load_side <= load_side; // Latch side before DMA begins
+                             if (!IS_35_INCH || !load_side)
+                                 cached_trks_idx_side0 <= 8'hFF; // Invalidate before BRAM DMA overwrites side 0
                              pending_flux_total_ticks <= 32'd0;
                              $display("WOZ_TRACK_ENTER: track=%0d sd_ack=%0d sd_rd will be %0d old_ack will be %0d lba=%0d",
                                       pending_track_id, sd_ack, !sd_ack, sd_ack, trk_start_block);
@@ -1236,6 +1602,8 @@ module woz_floppy_controller #(
                                 is_flux_side1 <= pending_is_flux;
                                 flux_size_side1 <= pending_is_flux ? trk_bit_count : 32'd0;
                                 flux_total_ticks_side1 <= pending_is_flux ? pending_flux_total_ticks : 32'd0;
+                                flux_h0_chunk_s1 <= 4'd0;
+                                flux_h1_chunk_s1 <= 4'd1;
                                 // Store per-side track location for save-back
                                 trk_start_block_side1 <= trk_start_block;
                                 trk_block_count_side1 <= trk_block_count;
@@ -1244,10 +1612,13 @@ module woz_floppy_controller #(
                                          is_woz_v1 ? {16'd0, v1_bit_count} : trk_bit_count, pending_is_flux);
                             end else begin
                                 current_track_id_side0 <= pending_track_id;
+                                cached_trks_idx_side0  <= pending_trks_idx;
                                 bit_count_side0 <= is_woz_v1 ? {16'd0, v1_bit_count} : trk_bit_count;
                                 is_flux_side0 <= pending_is_flux;
                                 flux_size_side0 <= pending_is_flux ? trk_bit_count : 32'd0;
                                 flux_total_ticks_side0 <= pending_is_flux ? pending_flux_total_ticks : 32'd0;
+                                flux_h0_chunk_s0 <= 4'd0;
+                                flux_h1_chunk_s0 <= 4'd1;
                                 // Store per-side track location for save-back
                                 trk_start_block_side0 <= trk_start_block;
                                 trk_block_count_side0 <= trk_block_count;
@@ -1312,8 +1683,18 @@ module woz_floppy_controller #(
                             // Clear dirty for the side just loaded (fresh data from disk)
                             if (IS_35_INCH && pending_track_id[0])
                                 dirty_side1 <= 0;
-                            else
+                            else begin
                                 dirty_side0 <= 0;
+                                woz1_new_side0 <= 1'b0;
+                            end
+                        end else if (!IS_35_INCH && (track_id[7:2] != pending_track_id[7:2])) begin
+                            // 5.25" clean block-boundary seek abort: head stepped to a different
+                            // whole track while loading; abort without stranding an in-flight sd_ack!
+                            current_track_id_side0 <= 8'hFF;
+                            cached_trks_idx_side0  <= 8'hFF;
+                            state          <= S_IDLE;
+                            busy           <= 1'b0;
+                            settle_counter <= 20'd0;
                         end else begin
                             // Next request
                             sd_lba <= sd_lba + {16'd0, rd_chunk};
@@ -1321,7 +1702,104 @@ module woz_floppy_controller #(
                     end
                 end
 
+                S_ZERO_EMPTY_TRACK: begin
+                    track_load_addr <= {2'b00, zero_fill_cnt};
+                    track_load_data <= 8'h00;
+                    track_load_we   <= 1'b1;
+                    if (zero_fill_cnt >= (IS_35_INCH ? 14'd9727 : 14'd7167)) begin
+                        if (IS_35_INCH && !loading_second_side) begin
+                            if (track_id[7:1] != target_physical_track) begin
+                                state <= S_IDLE;
+                                busy <= 1'b0;
+                                settle_counter <= 20'd0;
+                            end else begin
+                                loading_second_side <= 1'b1;
+                                pending_track_id <= {target_physical_track, ~pending_track_id[0]};
+                                load_side <= ~pending_track_id[0];
+                                blocks_processed <= 16'd0;
+                                state <= S_SEEK_LOOKUP;
+                            end
+                        end else begin
+                            state <= S_IDLE;
+                            busy <= 1'b0;
+                            loading_second_side <= 1'b0;
+                        end
+                    end else begin
+                        zero_fill_cnt <= zero_fill_cnt + 14'd1;
+                    end
+                end
+
+                S_PREP_WOZ1_SAVE: begin
+                    // Populate 10-byte WOZ1 track footer at 6646..6655 and pre-read neighbor prefix/suffix
+                    // blocks so saving a newly allocated unaligned 6656B WOZ1 slot preserves neighbors!
+                    track_load_side <= 1'b0;
+                    case (woz1_prep_step)
+                        2'd0: begin
+                            track_load_addr <= 16'd6646 + {2'b00, zero_fill_cnt};
+                            track_load_we   <= 1'b1;
+                            case (zero_fill_cnt[3:0])
+                                4'd0: track_load_data <= 8'h00; // bytes_used = 6400 (0x1900)
+                                4'd1: track_load_data <= 8'h19;
+                                4'd2: track_load_data <= 8'h00; // bit_count  = 51200 (0xC800)
+                                4'd3: track_load_data <= 8'hC8;
+                                4'd4: track_load_data <= 8'hFF; // splice_point = 0xFFFF
+                                4'd5: track_load_data <= 8'hFF;
+                                4'd6: track_load_data <= 8'hFF; // splice_nibble
+                                default: track_load_data <= 8'h00;
+                            endcase
+                            if (zero_fill_cnt >= 14'd9) begin
+                                if (trks_byte_offset != 9'd0) begin
+                                    woz1_prep_step  <= 2'd1;
+                                    sd_lba          <= {16'd0, trk_start_block_side0};
+                                    old_ack         <= sd_ack;
+                                    transfer_active <= 1'b0;
+                                    request_issued  <= 1'b0;
+                                    if (!sd_ack) sd_rd <= 1'b1;
+                                end else begin
+                                    woz1_new_side0  <= 1'b0;
+                                    state           <= S_SAVE_TRACK;
+                                    sd_lba          <= {16'd0, trk_start_block_side0};
+                                    trk_block_count <= trk_block_count_side0;
+                                    blocks_processed <= 16'd0;
+                                    old_ack         <= sd_ack;
+                                    transfer_active <= 1'b0;
+                                    request_issued  <= 1'b0;
+                                    sd_wr           <= 1'b1;
+                                end
+                            end else begin
+                                zero_fill_cnt <= zero_fill_cnt + 14'd1;
+                            end
+                        end
+                        2'd1: begin
+                            if (!sd_ack && !(old_ack && transfer_active)) sd_rd <= 1'b1;
+                            if (old_ack && !sd_ack && transfer_active) begin
+                                woz1_prep_step  <= 2'd2;
+                                sd_lba          <= {16'd0, trk_start_block_side0 + 16'd13};
+                                transfer_active <= 1'b0;
+                                request_issued  <= 1'b0;
+                                if (!sd_ack) sd_rd <= 1'b1;
+                            end
+                        end
+                        2'd2: begin
+                            if (!sd_ack && !(old_ack && transfer_active)) sd_rd <= 1'b1;
+                            if (old_ack && !sd_ack && transfer_active) begin
+                                woz1_new_side0   <= 1'b0;
+                                state            <= S_SAVE_TRACK;
+                                sd_lba           <= {16'd0, trk_start_block_side0};
+                                trk_block_count  <= trk_block_count_side0;
+                                blocks_processed <= 16'd0;
+                                old_ack          <= sd_ack;
+                                transfer_active  <= 1'b0;
+                                request_issued   <= 1'b0;
+                                sd_wr            <= 1'b1;
+                            end
+                        end
+                        default: woz1_prep_step <= 2'd0;
+                    endcase
+                end
+
                 S_SAVE_TRACK: begin
+                    crc_dirty <= 1'b1;
 `ifdef DEBUG_VERBOSE
                     // Debug: log first few bytes of each save block
                     if (sd_ack && sd_buff_addr < 9'd8 && IS_35_INCH) begin
@@ -1358,16 +1836,35 @@ module woz_floppy_controller #(
                                 request_issued <= 1'b0;
                                 sd_wr <= 1;
                                 $display("WOZ_CTRL: Side 0 saved, now saving side 1");
+                            end else if (save_is_flush && meta_dirty && std_header_layout) begin
+                                // Commit updated TMAP/TRKS blocks on flush (avoids 240 redundant LBA 0..2 writes mid-format)
+                                state <= S_SAVE_META;
+                                sd_lba <= 32'd0;
+                                trk_block_count <= is_woz_v1 ? 16'd1 : 16'd3;
+                                blocks_processed <= 16'd0;
+                                old_ack <= sd_ack;
+                                transfer_active <= 1'b0;
+                                request_issued <= 1'b0;
+                                sd_wr <= 1'b1;
+                            end else if (save_is_flush && std_header_layout && (crc_total_blocks != 16'd0)) begin
+                                // Recompute and commit WOZ header CRC32 on flush
+                                state <= S_CALC_CRC;
+                                sd_lba <= 32'd0;
+                                trk_block_count <= crc_total_blocks;
+                                blocks_processed <= 16'd0;
+                                crc_reg <= 32'hFFFF_FFFF;
+                                old_ack <= sd_ack;
+                                transfer_active <= 1'b0;
+                                request_issued <= 1'b0;
+                                sd_rd <= 1'b1;
                             end else begin
                                 // All dirty sides saved
                                 if (save_is_flush) begin
-                                    // Motor-off flush: return to idle (no pending seek)
                                     state <= S_IDLE;
                                     busy <= 0;
                                     save_is_flush <= 1'b0;
                                     $display("WOZ_CTRL: Motor-off flush complete");
                                 end else begin
-                                    // Save before seek: proceed to load new track
                                     state <= S_SEEK_LOOKUP;
                                     blocks_processed <= 0;
                                 end
@@ -1375,6 +1872,99 @@ module woz_floppy_controller #(
                         end else begin
                             // Next block
                             sd_lba <= sd_lba + 1'd1;
+                        end
+                    end
+                end
+
+                S_SAVE_META: begin
+                    if (!sd_ack && !(old_ack && transfer_active)) begin
+                        sd_wr <= 1'b1;
+                    end
+                    if (old_ack && !sd_ack && transfer_active) begin
+                        blocks_processed <= blocks_processed + 16'd1;
+                        if (blocks_processed + 16'd1 >= trk_block_count) begin
+                            meta_dirty <= 1'b0;
+                            if (save_is_flush && std_header_layout && (crc_total_blocks != 16'd0)) begin
+                                state <= S_CALC_CRC;
+                                sd_lba <= 32'd0;
+                                trk_block_count <= crc_total_blocks;
+                                blocks_processed <= 16'd0;
+                                crc_reg <= 32'hFFFF_FFFF;
+                                old_ack <= sd_ack;
+                                transfer_active <= 1'b0;
+                                request_issued <= 1'b0;
+                                sd_rd <= 1'b1;
+                            end else if (save_is_flush) begin
+                                state <= S_IDLE;
+                                busy <= 1'b0;
+                                save_is_flush <= 1'b0;
+                            end else begin
+                                state <= S_SEEK_LOOKUP;
+                                blocks_processed <= 16'd0;
+                            end
+                        end else begin
+                            sd_lba <= sd_lba + 32'd1;
+                        end
+                    end
+                end
+
+                S_CALC_CRC: begin
+                    if (!sd_ack && !(old_ack && transfer_active)) begin
+                        sd_rd <= 1'b1;
+                    end
+                    if (old_ack && !sd_ack && transfer_active) begin
+                        blocks_processed <= blocks_processed + rd_chunk;
+                        if (blocks_processed + rd_chunk >= trk_block_count) begin
+                            crc_final <= ~crc_reg;
+                            state <= S_WRITE_CRC;
+                            sd_lba <= 32'd0;
+                            trk_block_count <= 16'd1;
+                            blocks_processed <= 16'd0;
+                            old_ack <= sd_ack;
+                            transfer_active <= 1'b0;
+                            request_issued <= 1'b0;
+                            sd_wr <= 1'b1;
+                        end else begin
+                            sd_lba <= sd_lba + {16'd0, rd_chunk};
+                        end
+                    end
+                end
+
+                S_WRITE_CRC: begin
+                    if (!sd_ack && !(old_ack && transfer_active)) begin
+                        sd_wr <= 1'b1;
+                    end
+                    if (old_ack && !sd_ack && transfer_active) begin
+                        crc_dirty <= 1'b0;
+                        save_is_flush <= 1'b0;
+                        state <= S_IDLE;
+                        busy <= 1'b0;
+                    end
+                end
+
+                default: begin
+                    state <= S_IDLE;
+                    busy <= 1'b0;
+                end
+
+                S_READ_FLUX_CHUNK: begin
+                    if (!sd_ack && !(old_ack && transfer_active)) begin
+                        sd_rd <= 1'b1;
+                    end
+                    if (old_ack && !sd_ack && transfer_active) begin
+                        blocks_processed <= blocks_processed + rd_chunk;
+                        if (blocks_processed + rd_chunk >= trk_block_count) begin
+                            if (IS_35_INCH && track_load_side) begin
+                                if (chunk_target_half) flux_h1_chunk_s1 <= chunk_target_id;
+                                else                   flux_h0_chunk_s1 <= chunk_target_id;
+                            end else begin
+                                if (chunk_target_half) flux_h1_chunk_s0 <= chunk_target_id;
+                                else                   flux_h0_chunk_s0 <= chunk_target_id;
+                            end
+                            state <= S_IDLE;
+                            busy <= 1'b0;
+                        end else begin
+                            sd_lba <= sd_lba + {16'd0, rd_chunk};
                         end
                     end
                 end
@@ -1403,19 +1993,29 @@ module woz_floppy_controller #(
 	                     // (measured on HW: dup ack with unchanged sd_lba). Without
 	                     // this gate the streaming parser consumes those bytes twice
 	                     // and mis-parses the WOZ chunks.
-	                     if (state == S_SCAN_WOZ && !scan_skip_discard &&
+	                     if (state == S_SCAN_WOZ && !scan_skip_discard && !scan_skip_active &&
 	                         (transfer_active || (!old_ack && sd_ack))) begin
 	                         // Streaming parser: process file bytes sequentially.
 	                         // Skip processing if scan_skip_discard is set (discarding current block)
-	                         reg [7:0] b;
+	                         reg [7:0]  b;
+	                         reg [31:0] scan_file_off;
+	                         reg [31:0] parsed_chunk_sz;
 	                         b = sd_buff_dout;
+	                         scan_file_off = {7'd0, scan_blocks, sd_buff_addr[8:0]};
+
+	                         // Cache LBA 0 (bytes 0..511) for WOZ1/WOZ2 and LBA 1..2 (bytes 512..1535) for WOZ2
+	                         // so header/INFO/TMAP/TRKS blocks can be updated in place on disk!
+	                         if (scan_file_off < (is_woz_v1 ? 32'd512 : 32'd1536)) begin
+	                             meta_addr <= scan_file_off[10:0];
+	                             meta_din  <= b;
+	                             meta_we   <= 1'b1;
+	                         end
 
 	                         if (hdr_pos < 4'd12) begin
 	                             // Header format:
 	                             // 0..3  = "WOZ1"/"WOZ2"
 	                             // 4..7  = 0xFF 0x0A 0x0D 0x0A
-	                             // 8..11 = CRC32 (ignored)
-	                             // 12..15 = reserved (ignored)
+	                             // 8..11 = CRC32
 	                             hdr_pos <= hdr_pos + 1'd1;
 	                         end else begin
 	                             // Parse chunks: [id:4][size:4][data:size]
@@ -1429,14 +2029,21 @@ module woz_floppy_controller #(
 	                                     chunk_size_acc <= chunk_size_acc | ({{24{1'b0}}, b} << ((chunk_hdr_pos - 3'd4) * 8));
 	                                     chunk_hdr_pos <= chunk_hdr_pos + 1'd1;
 	                                     if (chunk_hdr_pos == 3'd7) begin
-	                                         chunk_left <= chunk_size_acc | ({{24{1'b0}}, b} << 24);
+	                                         parsed_chunk_sz = chunk_size_acc | ({{24{1'b0}}, b} << 24);
+	                                         chunk_left <= parsed_chunk_sz;
 	                                         chunk_index <= 32'd0;
 	                                         chunk_hdr_pos <= 3'd0;
 	                                         chunk_size_acc <= 32'd0;
+	                                         if (chunk_id == "TRKS") begin
+	                                             trks_chunk_size <= parsed_chunk_sz;
+	                                             seen_trks_hdr <= 1'b1;
+	                                         end else if (seen_trks_hdr) begin
+	                                             have_chunk_after_trks <= 1'b1;
+	                                         end
 	                                         // Debug: show chunk being parsed
 	                                         $display("WOZ_CHUNK: Parsing '%c%c%c%c' size=%0d",
 	                                                  chunk_id[31:24], chunk_id[23:16], chunk_id[15:8], chunk_id[7:0],
-	                                                  chunk_size_acc | ({{24{1'b0}}, b} << 24));
+	                                                  parsed_chunk_sz);
 	                                     end
 	                                 end
 	                             end else begin
@@ -1445,16 +2052,13 @@ module woz_floppy_controller #(
 	                                     if (chunk_index == 32'd0) begin
 	                                         info_version <= b;
 	                                         have_info <= 1'b1;
-	                                         is_woz_v1 <= (b == 8'd1);
+	                                         is_woz_v1_r <= (b == 8'd1);
 	                                     end
 	                                     if (chunk_index == 32'd1) info_disk_type <= b;
-	                                     // WOZ2: bit_timing byte is at offset 39 within INFO chunk:
-	                                     // ver(0), disk_type(1), wp(2), sync(3), cleaned(4), creator(5..36),
-	                                     // sides(37), boot_type(38), bit_timing(39)
 	                                     if (chunk_index == 32'd2)  info_wp <= b;
 	                                     if (chunk_index == 32'd39) info_bit_timing <= b;
-	                                     // WOZ3: flux_block at offset 46-47 (little-endian uint16)
-	                                     // Starting block number for flux data in TRKS chunk
+	                                     if (chunk_index == 32'd44) info_largest_trk[7:0] <= b;
+	                                     if (chunk_index == 32'd45) info_largest_trk[15:8] <= b;
 	                                     if (chunk_index == 32'd46) info_flux_block[7:0] <= b;
 	                                     if (chunk_index == 32'd47) begin
 	                                         info_flux_block[15:8] <= b;
@@ -1462,11 +2066,12 @@ module woz_floppy_controller #(
 	                                     end
 	                                 end else if (chunk_id == "FLUX") begin
 	                                     // FLUX chunk: 160-byte map (same as TMAP)
-	                                     // Maps track_id to flux TRKS entry index, 0xFF = no flux data
 	                                     if (chunk_index < 32'd160) begin
 	                                         meta_addr <= META_FLUX_BASE + chunk_index[10:0];
 	                                         meta_din <= b;
 	                                         meta_we <= 1'b1;
+	                                         if (b < 8'd160)
+	                                             trks_used_bitmap[b] <= 1'b1;
 	                                         if (chunk_index < 5 || chunk_index == 80) begin
 	                                             $display("FLUX_SCAN: FLUX[%0d] = %0d (0x%02X)", chunk_index, b, b);
 	                                         end
@@ -1476,21 +2081,23 @@ module woz_floppy_controller #(
 	                                         end
 	                                     end
 	                                 end else if (chunk_id == "TMAP") begin
+	                                     if (chunk_index == 32'd0 && scan_file_off != 32'd88)
+	                                         std_header_layout <= 1'b0;
 	                                     if (chunk_index < 32'd160) begin
 	                                         meta_addr <= META_TMAP_BASE + chunk_index[10:0];
 	                                         meta_din <= b;
 	                                         meta_we <= 1'b1;
-	                                         // Debug: show first few TMAP entries and entry 80
+	                                         if (b < 8'd160)
+	                                             trks_used_bitmap[b] <= 1'b1;
 	                                         if (chunk_index < 5 || chunk_index == 80) begin
 	                                             $display("TMAP_SCAN: TMAP[%0d] = %0d (0x%02X)", chunk_index, b, b);
 	                                         end
 	                                         if (chunk_index == 32'd159) have_tmap <= 1'b1;
 	                                     end
 	                                 end else if (chunk_id == "TRKS") begin
+	                                     if (chunk_index == 32'd0 && scan_file_off != 32'd256)
+	                                         std_header_layout <= 1'b0;
 	                                     if (is_woz_v1) begin
-	                                         // WOZ v1: TRKS contains raw track data inline (35 × 6656 bytes).
-	                                         // Record the file position and mark done immediately.
-	                                         // We compute track locations arithmetically in S_SEEK_LOOKUP.
 	                                         if (chunk_index == 32'd0) begin
 	                                             trks_base_block <= scan_blocks;
 	                                             trks_byte_offset <= sd_buff_addr[8:0];
@@ -1498,13 +2105,25 @@ module woz_floppy_controller #(
 	                                             $display("WOZ_CTRL: V1 TRKS data at file block %0d offset %0d (size=%0d)",
 	                                                      scan_blocks, sd_buff_addr, chunk_left);
 	                                         end
-	                                         // Don't store v1 track data as metadata
 	                                     end else begin
 	                                         // WOZ v2+: First 1280 bytes are 160 × 8-byte metadata entries
 	                                         if (chunk_index < 32'd1280) begin
 	                                             meta_addr <= META_TRKS_BASE + chunk_index[10:0];
 	                                             meta_din <= b;
 	                                             meta_we <= 1'b1;
+	                                             case (chunk_index[2:0])
+	                                                 3'd0: scan_trk_start[7:0]  <= b;
+	                                                 3'd1: scan_trk_start[15:8] <= b;
+	                                                 3'd2: scan_trk_blks_lo     <= b;
+	                                                 3'd3: begin
+	                                                     if ({b, scan_trk_blks_lo} != 16'd0) begin
+	                                                         trks_used_bitmap[chunk_index[10:3]] <= 1'b1;
+	                                                         if ((scan_trk_start + {b, scan_trk_blks_lo}) > next_free_block)
+	                                                             next_free_block <= scan_trk_start + {b, scan_trk_blks_lo};
+	                                                     end
+	                                                 end
+	                                                 default: ;
+	                                             endcase
 	                                             if (chunk_index == 32'd1279) have_trks <= 1'b1;
 	                                         end
 	                                     end
@@ -1539,17 +2158,26 @@ module woz_floppy_controller #(
                          rd_last_blk <= sd_buff_blk;
                          if (is_woz_v1) begin
                              // WOZ v1: Track data starts at trks_byte_offset within the first block.
-                             // Adjust BRAM write address so track data starts at BRAM[0].
-                             // Also capture bit_count from track entry bytes 6648-6649.
+                             // Adjust BRAM write address so track data (0..6655) starts at BRAM[0],
+                             // while preserving prefix bytes (0..trks_byte_offset-1 -> header/prev track)
+                             // at BRAM[6656..6656+trks_byte_offset-1] and suffix bytes
+                             // (trks_byte_offset+6656..7167 -> next track) at BRAM[raw_addr] so
+                             // S_SAVE_TRACK writes back all 13/14 blocks without corrupting neighbors!
                              reg [15:0] v1_raw_addr;
                              reg [15:0] v1_track_byte;
                              v1_raw_addr = {rd_blk_index, sd_buff_addr};
                              v1_track_byte = v1_raw_addr - {7'd0, trks_byte_offset};
 
-                             // Only write bytes that are part of the track entry (0..6655)
-                             if (v1_raw_addr >= {7'd0, trks_byte_offset} &&
-                                 v1_track_byte < 16'd6656) begin
+                             if (v1_raw_addr < {7'd0, trks_byte_offset}) begin
+                                 track_load_addr <= 16'd6656 + v1_raw_addr;
+                                 track_load_data <= sd_buff_dout;
+                                 track_load_we <= 1;
+                             end else if (v1_track_byte < 16'd6656) begin
                                  track_load_addr <= v1_track_byte;
+                                 track_load_data <= sd_buff_dout;
+                                 track_load_we <= 1;
+                             end else if (v1_raw_addr < 16'd7168) begin
+                                 track_load_addr <= v1_raw_addr;
                                  track_load_data <= sd_buff_dout;
                                  track_load_we <= 1;
                              end
@@ -1560,13 +2188,43 @@ module woz_floppy_controller #(
                              if (v1_raw_addr == ({7'd0, trks_byte_offset} + 16'd6649))
                                  v1_bit_count[15:8] <= sd_buff_dout;
                          end else begin
-                             // WOZ v2+: Direct BRAM mapping
+                             // WOZ v2+: Direct BRAM mapping (cap initial BRAM fill to first 16KB = 32 blocks,
+                             // while summing pending_flux_total_ticks across the entire FLUX track!)
                              track_load_addr <= {rd_blk_index, sd_buff_addr};
                              track_load_data <= sd_buff_dout;
-                             track_load_we <= 1;
+                             track_load_we   <= (rd_blk_index < 7'd32);
                              if (pending_is_flux) begin
                                  pending_flux_total_ticks <= pending_flux_total_ticks + {24'd0, sd_buff_dout};
                              end
+                         end
+                     end else if (state == S_READ_FLUX_CHUNK && (transfer_active || (!old_ack && sd_ack))) begin
+                         rd_last_blk <= sd_buff_blk;
+                         if (rd_blk_index < 7'd16) begin
+                             track_load_addr <= {2'b00, chunk_target_half, rd_blk_index[3:0], sd_buff_addr};
+                             track_load_data <= sd_buff_dout;
+                             track_load_we   <= 1'b1;
+                         end
+                     end else if (state == S_PREP_WOZ1_SAVE && (transfer_active || (!old_ack && sd_ack))) begin
+                         if (woz1_prep_step == 2'd1 && (sd_buff_addr < trks_byte_offset)) begin
+                             track_load_addr <= 16'd6656 + {7'd0, sd_buff_addr};
+                             track_load_data <= sd_buff_dout;
+                             track_load_we   <= 1'b1;
+                         end else if (woz1_prep_step == 2'd2 && (sd_buff_addr >= trks_byte_offset)) begin
+                             track_load_addr <= 16'd6656 + {7'd0, sd_buff_addr};
+                             track_load_data <= sd_buff_dout;
+                             track_load_we   <= 1'b1;
+                         end
+                     end else if (state == S_CALC_CRC && (transfer_active || (!old_ack && sd_ack))) begin
+                         reg [31:0] crc_byte_pos;
+                         rd_last_blk <= sd_buff_blk;
+                         crc_byte_pos = {7'd0, (blocks_processed + {11'd0, sd_buff_blk}), sd_buff_addr};
+                         if (crc_byte_pos < 32'd512) begin
+                             meta_addr <= crc_byte_pos[10:0];
+                             meta_din  <= sd_buff_dout;
+                             meta_we   <= 1'b1;
+                         end
+                         if ((crc_byte_pos >= 32'd12) && (crc_byte_pos < latched_img_size)) begin
+                             crc_reg <= crc32_byte(crc_reg, sd_buff_dout);
                          end
 	                     end
 	                end

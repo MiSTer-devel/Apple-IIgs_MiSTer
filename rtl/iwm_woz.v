@@ -82,28 +82,60 @@ module iwm_woz (
     input  [31:0]   WOZ_TRACK1_FLUX_TOTAL_TICKS, // Sum of FLUX bytes for timing normalization
     input           WOZ_TRACK1_WP,             // Write-protected (from WOZ INFO chunk)
 
-    // Write signals for 3.5" controller
-    output [7:0]    WOZ_TRACK3_BIT_DATA_IN,  // Write byte to BRAM
-    output          WOZ_TRACK3_BIT_WE,       // Write enable
-    output [15:0]   WOZ_TRACK3_BIT_WR_ADDR,  // Write address (latched, not same as read addr)
+    // Write signals for 3.5" drive 1 controller
+    output [7:0]    WOZ_TRACK3_BIT_DATA_IN,
+    output          WOZ_TRACK3_BIT_WE,
+    output [15:0]   WOZ_TRACK3_BIT_WR_ADDR,
 
-    // Write signals for 5.25" controller
-    output [7:0]    WOZ_TRACK1_BIT_DATA_IN,  // Write byte to BRAM
-    output          WOZ_TRACK1_BIT_WE,       // Write enable
-    output [15:0]   WOZ_TRACK1_BIT_WR_ADDR,  // Write address (latched)
+    // WOZ Track bit interface for 3.5" drive 2
+    output [7:0]    WOZ_TRACK4,
+    output [15:0]   WOZ_TRACK4_BIT_ADDR,
+    output          WOZ_TRACK4_STABLE_SIDE,
+    input  [7:0]    WOZ_TRACK4_BIT_DATA,
+    input  [31:0]   WOZ_TRACK4_BIT_COUNT,
+    input           WOZ_TRACK4_READY,
+    input           WOZ_TRACK4_DATA_VALID,
+    input           WOZ_TRACK4_LOAD_COMPLETE,
+    input           WOZ_TRACK4_IS_FLUX,
+    input  [31:0]   WOZ_TRACK4_FLUX_SIZE,
+    input  [31:0]   WOZ_TRACK4_FLUX_TOTAL_TICKS,
+    input           WOZ_TRACK4_WP,
+    output [7:0]    WOZ_TRACK4_BIT_DATA_IN,
+    output          WOZ_TRACK4_BIT_WE,
+    output [15:0]   WOZ_TRACK4_BIT_WR_ADDR,
 
-    // Motor status for clock slowdown
+    // Write signals for 5.25" drive 1 controller
+    output [7:0]    WOZ_TRACK1_BIT_DATA_IN,
+    output          WOZ_TRACK1_BIT_WE,
+    output [15:0]   WOZ_TRACK1_BIT_WR_ADDR,
+
+    // WOZ Track bit interface for 5.25" drive 2
+    output [5:0]    WOZ_TRACK2,
+    output [8:0]    WOZ_TRACK2_QTRACK,
+    input           WOZ_TRACK2_DATA_VALID,
+    output [15:0]   WOZ_TRACK2_BIT_ADDR,
+    input  [7:0]    WOZ_TRACK2_BIT_DATA,
+    input  [31:0]   WOZ_TRACK2_BIT_COUNT,
+    input           WOZ_TRACK2_LOAD_COMPLETE,
+    input           WOZ_TRACK2_IS_FLUX,
+    input  [7:0]    WOZ_525_2_BIT_TIMING,
+    input  [31:0]   WOZ_TRACK2_FLUX_SIZE,
+    input  [31:0]   WOZ_TRACK2_FLUX_TOTAL_TICKS,
+    input           WOZ_TRACK2_WP,
+    output [7:0]    WOZ_TRACK2_BIT_DATA_IN,
+    output          WOZ_TRACK2_BIT_WE,
+    output [15:0]   WOZ_TRACK2_BIT_WR_ADDR,
+
+    // Motor status for clock slowdown & dirty track flush
     output          FLOPPY_MOTOR_ON,
-    // IWM drive-enable (/ENBL) state: motor commanded on, or the mode-bit-2
-    // motor-off holdover still running. This is what the FPI's slot-6 motor-on
-    // detect follows for the 1 MHz slowdown (see clock_divider disk_motor_hold).
+    output          FLOPPY525_2_MOTOR_ON,
     output          IWM_ENBL,
-
-    // 3.5" drive motor status (for dirty track flush in woz_floppy_controller)
     output          FLOPPY35_MOTOR_ON,
+    output          FLOPPY35_2_MOTOR_ON,
 
-    // 3.5" drive 1 software eject request
-    output          DRIVE35_EJECT_REQ
+    // 3.5" software eject requests
+    output          DRIVE35_EJECT_REQ,
+    output          DRIVE35_2_EJECT_REQ
 );
 
     //=========================================================================
@@ -187,16 +219,6 @@ module iwm_woz (
     wire immediate_q7 = (cpu_access_edge && access_q7) ? bus_addr[0] : q7;
 
     //=========================================================================
-    // Mode Register Write Detection (ROM3 verify loop at FF:4720)
-    //=========================================================================
-    // Detect mode register writes using raw bus signals. The ROM writes the mode value to
-    // $C0EF (Q7=1, odd) while Q6 is already set, then reads back via $C0EE.
-    wire write_mode_q6 = (A[3:1] == 3'b110) ? A[0] : q6;
-    wire write_mode_q7 = (A[3:1] == 3'b111) ? A[0] : q7;
-    wire is_mode_write_access = cpu_access_edge && cpu_wr && !iwm_active &&
-                                (A[3:0] == 4'hF) && write_mode_q6 && write_mode_q7;
-
-    //=========================================================================
     // IWM Active State (Motor Delay Emulation)
     //=========================================================================
 
@@ -207,17 +229,21 @@ module iwm_woz (
     reg        iwm_active;
     reg [23:0] iwm_delay_cnt;
 
-    // Immediate motor value for status register
-    // MAME behavior: When reading $C0E9 (motor on), the status immediately reflects
-    // motor=1. This is critical for the boot ROM which checks status after motor on.
+    // Immediate motor value for status register and mode/data write decode.
+    // MAME behavior (iwm.cpp): control(offset) updates m_active BEFORE read/write
+    // register selection, so accessing $C0E9 immediately sees motor=1, and accessing
+    // $C0E8 with mode[2]=1 immediately sees motor=0.
     wire access_motor = (bus_addr[3:1] == 3'b100);  // $C0E8/$C0E9
+    wire immediate_iwm_active = (cpu_access_edge && access_motor)
+                              ? (bus_addr[0] ? 1'b1 : (mode_reg[2] ? 1'b0 : iwm_active))
+                              : iwm_active;
 
-    // Immediate mode value for status register
-    // MAME behavior: When writing mode register via $C0EF (Q6=1, Q7=1, IWM inactive, odd address),
-    // the status register immediately reflects the new mode value. This is critical because
-    // the ROM writes mode then immediately reads status, expecting to see the new mode bits.
-    // The mode write condition is: cpu_wr && !m_active && immediate_q7 && immediate_q6 && A[0]
-    wire mode_write_active = bus_wr && !iwm_active && immediate_q7 && immediate_q6 && bus_addr[0];
+    // Immediate mode value for status register and mode register write detection.
+    // On real IWM silicon (and MAME iwm.cpp), writing ANY odd offset ($C0E1..$C0EF)
+    // while Q7=1, Q6=1 (after soft-switch touch update) and IWM inactive (!m_active)
+    // writes the 5-bit mode register.
+    wire mode_write_active = bus_wr && !immediate_iwm_active && immediate_q7 && immediate_q6 && bus_addr[0];
+    wire is_mode_write_access = mode_write_active;
     wire [7:0] immediate_mode = mode_write_active ? {3'b000, bus_din[4:0]} : mode_reg;
 
 `ifdef DEBUG_VERBOSE
@@ -291,17 +317,6 @@ module iwm_woz (
             iwm_active <= 1'b0;
             iwm_delay_cnt <= 24'd0;
         end else begin
-            // Robust mode register capture:
-            // The IIgs ROM expects a write to $C0EF (odd, Q7=1) while the IWM is idle to latch the
-            // mode bits, then immediately reads back via $C0EE. Capture the mode write when the
-            // sampled bus indicates a write to offset $F. Repeated captures are harmless.
-            if (cpu_access_edge && bus_wr && !iwm_active && (bus_addr == 4'hF)) begin
-                mode_reg <= {3'b000, bus_din[4:0]};
-`ifdef DEBUG_VERBOSE
-                $display("IWM_WOZ: MODE_REG <= %02h (robust wr, D_IN=%02h A=%01h)", {3'b000, bus_din[4:0]}, bus_din, bus_addr);
-`endif
-            end
-
             // Process soft switch updates once per IWM bus cycle (PH2 pulse).
             if (cpu_access_edge) begin
                 // IWM soft switches are "touch" switches: any access (read or write) updates state.
@@ -338,13 +353,13 @@ module iwm_woz (
 `endif
             end
 
-            // Mode register write: see `is_mode_write_access` above.
+            // Mode register write: any odd offset ($C0E1..$C0EF) with Q7=1, Q6=1, !immediate_iwm_active.
             if (is_mode_write_access) begin
                 mode_reg <= {3'b000, D_IN[4:0]};
 `ifndef SYNTHESIS
                 // Always log mode writes: smartport_mode_sense (= !mode[3] && mode[1])
                 // suppresses ALL 5.25" flux at the mux — a wrong value here wedges boots.
-                $display("IWM_WOZ: MODE_REG <= %02h (D_IN=%02h q6=%0d q7=%0d)", {3'b000, D_IN[4:0]}, D_IN, write_mode_q6, write_mode_q7);
+                $display("IWM_WOZ: MODE_REG <= %02h (D_IN=%02h q6=%0d q7=%0d A=%04h)", {3'b000, D_IN[4:0]}, D_IN, immediate_q6, immediate_q7, A);
 `endif
             end
 
@@ -391,14 +406,10 @@ module iwm_woz (
     reg        motor_spinning;
     reg [23:0] motor_counter;
     reg        motor_spinup_done;
-    // Spinup time: On real hardware, the motor takes ~300ms to reach full speed,
-    // but the Disk II controller starts reading data before full speed. In our
-    // simulation, flux_drive produces correct-rate data regardless of motor speed,
-    // so we only need a minimal delay to filter out accidental glitches. Using a
-    // short spinup time ensures the motor is spinning during brief SmartPort probe
-    // periods (when booting from HDD with a 5.25" floppy present). The 1-second
-    // spindown (SPINDOWN_TIME) provides realistic inertia between operations.
-    localparam SPINUP_TIME  = 24'd1000;      // ~71µs at 14MHz (minimal for probe periods)
+    reg        motor_spinning_2;
+    reg [23:0] motor_counter_2;
+    reg        motor_spinup_done_2;
+    localparam SPINUP_TIME   = 24'd1000;      // ~71µs at 14MHz (minimal for probe periods)
     localparam SPINDOWN_TIME = 24'd14000000;  // ~1 second at 14MHz
 
     always @(posedge CLK_14M or posedge RESET) begin
@@ -406,37 +417,52 @@ module iwm_woz (
             motor_spinning <= 1'b0;
             motor_counter <= 24'd0;
             motor_spinup_done <= 1'b0;
+            motor_spinning_2 <= 1'b0;
+            motor_counter_2 <= 24'd0;
+            motor_spinup_done_2 <= 1'b0;
         end else begin
-            if (drive_on) begin
-                // Motor ON ($C0E9): The motor control pin on the 19-pin disk
-                // connector always reflects drive_on, regardless of DISK35.
-                // On real hardware, the 5.25" drive motor spins whenever $C0E9
-                // is active, even when DISK35=1 (3.5" bus selected). DISK35 only
-                // controls which bus the IWM reads from, not which motor spins.
+            // 5.25" Drive 1 (/ENBL1: drive_on && !drive_sel)
+            if (drive_on && !drive_sel) begin
                 if (!motor_spinup_done) begin
                     if (motor_counter >= SPINUP_TIME) begin
                         motor_spinning <= 1'b1;
                         motor_spinup_done <= 1'b1;
                         motor_counter <= SPINDOWN_TIME;
-`ifdef DEBUG_VERBOSE
-                        $display("IWM_WOZ: Motor spinup complete, motor_spinning=1");
-`endif
                     end else begin
                         motor_counter <= motor_counter + 1'd1;
                     end
                 end else begin
-                    // Already spun up, keep counter at spindown time
                     motor_spinning <= 1'b1;
                     motor_counter <= SPINDOWN_TIME;
                 end
             end else begin
-                // Motor off - spindown with physical inertia (~1 second)
                 motor_spinup_done <= 1'b0;
-                if (motor_counter > 0) begin
+                if (motor_counter > 0)
                     motor_counter <= motor_counter - 1'd1;
-                end else begin
+                else
                     motor_spinning <= 1'b0;
+            end
+
+            // 5.25" Drive 2 (/ENBL2: drive_on && drive_sel)
+            if (drive_on && drive_sel) begin
+                if (!motor_spinup_done_2) begin
+                    if (motor_counter_2 >= SPINUP_TIME) begin
+                        motor_spinning_2 <= 1'b1;
+                        motor_spinup_done_2 <= 1'b1;
+                        motor_counter_2 <= SPINDOWN_TIME;
+                    end else begin
+                        motor_counter_2 <= motor_counter_2 + 1'd1;
+                    end
+                end else begin
+                    motor_spinning_2 <= 1'b1;
+                    motor_counter_2 <= SPINDOWN_TIME;
                 end
+            end else begin
+                motor_spinup_done_2 <= 1'b0;
+                if (motor_counter_2 > 0)
+                    motor_counter_2 <= motor_counter_2 - 1'd1;
+                else
+                    motor_spinning_2 <= 1'b0;
             end
         end
     end
@@ -541,8 +567,8 @@ module iwm_woz (
         .FLUX_DATA_SIZE(WOZ_TRACK3_FLUX_SIZE),
         .FLUX_TOTAL_TICKS(WOZ_TRACK3_FLUX_TOTAL_TICKS),
         .WRITE_BIT(flux_write_bit),
-        .WRITE_STROBE(disk_write_strobe),
-        .WRITE_MODE(disk_write_mode),
+        .WRITE_STROBE(disk_write_strobe && flux_is_35_inch && !drive_sel),
+        .WRITE_MODE(disk_write_mode && flux_is_35_inch && !drive_sel),
         .WRITE_BYTE_OUT(drive35_write_byte),
         .WRITE_WE_OUT(drive35_write_we),
         .WRITE_ADDR_OUT(drive35_write_addr),
@@ -578,13 +604,16 @@ module iwm_woz (
     wire force_q7_data_read;
     reg stable_side_reg;
 
-    // Detect IWM data register reads: CPU accessing $C0EC (offset 0xC, Q6←0) while Q7=0
-    // CRITICAL: Use flux_is_35_inch (based on which motor is spinning) instead of
-    // is_35_inch (software register). The ROM temporarily clears DISK35 ($C031[6])
-    // during SmartPort dispatch, which zeroes is_35_inch even while the 3.5" drive
-    // is still spinning and being read. Using the motor-based detection ensures
-    // stable_side keeps updating when the firmware switches sides via HDSEL.
-    wire iwm_data_reg_read = cpu_access_edge && (bus_addr == 4'hC) && !q7 && flux_is_35_inch;
+    // Detect IWM data register reads ($C0EC while Q7=0) AND active 3.5" disk data writes
+    // ($C0E1..$C0EF odd write while Q7=1, Q6=1, active, and not in SmartPort mode).
+    // During track-format passes (e.g. formatting Side 0 then Side 1 of the same cylinder
+    // without reading Side 1 first), Q7 stays 1 throughout the write stream so $C0EC data
+    // reads never occur; capturing diskreg_sel on write-data writes ensures Side 1 formats
+    // and writes route to Side 1 BRAM instead of clobbering Side 0.
+    wire iwm_data_reg_read  = cpu_access_edge && (bus_addr == 4'hC) && !q7 && flux_is_35_inch;
+    wire iwm_data_reg_write = cpu_access_edge && bus_wr && bus_addr[0] && immediate_q7 && immediate_q6 &&
+                              immediate_iwm_active && !((!immediate_mode[3]) && immediate_mode[1]) && flux_is_35_inch;
+    wire iwm_side_latch_en  = iwm_data_reg_read || iwm_data_reg_write;
 
     always @(posedge CLK_14M or posedge RESET) begin
         if (RESET) begin
@@ -592,13 +621,12 @@ module iwm_woz (
         end else if (!DISK_READY[2]) begin
             stable_side_reg <= 1'b0;
         end else begin
-            // Capture HDSEL only when the CPU reads the IWM data register.
-            // This precisely targets the moment the ROM expects data from
-            // the selected side, filtering all command-sequence HDSEL toggles.
-            if (iwm_data_reg_read && (stable_side_reg != diskreg_sel)) begin
+            // Capture HDSEL when the CPU reads or writes the 3.5" IWM data stream,
+            // filtering all command-sequence HDSEL toggles.
+            if (iwm_side_latch_en && !drive_sel && (stable_side_reg != diskreg_sel)) begin
                 stable_side_reg <= diskreg_sel;
 `ifdef DEBUG_VERBOSE
-                $display("IWM_WOZ: HEAD_SELECT update (data-read gated) old=%0d new=%0d bitpos=%0d",
+                $display("IWM_WOZ: HEAD_SELECT update (data-rw gated) old=%0d new=%0d bitpos=%0d",
                          stable_side_reg, diskreg_sel, drive35_bit_position);
 `endif
             end
@@ -636,21 +664,32 @@ module iwm_woz (
 `endif
 
     //=========================================================================
-    // 3.5" Drive 2 - Empty (No Disk)
+    // 3.5" Drive 2 - Full WOZ/Flux Drive (External Sony 3.5")
     //=========================================================================
-    // Matches MAME behavior: Drive exists and responds to commands, but has no disk.
 
     wire        flux_transition_35_2;
     wire        drive35_2_wp;
     wire        drive35_2_sense;
     wire        drive35_2_motor_spinning;
     wire        drive35_2_ready;
+    wire [6:0]  drive35_2_track;
+    wire [16:0] drive35_2_bit_position;
+    wire [5:0]  drive35_2_bit_timer;
+    wire [15:0] drive35_2_bram_addr;
     wire        drive35_2_disk_switched;
     wire        drive35_2_step_busy;
     wire        drive35_2_step_dir;
     wire        drive35_2_motor_on_sense;
     wire        drive35_2_at_track0;
     wire        drive35_2_tach_n;
+    wire [7:0]  drive35_2_write_byte;
+    wire        drive35_2_write_we;
+    wire [15:0] drive35_2_write_addr;
+    wire        drive35_2_eject_req;
+
+    wire        drive35_2_motor_on     = drive_on && is_35_inch && drive35_2_present;
+    wire        drive35_2_active       = drive35_2_motor_spinning && DISK_READY[3];
+    wire        drive35_2_track_loaded = WOZ_TRACK4_DATA_VALID;
 
     flux_drive drive35_2 (
         .HEAD_QTRACK(),
@@ -662,14 +701,14 @@ module iwm_woz (
         .IMMEDIATE_PHASES(immediate_phases),
         .LATCHED_SENSE_REG(immediate_latched_sense_reg),
         .IWM_MODE(immediate_mode[4:0]),
-        .MOTOR_ON(1'b0),                // No disk inertia tracking for empty drive
-        .SW_MOTOR_ON(drive_on),         // Immediate motor state for command processing
+        .MOTOR_ON(drive35_2_motor_on),
+        .SW_MOTOR_ON(drive_on),
         .DISKREG_SEL(diskreg_sel),
         .SEL35(is_35_inch),
         .DRIVE_SELECT(drive_sel),
-        .DRIVE_SLOT(1'b1),              // This drive is slot 1 (external drive, typically empty)
-        .DISK_MOUNTED(1'b0),            // No disk
-        .DISK_WP(1'b1),                 // Write protected if no disk
+        .DRIVE_SLOT(1'b1),
+        .DISK_MOUNTED(DISK_READY[3]),
+        .DISK_WP(WOZ_TRACK4_WP || !DISK_READY[3]),
         .DOUBLE_SIDED(1'b1),
         .FLUX_TRANSITION(flux_transition_35_2),
         .WRITE_PROTECT(drive35_2_wp),
@@ -682,25 +721,25 @@ module iwm_woz (
         .TACH_N_OUT(drive35_2_tach_n),
         .MOTOR_SPINNING(drive35_2_motor_spinning),
         .DRIVE_READY(drive35_2_ready),
-        .TRACK(),
-        .EJECT_REQ(),
-        .BIT_POSITION(),
-        .BIT_TIMER_OUT(),               // Unconnected for empty drive
-        .TRACK_BIT_COUNT(32'd0),
-        .TRACK_LOADED(1'b0),
-        .TRACK_LOAD_COMPLETE(1'b0),
-        .BRAM_ADDR(),
-        .BRAM_DATA(8'h00),
+        .TRACK(drive35_2_track),
+        .EJECT_REQ(drive35_2_eject_req),
+        .BIT_POSITION(drive35_2_bit_position),
+        .BIT_TIMER_OUT(drive35_2_bit_timer),
+        .TRACK_BIT_COUNT(WOZ_TRACK4_BIT_COUNT),
+        .TRACK_LOADED(drive35_2_track_loaded),
+        .TRACK_LOAD_COMPLETE(WOZ_TRACK4_LOAD_COMPLETE),
+        .BRAM_ADDR(drive35_2_bram_addr),
+        .BRAM_DATA(WOZ_TRACK4_BIT_DATA),
         .OPTIMAL_BIT_TIMING(8'd0),
-        .IS_FLUX_TRACK(1'b0),
-        .FLUX_DATA_SIZE(32'd0),
-        .FLUX_TOTAL_TICKS(32'd0),
-        .WRITE_BIT(1'b0),
-        .WRITE_STROBE(1'b0),
-        .WRITE_MODE(1'b0),
-        .WRITE_BYTE_OUT(),
-        .WRITE_WE_OUT(),
-        .WRITE_ADDR_OUT(),
+        .IS_FLUX_TRACK(WOZ_TRACK4_IS_FLUX),
+        .FLUX_DATA_SIZE(WOZ_TRACK4_FLUX_SIZE),
+        .FLUX_TOTAL_TICKS(WOZ_TRACK4_FLUX_TOTAL_TICKS),
+        .WRITE_BIT(flux_write_bit),
+        .WRITE_STROBE(disk_write_strobe && flux_is_35_inch && drive_sel),
+        .WRITE_MODE(disk_write_mode && flux_is_35_inch && drive_sel),
+        .WRITE_BYTE_OUT(drive35_2_write_byte),
+        .WRITE_WE_OUT(drive35_2_write_we),
+        .WRITE_ADDR_OUT(drive35_2_write_addr),
         .SD_TRACK_REQ(),
         .SD_TRACK_STROBE(),
         .SD_TRACK_ACK(1'b0),
@@ -709,6 +748,22 @@ module iwm_woz (
         .CHUNK_LOADED(2'b00),
         .CHUNK_LOADING(1'b0)
     );
+
+    reg stable_side2_reg;
+    always @(posedge CLK_14M or posedge RESET) begin
+        if (RESET)
+            stable_side2_reg <= 1'b0;
+        else if (!DISK_READY[3])
+            stable_side2_reg <= 1'b0;
+        else if (iwm_side_latch_en && drive_sel && (stable_side2_reg != diskreg_sel))
+            stable_side2_reg <= diskreg_sel;
+    end
+    assign WOZ_TRACK4_STABLE_SIDE = stable_side2_reg;
+    assign WOZ_TRACK4             = {drive35_2_track, stable_side2_reg};
+    assign WOZ_TRACK4_BIT_ADDR    = drive35_2_bram_addr;
+    assign WOZ_TRACK4_BIT_DATA_IN = drive35_2_write_byte;
+    assign WOZ_TRACK4_BIT_WE      = drive35_2_write_we;
+    assign WOZ_TRACK4_BIT_WR_ADDR = drive35_2_write_addr;
 
     //=========================================================================
     // 5.25" Drive - Flux-Based
@@ -751,7 +806,7 @@ module iwm_woz (
     // just retries -- like a real head over a still-settling disk.
     // A/B EXPERIMENT (2026-07-10): playback gate DISABLED — HW went 0/5 with it
     // (sim passes either way). Re-enable by ANDing WOZ_TRACK1_DATA_VALID.
-    wire drive525_track_loaded = DISK_READY[0];
+    wire drive525_track_loaded = DISK_READY[0] && WOZ_TRACK1_DATA_VALID;
 
     flux_drive drive525 (
         .IS_35_INCH(1'b0),
@@ -765,9 +820,9 @@ module iwm_woz (
         .MOTOR_ON(motor_spinning && DISK_READY[0]),
         .SW_MOTOR_ON(drive_on),         // Immediate motor state for direction gating
         .DISKREG_SEL(1'b0),
-        .SEL35(1'b0),
+        .SEL35(is_35_inch),
         .DRIVE_SELECT(drive_sel),       // Pass drive selection
-        .DRIVE_SLOT(1'b0),              // 5.25" doesn't use per-slot direction (IS_35_INCH=0)
+        .DRIVE_SLOT(1'b0),              // 5.25" Drive 1 (slot 0)
         .DISK_MOUNTED(DISK_READY[0]),
         .DISK_WP(WOZ_TRACK1_WP || !DISK_READY[0]),  // From WOZ INFO byte 2; also WP when empty
         .DOUBLE_SIDED(1'b0),
@@ -797,8 +852,8 @@ module iwm_woz (
         .FLUX_DATA_SIZE(WOZ_TRACK1_FLUX_SIZE),
         .FLUX_TOTAL_TICKS(WOZ_TRACK1_FLUX_TOTAL_TICKS),
         .WRITE_BIT(flux_write_bit),
-        .WRITE_STROBE(disk_write_strobe),
-        .WRITE_MODE(disk_write_mode),
+        .WRITE_STROBE(disk_write_strobe && !flux_is_35_inch && !drive_sel),
+        .WRITE_MODE(disk_write_mode && !flux_is_35_inch && !drive_sel),
         .WRITE_BYTE_OUT(drive525_write_byte),
         .WRITE_WE_OUT(drive525_write_we),
         .WRITE_ADDR_OUT(drive525_write_addr),
@@ -810,6 +865,91 @@ module iwm_woz (
         .CHUNK_LOADED(2'b00),
         .CHUNK_LOADING(1'b0)
     );
+
+    //=========================================================================
+    // 5.25" Drive 2 - Flux-Based
+    //=========================================================================
+    wire        flux_transition_525_2;
+    wire        drive525_2_wp;
+    wire        drive525_2_sense;
+    wire        drive525_2_motor_spinning;
+    wire        drive525_2_ready;
+    wire [6:0]  drive525_2_track_7bit;
+    wire [5:0]  drive525_2_track = drive525_2_track_7bit[5:0];
+    wire [8:0]  drive525_2_qtrack;
+    wire [16:0] drive525_2_bit_position;
+    wire [5:0]  drive525_2_bit_timer;
+    wire [15:0] drive525_2_bram_addr;
+    wire [7:0]  drive525_2_write_byte;
+    wire        drive525_2_write_we;
+    wire [15:0] drive525_2_write_addr;
+    wire        drive525_2_active       = motor_spinning_2 && !is_35_inch && DISK_READY[1];
+    wire        drive525_2_track_loaded = DISK_READY[1] && WOZ_TRACK2_DATA_VALID;
+
+    flux_drive drive525_2 (
+        .IS_35_INCH(1'b0),
+        .DRIVE_ID(2'd3),
+        .CLK_14M(CLK_14M),
+        .RESET(RESET),
+        .PHASES(motor_phase),
+        .IMMEDIATE_PHASES(immediate_phases),
+        .LATCHED_SENSE_REG(immediate_latched_sense_reg),
+        .IWM_MODE(immediate_mode[4:0]),
+        .MOTOR_ON(motor_spinning_2 && DISK_READY[1]),
+        .SW_MOTOR_ON(drive_on),
+        .DISKREG_SEL(1'b0),
+        .SEL35(is_35_inch),
+        .DRIVE_SELECT(drive_sel),
+        .DRIVE_SLOT(1'b1),
+        .DISK_MOUNTED(DISK_READY[1]),
+        .DISK_WP(WOZ_TRACK2_WP || !DISK_READY[1]),
+        .DOUBLE_SIDED(1'b0),
+        .FLUX_TRANSITION(flux_transition_525_2),
+        .WRITE_PROTECT(drive525_2_wp),
+        .SENSE(drive525_2_sense),
+        .DISK_SWITCHED_OUT(),
+        .STEP_BUSY_OUT(),
+        .STEP_DIR_OUT(),
+        .MOTOR_ON_SENSE_OUT(),
+        .AT_TRACK0_OUT(),
+        .TACH_N_OUT(),
+        .MOTOR_SPINNING(drive525_2_motor_spinning),
+        .DRIVE_READY(drive525_2_ready),
+        .TRACK(drive525_2_track_7bit),
+        .HEAD_QTRACK(drive525_2_qtrack),
+        .EJECT_REQ(),
+        .BIT_POSITION(drive525_2_bit_position),
+        .BIT_TIMER_OUT(drive525_2_bit_timer),
+        .TRACK_BIT_COUNT(WOZ_TRACK2_BIT_COUNT),
+        .TRACK_LOADED(drive525_2_track_loaded),
+        .TRACK_LOAD_COMPLETE(WOZ_TRACK2_LOAD_COMPLETE),
+        .BRAM_ADDR(drive525_2_bram_addr),
+        .BRAM_DATA(WOZ_TRACK2_BIT_DATA),
+        .OPTIMAL_BIT_TIMING(WOZ_525_2_BIT_TIMING),
+        .IS_FLUX_TRACK(WOZ_TRACK2_IS_FLUX),
+        .FLUX_DATA_SIZE(WOZ_TRACK2_FLUX_SIZE),
+        .FLUX_TOTAL_TICKS(WOZ_TRACK2_FLUX_TOTAL_TICKS),
+        .WRITE_BIT(flux_write_bit),
+        .WRITE_STROBE(disk_write_strobe && !flux_is_35_inch && drive_sel),
+        .WRITE_MODE(disk_write_mode && !flux_is_35_inch && drive_sel),
+        .WRITE_BYTE_OUT(drive525_2_write_byte),
+        .WRITE_WE_OUT(drive525_2_write_we),
+        .WRITE_ADDR_OUT(drive525_2_write_addr),
+        .SD_TRACK_REQ(),
+        .SD_TRACK_STROBE(),
+        .SD_TRACK_ACK(1'b0),
+        .CHUNK_RELOAD_REQ(),
+        .CHUNK_NEEDED(),
+        .CHUNK_LOADED(2'b00),
+        .CHUNK_LOADING(1'b0)
+    );
+
+    assign WOZ_TRACK2             = drive525_2_track;
+    assign WOZ_TRACK2_QTRACK      = drive525_2_qtrack;
+    assign WOZ_TRACK2_BIT_ADDR    = drive525_2_bram_addr;
+    assign WOZ_TRACK2_BIT_DATA_IN = drive525_2_write_byte;
+    assign WOZ_TRACK2_BIT_WE      = drive525_2_write_we;
+    assign WOZ_TRACK2_BIT_WR_ADDR = drive525_2_write_addr;
 
     assign WOZ_TRACK1 = drive525_track;
     assign WOZ_TRACK1_QTRACK = drive525_qtrack;
@@ -835,7 +975,7 @@ module iwm_woz (
     // transitions so the SmartPort protocol sees an idle bus (no floppy data interference).
     // On real hardware, the SmartPort bus and 5.25" floppy are on separate physical connectors.
     wire flux_transition = (flux_is_35_inch) ? ((drive_sel == 0) ? flux_transition_35 : flux_transition_35_2) :
-                                              ((drive_sel == 0) ? flux_transition_525 : 1'b0);
+                                              ((drive_sel == 0) ? flux_transition_525 : flux_transition_525_2);
 
     // Track which drive type's flux we're actually using (for window timing).
     // CRITICAL: Window timing must match the active 3.5" cleanup window, not just
@@ -875,23 +1015,16 @@ module iwm_woz (
     wire flux_is_35_inch = drive35_motor_spinning ? 1'b1 :
                           drive35_2_motor_spinning ? 1'b1 :
                           hold_drive35_type ? 1'b1 :
-                          drive525_motor_spinning ? 1'b0 :
+                          (drive525_motor_spinning || drive525_2_motor_spinning) ? 1'b0 :
                           is_35_inch;  // Fallback only after the 3.5" cleanup window expires
 
-    wire selected_drive35_active = drive_sel ? 1'b0 : drive35_active;
+    wire selected_drive35_active = drive_sel ? drive35_2_active : drive35_active;
     wire selected_drive35_spinning = drive_sel ? drive35_2_motor_spinning : drive35_motor_spinning;
-    // The 3.5" byte decoder must not treat the drive as "ready" until the currently
-    // selected side/track is actually resident in the WOZ track buffer. After a seek or
-    // side switch, the physical Sony spindle is still spinning, but BRAM may still hold
-    // the previous side while the controller saves/loads the new track. If we expose that
-    // window as ready, the ROM can enter read/write mode and either poll forever on 0x00
-    // or start formatting while TRACK_LOADED=0, dropping the first sector bytes.
-    wire selected_drive35_track_valid = drive_sel ? 1'b0 : WOZ_TRACK3_DATA_VALID;
-    wire selected_drive35_ready = drive_sel ? (drive35_2_ready && DISK_READY[3])
-                                            : (drive35_ready && DISK_READY[2] &&
-                                               selected_drive35_track_valid);
+    wire selected_drive35_track_valid = drive_sel ? WOZ_TRACK4_DATA_VALID : WOZ_TRACK3_DATA_VALID;
+    wire selected_drive35_ready = drive_sel ? (drive35_2_ready && DISK_READY[3] && selected_drive35_track_valid)
+                                            : (drive35_ready && DISK_READY[2] && selected_drive35_track_valid);
 `ifdef DEBUG_VERBOSE
-    wire drive_active = flux_is_35_inch ? selected_drive35_active : drive525_active;
+    wire drive_active = flux_is_35_inch ? selected_drive35_active : (drive_sel ? drive525_2_active : drive525_active);
 `endif
 
     // Write signals from iwm_flux
@@ -921,7 +1054,8 @@ module iwm_woz (
     // byte boundaries. The state machine doesn't need to reset on side changes - the flux
     // data will change naturally and the IWM will resync via self-sync patterns.
     wire iwm_disk_ready = flux_is_35_inch ? selected_drive35_ready
-                                          : (drive_sel ? 1'b0 : (drive525_ready && DISK_READY[0]));
+                                          : (drive_sel ? (drive525_2_ready && DISK_READY[1])
+                                                       : (drive525_ready   && DISK_READY[0]));
 
     //=========================================================================
     // Sense Mux - Select active drive's status sense
@@ -999,7 +1133,7 @@ module iwm_woz (
             4'h5, 4'h7, 4'hD, 4'hF:
                   drive35_computed_sense = smartport_mode_sense;  // DD GCR drive present
             4'h6: drive35_computed_sense = smartport_mode_sense || (DISK_READY[2] && !WOZ_TRACK3_WP);
-            4'h8: drive35_computed_sense = smartport_mode_sense || !is_35_inch || !iwm_active ||
+            4'h8: drive35_computed_sense = smartport_mode_sense || !is_35_inch || !immediate_iwm_active ||
                                           !drive35_motor_on_sense;
             4'hA: drive35_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_at_track0;
             4'hB: drive35_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_ready;
@@ -1015,11 +1149,12 @@ module iwm_woz (
         case (sense_status_reg)
             4'h0: drive35_2_computed_sense = smartport_mode_sense ? 1'b1 : drive35_2_step_dir;
             4'h1: drive35_2_computed_sense = smartport_mode_sense ? 1'b1 : drive35_2_step_dir;
-            4'h2: drive35_2_computed_sense = 1'b1;                 // No disk mounted
+            4'h2: drive35_2_computed_sense = ~DISK_READY[3];         // ~DISK_MOUNTED
             4'h4: drive35_2_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_2_step_busy;
-            4'h5, 4'h6, 4'h7, 4'hD, 4'hF:
-                  drive35_2_computed_sense = smartport_mode_sense; // DD GCR drive with no writable media
-            4'h8: drive35_2_computed_sense = smartport_mode_sense || !is_35_inch || !iwm_active ||
+            4'h5, 4'h7, 4'hD, 4'hF:
+                  drive35_2_computed_sense = smartport_mode_sense;   // DD GCR drive present
+            4'h6: drive35_2_computed_sense = smartport_mode_sense || (DISK_READY[3] && !WOZ_TRACK4_WP);
+            4'h8: drive35_2_computed_sense = smartport_mode_sense || !is_35_inch || !immediate_iwm_active ||
                                             !drive35_2_motor_on_sense;
             4'hA: drive35_2_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_2_at_track0;
             4'hB: drive35_2_computed_sense = smartport_mode_sense ? 1'b1 : ~drive35_2_ready;
@@ -1065,7 +1200,8 @@ module iwm_woz (
     wire drive_sense = (sense_is_35_inch) ? ((drive_sel == 0) ? (drive35_present ? drive35_computed_sense : 1'b1) :
                                                              (drive35_2_present ? drive35_2_computed_sense : 1'b1)) :
                                            (smartport_mode_sense ? 1'b1 :
-                                                                   ((drive_sel == 0) ? drive525_sense : 1'b1));
+                                                                   ((drive_sel == 0) ? drive525_sense
+                                                                                     : (DISK_READY[1] ? drive525_2_sense : 1'b1)));
 
 
     // Sense output: use COMBINATIONAL drive_sense for IWM status reads.
@@ -1106,7 +1242,7 @@ module iwm_woz (
     wire current_sense_final = sense_phase_updating ? drive_sense : drive_sense_reg;
 
     wire current_motor_spinning = flux_is_35_inch ? selected_drive35_spinning
-                                                  : (drive_sel ? 1'b0 : drive525_motor_spinning);
+                                                  : (drive_sel ? drive525_2_motor_spinning : drive525_motor_spinning);
 
     //=========================================================================
     // SmartPort Device State Machine
@@ -1148,11 +1284,13 @@ module iwm_woz (
     // Muxed bit position for debug logging and flux decoder
     // Use flux_is_35_inch (based on which motor is spinning) instead of is_35_inch (register)
     // to ensure correct drive's position is used even when ROM temporarily accesses other slot
-    wire [16:0] current_bit_position = flux_is_35_inch ? drive35_bit_position : drive525_bit_position;
+    wire [16:0] current_bit_position = flux_is_35_inch
+        ? (drive_sel ? drive35_2_bit_position : drive35_bit_position)
+        : (drive_sel ? drive525_2_bit_position : drive525_bit_position);
 
-    // Muxed bit timer for IWM window synchronization
-    // This allows iwm_flux to sync its window timing to flux_drive's bit-cell phase
-    wire [5:0]  current_bit_timer = flux_is_35_inch ? drive35_bit_timer : drive525_bit_timer;
+    wire [5:0]  current_bit_timer = flux_is_35_inch
+        ? (drive_sel ? drive35_2_bit_timer : drive35_bit_timer)
+        : (drive_sel ? drive525_2_bit_timer : drive525_bit_timer);
 
     // Disk II / IWM compatibility behavior:
     // The IIgs ROM writes the mode register via $C0EF (which sets Q7=1) and can then
@@ -1168,8 +1306,8 @@ module iwm_woz (
                                                  : (drive_sel ? DISK_READY[1] : DISK_READY[0]);
     // Only force data reads when the selected track/side is actually valid for the active
     // drive. A stale nonzero BIT_COUNT from the previous side is not sufficient here.
-    wire selected_track_cached = flux_is_35_inch ? (drive_sel ? 1'b0 : WOZ_TRACK3_DATA_VALID)
-                                                 : (drive_sel ? 1'b0 : (WOZ_TRACK1_BIT_COUNT > 0));
+    wire selected_track_cached = flux_is_35_inch ? (drive_sel ? WOZ_TRACK4_DATA_VALID : WOZ_TRACK3_DATA_VALID)
+                                                 : (drive_sel ? WOZ_TRACK2_DATA_VALID : WOZ_TRACK1_DATA_VALID);
     // Only force $C0EC to be treated as a data read when the selected drive is the
     // current floppy target and the ROM is in AppleDisk mode.
     //
@@ -1191,7 +1329,7 @@ module iwm_woz (
     // turns it into a data register read ($00, bit 7=0), causing an infinite loop.
     wire selected_disk_spinning = flux_is_35_inch ? (drive_sel ? drive35_2_motor_spinning
                                                                : drive35_motor_spinning)
-                                                  : (drive_sel ? 1'b0
+                                                  : (drive_sel ? drive525_2_motor_spinning
                                                                : drive525_motor_spinning);
     wire smartport_mode = (!immediate_mode[3]) && immediate_mode[1];
     assign force_q7_data_read = bus_rd && (bus_addr == 4'hC) &&
@@ -1236,12 +1374,12 @@ module iwm_woz (
         // polls this bit after touching `DeSelect` ($C0E8) and expects it to drop
         // immediately when mode bit2 is set (ROM uses mode=0x0F).
         // MAME-style active/delay behavior (not just raw motor soft switch).
-        .MOTOR_ACTIVE(iwm_active),
+        .MOTOR_ACTIVE(immediate_iwm_active),
         .MOTOR_SPINNING(current_motor_spinning),  // Physical spinning for the selected active drive
         .DISK_READY(iwm_disk_ready),
         .DISK_MOUNTED(disk_mounted),
         .IS_35_INCH(flux_is_35_inch),
-        .OPTIMAL_BIT_TIMING(WOZ_525_BIT_TIMING),
+        .OPTIMAL_BIT_TIMING(drive_sel ? WOZ_525_2_BIT_TIMING : WOZ_525_BIT_TIMING),
         .SENSE_BIT(current_sense_final),
         .LATCHED_SENSE_REG(immediate_latched_sense_reg),  // Use immediate for same-cycle visibility
         .DISKREG_SEL(diskreg_sel),
@@ -1271,13 +1409,14 @@ module iwm_woz (
 
     // Only slow down for 5.25" drives (motor_spinning tracks 5.25" state/inertia).
     // 3.5" drives (handled by Sony logic) should NOT slow the system to 1MHz.
-    assign FLOPPY_MOTOR_ON = motor_spinning;
-    assign IWM_ENBL = iwm_active;
+    assign FLOPPY_MOTOR_ON      = motor_spinning;
+    assign FLOPPY525_2_MOTOR_ON = motor_spinning_2;
+    assign IWM_ENBL             = iwm_active;
 
-    // 3.5" drive motor spinning state (from flux_drive Sony motor logic)
-    // Used by woz_floppy_controller to trigger dirty track flush on motor-off
-    assign FLOPPY35_MOTOR_ON = drive35_motor_spinning;
-    assign DRIVE35_EJECT_REQ = drive35_eject_req;
+    assign FLOPPY35_MOTOR_ON    = drive35_motor_spinning;
+    assign FLOPPY35_2_MOTOR_ON  = drive35_2_motor_spinning;
+    assign DRIVE35_EJECT_REQ    = drive35_eject_req;
+    assign DRIVE35_2_EJECT_REQ  = drive35_2_eject_req;
 
 `ifdef DEBUG_VERBOSE
     // Debug: Monitor state changes

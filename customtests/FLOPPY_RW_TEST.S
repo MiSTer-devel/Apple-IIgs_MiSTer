@@ -186,14 +186,15 @@ START
         STA   DEVLST,X
         INC   DEVCNT
         INC   DEVMAX
-:GOT60  JMP   :ITERATE
+:GOT60
 
 :TRY50
-        ; Fallback: inject $50 (slot 5) if not present
+        ; Also ensure $50 (slot 5 3.5" drive 1) is present even if hot-mounted after boot
         LDX   #$00
 :CHK50  CPX   DEVMAX
         BCS   :INJ50
         LDA   DEVLST,X
+        AND   #$F0
         CMP   #$50
         BEQ   :GOT50
         INX
@@ -220,15 +221,22 @@ START
         BCS   PROBEDONE
 
         LDA   DEVLST,X
+        AND   #$F0             ; Mask off ProDOS device-ID low nibble ($5B -> $50, $60 -> $60)
         STA   CUR_UNIT
 
-        ; Test slot 5 ($50) or slot 6 ($60) Disk II units
+        ; Test slot 5 ($50) or slot 6 ($60) floppy units with media inserted
         CMP   #$50             ; Slot 5, drive 1?
         BEQ   :TESTDEV
         CMP   #$60             ; Slot 6, drive 1?
         BEQ   :TESTDEV
         JMP   :SKIPDEV         ; Skip anything else
 :TESTDEV
+        STA   PROBE_UNIT
+        JSR   PROBE_DRIVE      ; Skip empty floppy drive without media
+        BCS   :SKIPDEV
+        LDA   #$00
+        STA   TESTNUM
+        STA   TESTCOL
 
         ; Found a non-boot device - display its unit number and test it
         LDA   CUR_UNIT
@@ -322,7 +330,9 @@ HALT    JMP   HALT
 ; Returns: Carry clear = success, Carry set = error
 ; ============================================================================
 PROBE_DRIVE
-        LDA   PROBE_UNIT
+        LDA   #$02
+        STA   PROBE_TRIES
+:PROBLP LDA   PROBE_UNIT
         STA   P_RD_UNIT
         LDA   #<RDBUF
         STA   P_RD_BUF
@@ -334,12 +344,14 @@ PROBE_DRIVE
         JSR   MLI
         DB    CMD_READ
         DW    P_RD_PARAMS
-        BCS   :PROBFAIL
-        CLC
-        RTS
-:PROBFAIL
+        BCC   :PROBOK
+        DEC   PROBE_TRIES      ; Retry once to clear Sony 3.5" DISK_SWITCHED ($2E) on hot-mount
+        BNE   :PROBLP
         SEC
         RTS
+:PROBOK CLC
+        RTS
+PROBE_TRIES DB $00
 
 ; ============================================================================
 ; RUN_TESTS - Run all read/write tests on CUR_UNIT
