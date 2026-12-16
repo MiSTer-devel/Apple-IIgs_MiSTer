@@ -231,11 +231,14 @@ module iigs
    input [3:0]        DISK_READY,
    input              FLOPPY_WP,
 
-	 output        UART_TXD,
+    output        UART_TXD,
     input         UART_RXD,
     output        UART_RTS,
     input         UART_CTS,
+    output        UART_DTR,
+    input         UART_DSR,
     input         serial_port_printer,
+    input  [7:0]  hps_uart_mode,
 
     // Sim-only: cross-wire SCC channel A<->B (TXD<->RXD) to emulate an
     // external serial loopback cable (for the diagnostic External Serial test).
@@ -2626,12 +2629,28 @@ wire ready_out;
   // In --serial-loopback mode, Channel A and Channel B TXD/RXD and RTS/CTS are cross-wired
   // (external loopback cable) for diagnostic testing.
   // =========================================================================
-  wire scc_txd_a;
-  wire scc_txd_b;
-  wire scc_rts_a;
-  wire scc_rts_b;
+  wire        scc_txd_a, scc_txd_b;
+  wire        scc_rts_a, scc_rts_b;
+  wire        scc_dtr_a, scc_dtr_b;
+  wire [23:0] scc_div_a, scc_div_b;
+  wire [30:0] scc_setup_a, scc_setup_b;
+
   assign UART_TXD = serial_port_printer ? scc_txd_a : scc_txd_b;
   assign UART_RTS = serial_port_printer ? scc_rts_a : scc_rts_b;
+  assign UART_DTR = serial_port_printer ? scc_dtr_a : scc_dtr_b;
+
+  // When MiSTer UART Mode is None (0), keep CTS=0/DCD=1 so unconnected ports
+  // never stall ROM/GS/OS serial drivers.
+  // UART_CTS/UART_DSR come from the HPS UART asynchronously: synchronize them
+  // before they reach the SCC status latches and interrupt logic.
+  reg [1:0] uart_cts_sync = 2'b00;
+  reg [1:0] uart_dsr_sync = 2'b00;
+  always @(posedge CLK_14M) begin
+    uart_cts_sync <= {uart_cts_sync[0], UART_CTS};
+    uart_dsr_sync <= {uart_dsr_sync[0], UART_DSR};
+  end
+  wire raw_cts_n = (hps_uart_mode == 8'd0) ? 1'b0 : uart_cts_sync[1];
+  wire raw_dcd   = (hps_uart_mode == 8'd0) ? 1'b1 : ~uart_dsr_sync[1];
 
   scc_iigs_wrapper scc_inst(
             .clk_14m(CLK_14M),
@@ -2647,16 +2666,24 @@ wire ready_out;
             .irq_n(scc_irq_n),
             // Channel A = Printer port (Slot 1)
             .txd_a(scc_txd_a),
-            .rxd_a(serial_loopback ? scc_txd_b : (serial_port_printer ? UART_RXD : 1'b1)),
+            .rxd_a(serial_loopback ? scc_txd_b : (serial_port_printer ? UART_RXD  : 1'b1)),
             .rts_a(scc_rts_a),
-            .cts_a(serial_loopback ? scc_rts_b : (serial_port_printer ? UART_CTS : 1'b0)),
+            .dtr_a(scc_dtr_a),
+            .cts_a(serial_loopback ? scc_rts_b : (serial_port_printer ? raw_cts_n : 1'b0)),
+            .dcd_a(serial_loopback ? 1'b1      : (serial_port_printer ? raw_dcd   : 1'b1)),
             // Channel B = Modem port (Slot 2)
             .txd_b(scc_txd_b),
             .rxd_b(serial_loopback ? scc_txd_a : (serial_port_printer ? 1'b1 : UART_RXD)),
             .rts_b(scc_rts_b),
-            .cts_b(serial_loopback ? scc_rts_a : (serial_port_printer ? 1'b0 : UART_CTS)),
-            .dsr_a(1'b0)        // DSR asserted (active low on real hardware)
-				);
+            .dtr_b(scc_dtr_b),
+            .cts_b(serial_loopback ? scc_rts_a : (serial_port_printer ? 1'b0 : raw_cts_n)),
+            .dcd_b(serial_loopback ? 1'b1      : (serial_port_printer ? 1'b1 : raw_dcd)),
+            .dsr_a(1'b0),
+            .baud_divid_a(scc_div_a),
+            .baud_divid_b(scc_div_b),
+            .uart_setup_a(scc_setup_a),
+            .uart_setup_b(scc_setup_b)
+  );
 
   // Apple IIe compatibility signals now come from ADB module.
   //

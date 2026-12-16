@@ -144,10 +144,12 @@ wire [15:0] joystick_a0 =  joystick_l_analog_0;
 
 wire UART_RTS;
 wire UART_TXD;
+wire UART_DTR;
 assign uart_txd = UART_TXD;
-// UART inputs: RXD idle (mark=1), CTS asserted (clear to send=0)
+// UART inputs: RXD idle (mark=1), CTS asserted (clear to send=0), DSR asserted (0)
 wire UART_RXD = 1'b1;
 wire UART_CTS = 1'b0;
+wire UART_DSR = 1'b0;
 wire [23:0] addr_bus;
 wire [1:0] rom_bankaddr;
 wire [7:0] fastram_dout;
@@ -455,6 +457,9 @@ iigs  iigs(
         .UART_RXD(UART_RXD),
         .UART_RTS(UART_RTS),
         .UART_CTS(UART_CTS),
+        .UART_DTR(UART_DTR),
+        .UART_DSR(UART_DSR),
+        .hps_uart_mode(8'd0),
 
         .uth_slot(uth_slot),
         .uth_ddr_busy(1'b0),
