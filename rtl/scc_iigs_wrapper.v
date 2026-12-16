@@ -41,8 +41,8 @@ module scc_iigs_wrapper
     input               rxd_b,          // Receive data B
     output              rts_a,          // Request to send A (active low: RX FIFO backpressure)
     output              rts_b,          // Request to send B (active low: RX FIFO backpressure)
-    output              dtr_a,          // Data terminal ready A / HSKo (active low: 0 when WR5[7]=0 via 26LS30)
-    output              dtr_b,          // Data terminal ready B / HSKo (active low: 0 when WR5[7]=0 via 26LS30)
+    output              dtr_a,          // Data terminal ready A / HSKo (active low: ~WR5[7])
+    output              dtr_b,          // Data terminal ready B / HSKo (active low: ~WR5[7])
     input               cts_a,          // Clear to send A / HSKi (active low: 0 = clear)
     input               cts_b,          // Clear to send B / HSKi (active low: 0 = clear)
     input               dcd_a,          // Data carrier detect A / GPi (1 = carrier detected)

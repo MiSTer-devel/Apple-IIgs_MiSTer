@@ -201,18 +201,26 @@ always @(posedge clk) begin
                         end
                         last_rd_ok <= 1'b0;
                     end else if (we) begin
-                        op_wbyte   <= 1'b1;
-                        wb_addr    <= maddr;
-                        wb_data    <= din;
                         line_valid <= 1'b0;
                         last_rd_ok <= 1'b0;
-                        // Socket command registers: tell Main
-                        if (maddr[14:10] == 5'b00001 && maddr[7:0] == 8'h01) begin
+                        if (maddr[14:10] == 5'b00001 && (maddr[7:0] == 8'h01 || maddr[7:0] == 8'h02)) begin
+                            // Socket Sn_CR ($0n01) and Sn_IR ($0n02 write-1-to-clear):
+                            // For Sn_IR, do NOT write raw din directly over Sn_IR in DDR3;
+                            // deliver via doorbell so the W5100 model clears (sn_ir & ~din) atomically!
+                            if (maddr[7:0] == 8'h01) begin
+                                op_wbyte <= 1'b1;
+                                wb_addr  <= maddr;
+                                wb_data  <= din;
+                            end
                             ring_entry <= {wptr, 8'd0, 1'b0, maddr, din};
                             ring_idx   <= wptr[7:0];
                             op_ring    <= 1'b1;
                             op_wptr    <= 1'b1;
                             wptr       <= wptr + 32'd1;
+                        end else begin
+                            op_wbyte <= 1'b1;
+                            wb_addr  <= maddr;
+                            wb_data  <= din;
                         end
                     end else begin
                         last_rd    <= maddr;
