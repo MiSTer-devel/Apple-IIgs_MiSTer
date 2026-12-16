@@ -548,7 +548,7 @@ iigs  iigs(
 
 dpram #(.widthad_a(24),.prefix("fast"),.sim_async_a(1)) fastram
 (
-        .byteena_a(), .byteena_b(), .enable_b(),
+        .byteena_a(1'b1), .byteena_b(1'b1), .enable_b(1'b0),
         .clock_a(clk_sys),
         .address_a( mem_addr ),
         .data_a(ioctl_download ? ioctl_dout : iigs_dout),

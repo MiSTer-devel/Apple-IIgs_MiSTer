@@ -298,11 +298,11 @@ int main(int argc, char** argv) {
     CHECK(cadence_ok && total_ticks_90 == 500,
           "90 Fast-RAM cycles expected 500 ticks (exact 50-tick/9-cycle FPI cadence), got %d", total_ticks_90);
 
-    // Hidden refresh on ROM (cd_rom=1) AND internal CPU cycles (cd_valid=0, cd_rom=0):
-    // 40 consecutive cycles (200 ticks = 4 refresh intervals) MUST all take 5 ticks (zero 10-tick stalls)!
+    // Hidden refresh on motherboard ROM (cd_rom=1):
+    // 40 consecutive ROM cycles (200 ticks = 4 refresh intervals) MUST all take 5 ticks (zero 10-tick stalls)!
     for (int c = 0; c < 40; c++) {
-        h.dut.cd_rom   = (c & 1) ? 1 : 0;
-        h.dut.cd_valid = (c & 1) ? 1 : 0; // even cycles: cd_valid=0, cd_rom=0 (internal cycle over RAM bank!)
+        h.dut.cd_rom   = 1;
+        h.dut.cd_valid = (c & 1) ? 1 : 0;
         int t = measure_cycle_ticks();
         if (t != 5) {
             CHECK(false, "Hidden refresh failed on cycle %d (rom=%d valid=%d): took %d ticks",

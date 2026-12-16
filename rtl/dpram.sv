@@ -32,11 +32,7 @@ module dpram #(
     input wire byteena_a,
     input wire byteena_b,
     input wire ce_a,
-`ifdef VERILATOR
-    input wire enable_b = 1'b1
-`else
     input wire enable_b
-`endif
 );
 
     initial begin

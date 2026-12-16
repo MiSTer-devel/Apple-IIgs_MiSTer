@@ -43,7 +43,7 @@ FAILED=0
 
 echo "Running Total Replay test..."
 # Frame 130: game browser menu (boot guard). Keys P,R type-ahead to Prince of
-# Persia; frame 300: its 16-color AppleColor RGB double-hires title preview.
+# Persia; frame 300: its color double-hires title preview.
 ./obj_dir/Vemu --disk totalreplay.hdv --send-keys 130:P --send-keys 150:R --stop-at-frame 300 --screenshot 130,300 &> totalreplay.txt
 if [ -f "regression_images/totalreplay_screenshot_frame_0130.png" ] && [ -f "regression_images/totalreplay_screenshot_frame_0300.png" ]; then
     if diff screenshot_frame_0130.png regression_images/totalreplay_screenshot_frame_0130.png > /dev/null 2>&1 && \

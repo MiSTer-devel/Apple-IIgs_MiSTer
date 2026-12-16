@@ -171,7 +171,7 @@ reg [3:0]  ph2_gap_count;      // Ticks since last ph2_en (for debug tracking)
 reg [6:0]  scanline_ph0_ctr;   // PH0 cycles since scanline start (0..64); 65 PH0 cycles per scanline
 
 wire       ref_tick_wrap    = (ref_tick_ctr == 6'd49);
-wire       is_fastram_cycle = valid && !is_rom_access;
+wire       is_fastram_cycle = !is_rom_access;
 
 // Pipeline registers for clean PH2/PH0 synchronization (Option 3)
 reg [3:0] ph0_counter_next;     // Next cycle ph0_counter value (for enable calculation)

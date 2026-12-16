@@ -131,7 +131,7 @@ localparam CONF_STR = {
 	"P4-;",
 	"P4O[41:40],Serial Port,IIgs Modem (S2),Super Serial S2,IIgs Printer S1;",
 	"h1P4O[42],SSC Speed,57.6K Turbo,Stock (19.2K);",
-	"P4O[37],Modem,USR Courier HST,Direct UART;",
+	"P4O[37],Modem,Direct UART,USR Courier HST;",
 	"h2P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
 	"P5,Sound & MIDI;",
 	"P5-;",
@@ -224,7 +224,7 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(9)) hps_io
 	// bit1: 1 = Super Serial S2 selected -> show SSC Speed option.
 	// bit2: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
 	// bit3: 1 = Sound Card enabled -> show Card Slot and Card Volume options.
-	.status_menumask({12'd0, status[49:48] != 2'd0, ~status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
+	.status_menumask({12'd0, status[49:48] != 2'd0, status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -265,11 +265,11 @@ wire [31:0] hps_uart_speed;
 // Serial & Modem OSD page (P4):
 //   status[41:40] Serial Port:    0 = IIgs Modem (S2), 1 = Super Serial S2, 2 = IIgs Printer S1
 //   status[42]    SSC Speed:      0 = 57.6K Turbo, 1 = Stock (19.2K / 115.2K ext)
-//   status[37]    Modem:          0 = USR Courier HST (yields only to Linux Console=2 / MIDI=3), 1 = Direct UART
+//   status[37]    Modem:          0 = Direct UART (default), 1 = USR Courier HST (yields to Console=2 / MIDI=3 / Printer=7)
 //   status[39:38] Incoming Calls: 0 = Ring / ATA, 1 = Auto-Answer, 2 = Off
 // Note: MiSTer Main user_io.cpp maps UART Mode 'Modem' (SetUARTMode(4)) to spi code 1 (same as PPP),
-// while Console = 2 and MIDI = 3. Keep USR HST enabled whenever mode != 2 and mode != 3.
-wire modem_enable        = ~status[37] && (hps_uart_mode != 8'd2 && hps_uart_mode != 8'd3);
+// while Console = 2, MIDI = 3, and Printer (mister_printerd) = 7. Auto-bypass USR HST for 2, 3, and 7.
+wire modem_enable        = status[37] && (hps_uart_mode != 8'd2 && hps_uart_mode != 8'd3 && hps_uart_mode != 8'd7);
 wire modem_listen_enable = (status[39:38] != 2'd2);
 wire modem_auto_answer   = (status[39:38] == 2'd1);
 
@@ -306,10 +306,61 @@ wire capslock_led;
 // Include ~locked to hold reset until PLL is stable (critical for FPGA)
 // Note: Ctrl+OpenApple+Reset (keyboard_cold_reset) asserts /RESET + Open-Apple ($C061)
 // without setting power-on CYAREG[6], matching real Apple IIgs hardware.
+// MGL delayed-mount boot race guard (<file delay="1" .../>):
+// Main_MiSTer starts MGL mount timers after uploading boot.rom (ioctl_download).
+// At delay="1" (1.0 s), the mount arrives right around the IIgs ROM's Slot 7 scan
+// (or after it when accelerated), occasionally stranding the boot on
+// "Check startup device!". If the very first disk mount arrives within ~3.5 s of
+// initial ROM load, pulse a clean cold reset once the disk is mounted/ready.
+reg        ioctl_dl_prev   = 1'b0;
+reg        mgl_ever_disk   = 1'b0;
+reg        mgl_wait_woz    = 1'b0;
+reg [25:0] mgl_boot_win    = 26'd0;
+reg [13:0] mgl_reset_cnt   = 14'd0;
+wire       any_hdd_mnt_stb = (img_mounted[0] | img_mounted[1] | img_mounted[7] | img_mounted[8]) && (img_size != 64'd0);
+wire       any_flp_mnt_stb = (img_mounted[2] | img_mounted[3] | img_mounted[5] | img_mounted[6]) && (img_size != 64'd0);
+wire       any_woz_ready   = woz_ctrl_disk_mounted | woz_ctrl_525_disk_mounted | woz_ctrl_2_disk_mounted | woz_ctrl_525_2_disk_mounted;
+always @(posedge clk_sys) begin
+	if (RESET | ~locked) begin
+		ioctl_dl_prev <= 1'b0;
+		mgl_ever_disk <= 1'b0;
+		mgl_wait_woz  <= 1'b0;
+		mgl_boot_win  <= 26'd50_113_636; // ~3.5 s at 14.318 MHz
+		mgl_reset_cnt <= 14'd0;
+	end else begin
+		ioctl_dl_prev <= ioctl_download;
+		if (ioctl_dl_prev && !ioctl_download && !mgl_ever_disk)
+			mgl_boot_win <= 26'd50_113_636;
+		else if (mgl_boot_win != 26'd0)
+			mgl_boot_win <= mgl_boot_win - 26'd1;
+
+		if (mgl_reset_cnt != 14'd0)
+			mgl_reset_cnt <= mgl_reset_cnt - 14'd1;
+
+		if (!mgl_ever_disk && (any_hdd_mnt_stb || any_flp_mnt_stb)) begin
+			mgl_ever_disk <= 1'b1;
+			if (mgl_boot_win != 26'd0) begin
+				if (any_hdd_mnt_stb)
+					mgl_reset_cnt <= 14'h3FFF; // ~1.1 ms cold reset after HDD mount latches
+				else
+					mgl_wait_woz  <= 1'b1;
+			end
+		end else if (mgl_wait_woz) begin
+			if (any_woz_ready) begin
+				mgl_wait_woz  <= 1'b0;
+				mgl_reset_cnt <= 14'h3FFF;
+			end else if (mgl_boot_win == 26'd0) begin
+				mgl_wait_woz  <= 1'b0;
+			end
+		end
+	end
+end
+wire mgl_mount_reset = (mgl_reset_cnt != 14'd0);
+
 wire warm_reset_trigger = status[0] | keyboard_reset | nv_load_reset;
 // ioctl_download: hold the machine in cold reset while ROM is uploading so
 // CPU SDRAM traffic can't collide with the upload channel
-wire cold_reset_trigger = status[1] | rom_switch_reset | ioctl_download;
+wire cold_reset_trigger = status[1] | keyboard_cold_reset | rom_switch_reset | ioctl_download | mgl_mount_reset;
 wire reset = RESET | ~locked | warm_reset_trigger | cold_reset_trigger | buttons[1];
 
 // cold_reset is 1 for power-on (RESET/~locked) or explicit OSD cold reset or ROM switch, 0 for warm reset
@@ -407,7 +458,7 @@ wire osd_twgs_snd   = ~status[25];  // 0 = On (TWGS NVRAM config bit3)
 // Reference: Apple IIgs Hardware Reference Chapter 7 (Built-in I/O Ports) and Chapter 8 (Slot Register $C02D).
 // Note: Classic Apple II assigns Slot 1 = Printer, Slot 2 = Modem. Unlike Macintosh (where Ch A=Modem, Ch B=Printer),
 // Apple IIgs uses SCC Channel A for Slot 1 (Printer) and Channel B for Slot 2 (Modem).
-wire serial_port_printer = (status[41:40] == 2'd2);
+wire serial_port_printer = (status[41:40] == 2'd2) || ((status[41:40] == 2'd0) && (hps_uart_mode == 8'd7));
 wire ssc_enable          = (status[41:40] == 2'd1);
 wire ssc_turbo           = ssc_enable & ~status[42];
 
@@ -1554,11 +1605,13 @@ assign DISK_READY[1] = woz_ctrl_525_2_disk_mounted;
 assign DISK_READY[2] = woz_ctrl_disk_mounted;
 assign DISK_READY[3] = woz_ctrl_2_disk_mounted;
 
+wire woz_hw_reset = RESET | ~locked;
+
 woz_floppy_controller #(
 	.IS_35_INCH(1)
 ) woz_ctrl (
 	.clk(clk_sys),
-	.reset(reset),
+	.reset(woz_hw_reset),
 
 	// SD Block Device Interface (index 2)
 	.sd_lba(woz_sd_lba),
@@ -1622,7 +1675,7 @@ woz_floppy_controller #(
 	.IS_35_INCH(0)
 ) woz_ctrl_525 (
 	.clk(clk_sys),
-	.reset(reset),
+	.reset(woz_hw_reset),
 
 	// SD Block Device Interface (index 3)
 	.sd_lba(woz_sd_525_lba),
@@ -1687,7 +1740,7 @@ woz_floppy_controller #(
 	.IS_35_INCH(1)
 ) woz_ctrl_2 (
 	.clk(clk_sys),
-	.reset(reset),
+	.reset(woz_hw_reset),
 	.sd_lba(woz_sd_2_lba),
 	.sd_rd(woz_sd_2_rd),
 	.sd_wr(woz_sd_2_wr),
@@ -1734,7 +1787,7 @@ woz_floppy_controller #(
 	.IS_35_INCH(0)
 ) woz_ctrl_525_2 (
 	.clk(clk_sys),
-	.reset(reset),
+	.reset(woz_hw_reset),
 	.sd_lba(woz_sd_525_2_lba),
 	.sd_rd(woz_sd_525_2_rd),
 	.sd_wr(woz_sd_525_2_wr),

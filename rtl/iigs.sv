@@ -2786,6 +2786,7 @@ wire ready_out;
   end
 
   wire mdm_hps_txd, mdm_hps_rts_n, mdm_hps_dtr_n;
+  wire hps_uart_active = (hps_uart_mode != 8'd0);
 
   hayes_modem hayes_modem_inst (
       .clk            (CLK_14M),
@@ -2803,17 +2804,17 @@ wire ready_out;
       .scc_baud_div   (act_scc_div),
       .scc_uart_setup (act_scc_setup),
       .hps_txd        (mdm_hps_txd),
-      .hps_rxd        (UART_RXD),
+      .hps_rxd        (hps_uart_active ? UART_RXD : 1'b1),
       .hps_rts_n      (mdm_hps_rts_n),
-      .hps_cts_n      (uart_cts_sync[1]),
+      .hps_cts_n      (hps_uart_active ? uart_cts_sync[1] : 1'b0),
       .hps_dtr_n      (mdm_hps_dtr_n),
-      .hps_dsr_n      (UART_DSR),
-      .hps_uart_speed (hps_uart_speed)
+      .hps_dsr_n      (hps_uart_active ? UART_DSR : 1'b1),
+      .hps_uart_speed (hps_uart_active ? hps_uart_speed : 32'd0)
   );
 
-  assign UART_TXD = use_vmodem ? mdm_hps_txd   : act_scc_txd;
-  assign UART_RTS = use_vmodem ? mdm_hps_rts_n : act_uart_rts_n;
-  assign UART_DTR = use_vmodem ? mdm_hps_dtr_n : act_scc_dtr_n;
+  assign UART_TXD = hps_uart_active ? (use_vmodem ? mdm_hps_txd   : act_scc_txd)    : 1'b1;
+  assign UART_RTS = hps_uart_active ? (use_vmodem ? mdm_hps_rts_n : act_uart_rts_n) : 1'b1;
+  assign UART_DTR = hps_uart_active ? (use_vmodem ? mdm_hps_dtr_n : act_scc_dtr_n)  : 1'b1;
 
   // In Direct UART mode: when MiSTer UART Mode is None (0), keep CTS=0/DCD=1
   // so unconnected ports never stall ROM/GS/OS serial drivers.
@@ -3401,7 +3402,7 @@ clock_divider clk_div_inst (
     .IO(IO),
     .we(we),
     .valid(valid),
-    .is_rom_access(~fastram_ce),
+    .is_rom_access(rom_ce),
     .rom_select(rom_select),
     .pal_mode(C02BVAL[4]),
     .reset(reset),

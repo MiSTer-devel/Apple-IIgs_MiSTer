@@ -876,6 +876,15 @@ always @(posedge CLK_14M) begin
       e2_50hz             <= 1'b0;
     end else begin
       ps2_key_toggle_prev <= ps2_key[10];
+      // For a 3-key Ctrl+Alt+F11 cold reset (Open-Apple held without Closed-Apple),
+      // clear the latched Open-Apple state during reset so a finger lingering on Alt
+      // across a fast SmartPort boot doesn't trigger A2DeskTop's Open-Apple
+      // quit-to-Bitsy-Bye shortcut, while preserving both modifiers when Open-Apple +
+      // Closed-Apple are held together for the 4-key Apple IIgs ROM Self-Test.
+      if (!((cmd_l | cmd_r) && (opt_l | opt_r)) && !selftest_override) begin
+        cmd_l <= 1'b0; cmd_r <= 1'b0;
+        cmd_down <= 1'b0; open_apple <= 1'b0;
+      end
       if (ps2_key[10] != ps2_key_toggle_prev) begin
         case (ps2_key[8:0])
           9'h012: begin shift_l <= ps2_key[9]; if (!selftest_override) begin shift_down <= ps2_key[9] | shift_r; apple_shift <= ps2_key[9] | shift_r; end end
