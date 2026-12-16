@@ -210,7 +210,9 @@ module flux_drive (
     reg         next_byte_valid;        // Prefetched byte is valid
     reg         flux_byte_pending;      // Need to load next flux byte
     reg         flux_waiting_bram;      // Waiting for BRAM read latency
-    reg         flux_is_continuation;   // Current byte was 0xFF (no transition, timing only)
+    reg         flux_is_continuation;   // Current byte was 0xFF (no transition, 255-tick extension)
+    reg [15:0]  flux_no_flux_ticks;     // Accumulated 125ns ticks since last real flux transition
+    reg [4:0]   flux_weak_cell_cnt;     // Bit-cell tick counter for weak-bit AGC noise in multi-0xFF runs
 
     // Weak-bit randomization: LFSR for pseudo-random flux timing in 0xFF gaps.
     // Real analog hardware produces noise during gaps with no flux transitions.
@@ -392,10 +394,18 @@ module flux_drive (
     //
     // This preserves angular position through rapid side toggles, matching MAME's
     // behavior where position is time-based and independent of track selection.
-    wire [16:0] track_bit_count_17 = TRACK_BIT_COUNT[16:0];
-    wire        pos_exceeds_1x = (bit_position >= track_bit_count_17) && (TRACK_BIT_COUNT > 0);
+    wire [31:0] default_write_bits = IS_35_INCH ?
+        ((head_phase[8:6] == 3'd0) ? 32'd76928 :
+         (head_phase[8:6] == 3'd1) ? 32'd70592 :
+         (head_phase[8:6] == 3'd2) ? 32'd64192 :
+         (head_phase[8:6] == 3'd3) ? 32'd57856 : 32'd51456) :
+        32'd51200;
+    wire [31:0] eff_track_bit_count = (TRACK_BIT_COUNT > 32'd0) ? TRACK_BIT_COUNT :
+                                      (WRITE_MODE ? default_write_bits : 32'd0);
+    wire [16:0] track_bit_count_17 = eff_track_bit_count[16:0];
+    wire        pos_exceeds_1x = (bit_position >= track_bit_count_17) && (eff_track_bit_count > 0);
     wire [16:0] pos_minus_1x = bit_position - track_bit_count_17;
-    wire        pos_exceeds_2x = (pos_minus_1x >= track_bit_count_17) && (TRACK_BIT_COUNT > 0);
+    wire        pos_exceeds_2x = (pos_minus_1x >= track_bit_count_17) && (eff_track_bit_count > 0);
     wire [16:0] pos_minus_2x = pos_minus_1x - track_bit_count_17;
     wire [16:0] effective_bit_position = pos_exceeds_1x ?
                                          (pos_exceeds_2x ? pos_minus_2x : pos_minus_1x) :
@@ -431,7 +441,7 @@ module flux_drive (
     endtask
 
     wire [15:0] raw_byte_index = {2'b00, effective_bit_position[16:3]};    // effective_bit_position / 8 (14-bit result zero-extended)
-    wire [15:0] max_byte_index = (TRACK_BIT_COUNT > 0) ? 16'((TRACK_BIT_COUNT - 32'd1) >> 3) : 16'd0;
+    wire [15:0] max_byte_index = (eff_track_bit_count > 0) ? 16'((eff_track_bit_count - 32'd1) >> 3) : 16'd0;
     wire [15:0] byte_index = (raw_byte_index > max_byte_index) ? max_byte_index : raw_byte_index;
     wire [2:0]  bit_shift = 3'd7 - effective_bit_position[2:0]; // MSB first (bit 7 = first bit)
 
@@ -1214,9 +1224,9 @@ module flux_drive (
     always @(posedge CLK_14M or posedge RESET) begin
         if (RESET) begin
             bit_position <= 17'd0;
-            bit_timer <= bit_cell_base;  // Start at full bit cell time
-            bit_half_timer <= bit_half_base;
-            bit_cell_cycles_reg <= bit_cell_base;
+            bit_timer <= 6'd56;
+            bit_half_timer <= 6'd28;
+            bit_cell_cycles_reg <= 6'd56;
             bit_cell_frac <= 10'd0;
             bit_half_frac <= 10'd0;
             prev_write_mode <= 1'b0;
@@ -1235,6 +1245,8 @@ module flux_drive (
             flux_byte_pending <= 1'b1;  // Need to load first byte
             flux_waiting_bram <= 1'b0;
             flux_is_continuation <= 1'b0;
+            flux_no_flux_ticks <= 16'd0;
+            flux_weak_cell_cnt <= 5'd0;
             next_flux_byte <= 8'd0;
             next_byte_valid <= 1'b0;
 
@@ -1278,8 +1290,6 @@ module flux_drive (
                 bit_timer <= bit_cell_base;  // Full bit cell time
                 bit_half_timer <= bit_half_base;
                 bit_cell_cycles_reg <= bit_cell_base;
-                bit_cell_cycles_reg <= bit_cell_base;
-                bit_cell_cycles_reg <= bit_cell_base;
                 bit_cell_frac <= 10'd0;
                 bit_half_frac <= 10'd0;
                 // skip_position_advance wire handles this automatically
@@ -1292,6 +1302,8 @@ module flux_drive (
                 flux_byte_pending <= 1'b1;  // Need to load first byte
                 flux_waiting_bram <= 1'b0;
                 flux_is_continuation <= 1'b0;
+                flux_no_flux_ticks <= 16'd0;
+                flux_weak_cell_cnt <= 5'd0;
                 next_byte_valid <= 1'b0;
                 head_window <= 4'hF;      // Reset MC3470 window for new track
                 zero_run_count <= 8'd0;
@@ -1341,6 +1353,8 @@ module flux_drive (
                 flux_byte_pending <= 1'b1;
                 flux_waiting_bram <= 1'b0;
                 flux_is_continuation <= 1'b0;
+                flux_no_flux_ticks <= 16'd0;
+                flux_weak_cell_cnt <= 5'd0;
                 next_byte_valid <= 1'b0;
                 bram_first_read_pending <= 1'b1;  // Wait for BRAM to load new track data
 `ifdef DEBUG_VERBOSE
@@ -1379,6 +1393,8 @@ module flux_drive (
                 flux_byte_pending <= 1'b1;
                 flux_waiting_bram <= 1'b0;
                 flux_is_continuation <= 1'b0;
+                flux_no_flux_ticks <= 16'd0;
+                flux_weak_cell_cnt <= 5'd0;
                 next_byte_valid <= 1'b0;
                 // Startup delay: suppress flux for first bit-cell to ensure bit_position advances
                 // before first flux is detected by IWM. This matches testbench behavior.
@@ -1490,15 +1506,10 @@ module flux_drive (
                         flux_waiting_bram <= 1'b0;
                         
                         if (flux_byte_pending) begin
-                            // This was the initial load (first byte)
-                            // Weak-bit: replace 0xFF with random transition
-                            if (BRAM_DATA == 8'hFF) begin
-                                flux_byte_counter <= {2'b00, lfsr[4:0]} + 8'd16;
-                                flux_is_continuation <= 1'b0;
-                            end else begin
-                                flux_byte_counter <= BRAM_DATA;
-                                flux_is_continuation <= 1'b0;
-                            end
+                            // Initial/stall load (WOZ 2.1 FLUX spec):
+                            // 0xFF = 255 ticks with NO transition (accumulates with following byte(s)).
+                            flux_byte_counter <= (BRAM_DATA == 8'd0) ? 8'd1 : BRAM_DATA;
+                            flux_is_continuation <= (BRAM_DATA == 8'hFF);
                             flux_byte_pending <= 1'b0;
                         end else begin
                             // This was a prefetch
@@ -1528,18 +1539,37 @@ module flux_drive (
                         flux_phase_accum <= flux_phase_next;
 
                         if (flux_byte_counter > 8'd1) begin
-                            // Still counting down
+                            // Still counting down (exact 255-tick duration preserved for 0xFF)
                             flux_byte_counter <= flux_byte_counter - 8'd1;
-                            
+                            if (flux_no_flux_ticks != 16'hFFFF)
+                                flux_no_flux_ticks <= flux_no_flux_ticks + 16'd1;
+
+                            // Multi-0xFF weak-bit MC3470 AGC noise: only after >255 ticks of silence
+                            // AND while inside a 0xFF continuation byte, so single [0xFF, N] long
+                            // flux intervals accumulate deterministically without spurious pulses.
+                            if (flux_is_continuation && (flux_no_flux_ticks >= (IS_35_INCH ? 16'd256 : 16'd320))) begin
+                                if (flux_weak_cell_cnt >= (IS_35_INCH ? 5'd15 : 5'd31)) begin
+                                    flux_weak_cell_cnt <= 5'd0;
+                                    weak_lfsr <= {weak_lfsr[14:0],
+                                                  weak_lfsr[15] ^ weak_lfsr[13] ^ weak_lfsr[12] ^ weak_lfsr[10]};
+                                    if (drive_ready && !WRITE_MODE && (weak_lfsr[3:0] < 4'd5))
+                                        FLUX_TRANSITION <= 1'b1;
+                                end else begin
+                                    flux_weak_cell_cnt <= flux_weak_cell_cnt + 5'd1;
+                                end
+                            end
+
                             // PREFETCH LOGIC: If counter is low, request next byte now
                             if (flux_byte_counter <= 8'd3 && !next_byte_valid && !flux_waiting_bram) begin
                                 flux_waiting_bram <= 1'b1;
                             end
                         end else if (flux_byte_counter <= 8'd1) begin
-                            // Counter expired - generate transition if not a continuation byte.
-                            // Do NOT suppress the first bit-cell here; that drops a bit and shifts byte alignment.
-                            if (!flux_is_continuation && drive_ready && !WRITE_MODE) begin
-                                FLUX_TRANSITION <= 1'b1;
+                            // Counter expired - generate real transition ONLY if not a 0xFF continuation byte.
+                            if (!flux_is_continuation) begin
+                                flux_no_flux_ticks <= 16'd0;
+                                flux_weak_cell_cnt <= 5'd0;
+                                if (drive_ready && !WRITE_MODE) begin
+                                    FLUX_TRANSITION <= 1'b1;
 `ifdef DEBUG_VERBOSE
                                     if (flux_count_debug < 110) begin
                                         $display("FLUX_PLAY[%0d]: Transition #%0d cycle=%0d byte_addr=%0d",
@@ -1547,35 +1577,38 @@ module flux_drive (
                                     end
 `endif
 `ifdef DEBUG_BYTE_OFFSET
-                                if (dbg_ready_started && dbg_flux_count < 20) begin
-                                    $display("BYTE_OFFSET_FLUX: Transition #%0d at pos=%0d cycle=%0d flux_addr=%0d phase_accum=%0d",
-                                             dbg_flux_count, bit_position, cycle_count_debug, flux_byte_addr - 1, flux_phase_accum);
-                                end
+                                    if (dbg_ready_started && dbg_flux_count < 20) begin
+                                        $display("BYTE_OFFSET_FLUX: Transition #%0d at pos=%0d cycle=%0d flux_addr=%0d phase_accum=%0d",
+                                                 dbg_flux_count, bit_position, cycle_count_debug, flux_byte_addr - 1, flux_phase_accum);
+                                    end
 `endif
                                 end
-                                
-                                // Load next byte from prefetch buffer.
-                                // Weak-bit emulation: 0xFF continuation bytes represent gaps
-                                // with no reliable flux transitions. Real analog hardware
-                                // produces noise during these gaps. Replace ALL 0xFF bytes
-                                // with random transitions to emulate this noise. Normal GCR
-                                // data never produces 0xFF timing bytes (max ~49 ticks).
-                                if (next_byte_valid) begin
-                                    if (next_flux_byte == 8'hFF) begin
-                                        // Continuation byte = unreliable flux area.
-                                        // Inject random transition (16-47 ticks, ~2-6us)
-                                        flux_byte_counter <= {2'b00, lfsr[4:0]} + 8'd16;
-                                        flux_is_continuation <= 1'b0;
+                            end else begin
+                                if (flux_no_flux_ticks != 16'hFFFF)
+                                    flux_no_flux_ticks <= flux_no_flux_ticks + 16'd1;
+                                if (flux_no_flux_ticks >= (IS_35_INCH ? 16'd256 : 16'd320)) begin
+                                    if (flux_weak_cell_cnt >= (IS_35_INCH ? 5'd15 : 5'd31)) begin
+                                        flux_weak_cell_cnt <= 5'd0;
+                                        weak_lfsr <= {weak_lfsr[14:0],
+                                                      weak_lfsr[15] ^ weak_lfsr[13] ^ weak_lfsr[12] ^ weak_lfsr[10]};
+                                        if (drive_ready && !WRITE_MODE && (weak_lfsr[3:0] < 4'd5))
+                                            FLUX_TRANSITION <= 1'b1;
                                     end else begin
-                                        flux_byte_counter <= next_flux_byte;
-                                        flux_is_continuation <= 1'b0;
+                                        flux_weak_cell_cnt <= flux_weak_cell_cnt + 5'd1;
                                     end
-                                    next_byte_valid <= 1'b0;
-                                    // Trigger immediate fetch for NEXT byte if the loaded one is small
-                                    if (next_flux_byte <= 8'd3) begin
-                                        flux_waiting_bram <= 1'b1;
-                                    end
-                                end else begin
+                                end
+                            end
+
+                            // Load next byte from prefetch buffer (preserving 255-tick 0xFF accumulation).
+                            if (next_byte_valid) begin
+                                flux_byte_counter <= (next_flux_byte == 8'd0) ? 8'd1 : next_flux_byte;
+                                flux_is_continuation <= (next_flux_byte == 8'hFF);
+                                next_byte_valid <= 1'b0;
+                                // Trigger immediate fetch for NEXT byte if the loaded one is small
+                                if (next_flux_byte <= 8'd3) begin
+                                    flux_waiting_bram <= 1'b1;
+                                end
+                            end else begin
                                     // UNDERFLOW - Prefetch didn't finish in time (or initial)
                                     // Stall and wait for BRAM (via flux_byte_pending logic above)
                                     // But flux_byte_pending triggers a wait state which stops accumulator
@@ -1728,7 +1761,7 @@ module flux_drive (
                     // preventing bit_timer from also advancing in the same bit cell.
                     if (WRITE_MODE && WRITE_STROBE && !skip_position_advance) begin
                         // WRITE_STROBE fires: advance position and mark this cell as handled
-                        if (TRACK_BIT_COUNT > 0) begin
+                        if (eff_track_bit_count > 0) begin
                             if (effective_bit_position + 1 >= track_bit_count_17)
                                 bit_position <= 17'd0;
                             else
