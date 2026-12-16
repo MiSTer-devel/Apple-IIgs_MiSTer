@@ -47,8 +47,10 @@ input TEXTG,
 input MIXG,
 input SHRG,
 input DHRG_MONO,
-// SHR pixel byte on the real Mega II fetch schedule (floating-bus view;
-// see the shr_line buffer below)
+input MONOCOLOR,
+input [2:0] LANGSEL,
+input [2:0] monitor_type,
+// SHR pixel byte on the real Mega II fetch schedule (floating-bus view)
 output [7:0] shr_bus_byte
 );
 
@@ -81,42 +83,46 @@ assign video_addr = SHRG ? video_addr_shrg : video_addr_ii;
 // The video buffer is $E1/2000-$9CFF with SCBs at $9D00 and palettes at $9E00.
 
 /* SHRG */
-reg [22:0] video_addr_shrg_1;
 reg [22:0] video_addr_shrg;
 reg [3:0] r_shrg[16];
 reg [3:0] g_shrg[16];
 reg [3:0] b_shrg[16];
 
-// --- SHR floating-bus schedule (FLOATBUS modes A/B, spots #5/#7/#8) --------
+// --- SHR floating-bus & HBL SCB/palette prefetch schedule ------------------
 // The real VGC fetches the 160 pixel bytes during the 40 active Mega II
 // chars (4 per 1MHz slot, H 84..644) and the NEXT line's SCB + 32 palette
-// bytes in LATE HBL (palette visible at capture col 16 ~H872, SCB at col 17
-// ~H886). Our display pipeline fetches on its own earlier schedule; to keep
-// the display byte-identical, pixel bytes are captured into a line buffer
-// during the display walk and replayed for the bus on the real schedule,
-// and the SCB/palette get an ADDITIONAL bus-visible address walk in late
-// HBL -- the display still latches from its existing HTOTAL-4/H<32 pass, so
-// scanline-IRQ timing and palette latching are unchanged.
-reg [7:0] shr_line [0:159];
-reg [7:0] shr_wr_idx;
-reg [22:0] shr_pal_base;   // late-HBL palette base ($9E00 + SCB[3:0]*32)
-reg [2:0]  shr_pal_slot;   // palette slot 0..7 (4 bytes each)
-reg [5:0] shr_rd_char;   // active Mega II char 0..39
-reg [3:0] shr_rd_sub;    // pixel within char 0..13
+// bytes in HBL (SCB + $C023 scanline IRQ ~8 Mega II cycles after H_M2_WRAP,
+// 32 palette bytes across the 8 Mega II cycles H=758..869 with byte 4m+3
+// lingering on the bus for FLOATBUS spot #7, and SCB|1 at H=870 for spot #8).
+// During active display our BRAM read port alternates between the display
+// walk (on h_counter==2'b10) and prefetching the next 1MHz slot's last group
+// byte (4*c+3, on h_counter==2'b00), so ALL 40 columns (c=0..39) present the
+// current scanline's byte on shr_bus_byte without a 160-byte line buffer.
+reg [7:0]  shr_bus_byte_r;
+reg [7:0]  shr_next_bus_byte;
+reg [7:0]  shr_disp_byte;
+reg [22:0] shr_disp_addr;
+reg [22:0] shr_line_base;
+reg [22:0] shr_pal_base;   // HBL palette base ($9E00 + SCB[3:0]*32)
+reg [2:0]  shr_pal_slot;   // palette slot 0..7 (4 bytes each, 14 ticks/slot)
+reg [3:0]  shr_pal_sub;    // sub-tick 0..13 within each 14-tick HBL palette slot
+reg [5:0]  shr_rd_char;    // active Mega II char 0..39
+reg [3:0]  shr_rd_sub;     // pixel within char 0..13
+wire [5:0] shr_prefetch_char = (H < (BLE - 10'd1))  ? 6'd0 :
+                               (shr_rd_char < 6'd39) ? (shr_rd_char + 6'd1) : 6'd39;
 always @(posedge clk_vid) if (ce_pix) begin
     if (H == BLE-1) begin
-        shr_rd_char <= 6'd0;
-        shr_rd_sub  <= 4'd0;
+        shr_rd_char    <= 6'd0;
+        shr_rd_sub     <= 4'd0;
+        shr_bus_byte_r <= shr_next_bus_byte;
     end else if (shr_rd_sub == 4'd13) begin
-        shr_rd_sub  <= 4'd0;
-        shr_rd_char <= shr_rd_char + 6'd1;
+        shr_rd_sub     <= 4'd0;
+        shr_rd_char    <= shr_rd_char + 6'd1;
+        shr_bus_byte_r <= shr_next_bus_byte;
     end else
         shr_rd_sub <= shr_rd_sub + 4'd1;
 end
-// The VGC completes the slot's 4 fetches early in the slot, so the byte on
-// the bus at the CPU sample point is the LAST of the group (4k+3) -- verified
-// against FLOATBUS spot #5 (expected $0F = byte 3 of its row, not byte 0).
-assign shr_bus_byte = shr_line[{shr_rd_char, 2'b11}];
+assign shr_bus_byte = shr_bus_byte_r;
 // ---------------------------------------------------------------------------
 
 
@@ -188,168 +194,154 @@ wire [3:0] first_pix_r = scb[7] ? r_shrg[first_pix_idx_640] : r_shrg[first_pix_i
 wire [3:0] first_pix_g = scb[7] ? g_shrg[first_pix_idx_640] : g_shrg[first_pix_idx_320];
 wire [3:0] first_pix_b = scb[7] ? b_shrg[first_pix_idx_640] : b_shrg[first_pix_idx_320];
 
-// Latched border color - sampled at start of each scanline for consistent raster effects
-reg [3:0] bordercolor_latched;
 // one cycle before the end of the left border, pull down the scp
 reg [7:0] scb;
 reg [1:0] h_counter;
 reg [3:0] last_pixel;
-reg [3:0] pal_counter;
+
+// Valid V range for prefetching the NEXT SHR scanline (0..199 -> V = 255..454).
+// At V == 455 (last SHR scanline 199), V+1 is bottom border (not scanline 200),
+// so $9DC8 must NOT be fetched or checked for a spurious 201st scanline IRQ.
+wire shr_next_valid = (V >= V_SCAN_PRE) && (V < (BB - 9'd1));
+wire [7:0] shr_byte = (h_counter == 2'b00 || H == (BL + 10'd1)) ? video_data : shr_disp_byte;
 always @(posedge clk_vid) if(ce_pix)
 begin
-//$display("video_data = %x video_addr = %x video_addr_shrg %x video_addr_ii %x  H %x V %x NEWVIDEO[6] %x NEWVIDEO[7]",video_data,video_addr,video_addr_shrg,video_addr_ii,H,V,NEWVIDEO[6],NEWVIDEO[7]);
-	// Latch border color at start of each scanline for consistent raster effects
-	// This ensures games that cycle BORDERCOLOR mid-scanline get straight horizontal lines
-	if (H == 0)
-		bordercolor_latched <= BORDERCOLOR;
-	// Pre-fetch SCB during HBLANK for next scanline's display
-	if (H==(HTOTAL-4)) begin
-		video_addr_shrg <= 23'h19D00+{14'b0,  (V[7:0]+1'b1)};
-	end
-	else if (H==(HTOTAL-2)) begin
-		scb <= video_data;
-		// Check for scanline interrupt: SCB bit 6, SHR mode enabled, valid scanline range
-		// V >= 15 allows SCB[0] interrupt to fire at V=15 (just before scanline 0 displays at V=16)
-`ifdef VGC_DEBUG
-		if (V >= (BT-1) && V < 'd206 && V[4:0] == 5'd0)  // Debug every 32nd line in valid range
-			$display("VGC_SCANIRQ_CHECK: V=%d H=%03x SCB=%02x SCB[6]=%d NEWVIDEO[7]=%d -> fire=%d",
-			         V, H, video_data, video_data[6], SHRG, (video_data[6] && SHRG));
-`endif
-		if (video_data[6] && SHRG && V >= V_SCAN_PRE && V < BB)
-			scanline_irq<=1;
-		// Setup palette base address from SCB palette selector (bits 3:0)
-		// Each palette is 32 bytes at $9E00 + (palette * 32)
-		video_addr_shrg_1 <= 23'h19E00 + {14'b0, video_data[3:0], 5'b00000};
-		video_addr_shrg <= 23'h19E00 + {14'b0, video_data[3:0], 5'b00000};
-	end else if (H==HTOTAL) begin
-		pal_counter<=0;
-		scanline_irq<=0;
-		video_addr_shrg <= video_addr_shrg + 1'b1;
-		video_addr_shrg_1 <= video_addr_shrg_1 + 1'b1;
-	end else if (H < 32) begin // 32 = 2 bytes * 16 palette entries, not a border width
-		// Read palette data - due to address pre-increment at H=0x390, first read is at ODD address
-		// Palette format: odd addresses have G[7:4],B[3:0]; even addresses have 0,R[3:0]
-		if (video_addr_shrg[0]) begin
-			b_shrg[pal_counter]<=video_data[3:0];
-			g_shrg[pal_counter]<=video_data[7:4];
-		end else begin
-			r_shrg[pal_counter]<=video_data[3:0];
-			pal_counter<=pal_counter+1'd1;
-		end
-		video_addr_shrg <= video_addr_shrg + 1'b1;
-		video_addr_shrg_1 <= video_addr_shrg_1 + 1'b1;
-	end else if (H==(BL-1)) begin
+	if (H == 10'd0 || H == 10'd754)
+		scanline_irq <= 1'b0;
+
+	if (H==(BL-1)) begin
 	   // Fill mode starts each line with a colour chosen by SCB[4:0] (MAME's
 	   // fillmode_init, from John Brooks' hardware tests: index 2 when
 	   // SCB[4:0] is 0, else SCB[3:0]). Without this, a line whose first pixels are 0
 	   // inherited the previous line's last colour (#7 Delta Demo brown band).
 	   last_pixel <= (scb[4:0] == 5'd0) ? 4'd2 : scb[3:0];
 	   // Setup pixel data address: $2000 + (scanline * 160 bytes/line)
-	   video_addr_shrg_1 <= 23'h12000 + ({15'd0, V[7:0]} * 23'd160);
+	   shr_line_base <= 23'h12000 + ({15'd0, V[7:0]} * 23'd160);
+	   shr_disp_addr <= 23'h12000 + ({15'd0, V[7:0]} * 23'd160);
 	   video_addr_shrg <= 23'h12000 + ({15'd0, V[7:0]} * 23'd160);
 	   h_counter<=0;
-	   shr_wr_idx<=0;
-	end else if (H < BR) begin
+	end else if (H >= BL && H < BR) begin
 		h_counter<=h_counter+1'b1;
-		// Only advance address for first 159 advances (byte 0->159), skip the 160th
-		// With 1-cycle display shift, advance #159 happens at H=667, so skip advance at H>=668
-		if (h_counter==2'd2 && H < (BR-4)) begin
-			video_addr_shrg <= video_addr_shrg + 1'b1;
-			video_addr_shrg_1 <= video_addr_shrg_1 + 1'b1;
+		if (H == (BL + 10'd1) || (h_counter == 2'b00 && H >= (BL + 10'd4)))
+			shr_disp_byte <= video_data;
+		if (h_counter == 2'b00 && H >= (BL + 10'd4)) begin
+			video_addr_shrg <= shr_line_base + {15'd0, shr_prefetch_char, 2'b11};
+		end else if (h_counter == 2'd2) begin
+			if (H >= (BL + 10'd6))
+				shr_next_bus_byte <= video_data;
+			if (H < (BR - 10'd4)) begin
+				shr_disp_addr <= shr_disp_addr + 1'b1;
+				video_addr_shrg <= shr_disp_addr + 1'b1;
+			end
 		end
-		// Capture each pixel byte for the floating-bus replay (h_counter=='b01:
-		// video_data holds byte shr_wr_idx, one tick after the address settled)
-		if (h_counter==2'b01 && shr_wr_idx < 8'd160) begin
-			shr_line[shr_wr_idx] <= video_data;
-			shr_wr_idx <= shr_wr_idx + 8'd1;
-		end
+		if (H >= (BL + 10'd1)) begin
 		if (scb[7]) begin
 			case(h_counter)
 				'b00: 
 				begin
-					shrg_r_pix <= r_shrg[ {2'b10,video_data[7:6]}];
-					shrg_g_pix <= g_shrg[ {2'b10,video_data[7:6]}];
-					shrg_b_pix <= b_shrg[ {2'b10,video_data[7:6]}];
+					shrg_r_pix <= r_shrg[ {2'b10,shr_byte[7:6]}];
+					shrg_g_pix <= g_shrg[ {2'b10,shr_byte[7:6]}];
+					shrg_b_pix <= b_shrg[ {2'b10,shr_byte[7:6]}];
 				end
 				'b01:
 				begin
-					shrg_r_pix <= r_shrg[ {2'b11,video_data[5:4]}];
-					shrg_g_pix <= g_shrg[ {2'b11,video_data[5:4]}];
-					shrg_b_pix <= b_shrg[ {2'b11,video_data[5:4]}];
+					shrg_r_pix <= r_shrg[ {2'b11,shr_byte[5:4]}];
+					shrg_g_pix <= g_shrg[ {2'b11,shr_byte[5:4]}];
+					shrg_b_pix <= b_shrg[ {2'b11,shr_byte[5:4]}];
 				end
 				'b10:
 				begin
-					shrg_r_pix <= r_shrg[ {2'b00,video_data[3:2]}];
-					shrg_g_pix <= g_shrg[ {2'b00,video_data[3:2]}];
-					shrg_b_pix <= b_shrg[ {2'b00,video_data[3:2]}];
+					shrg_r_pix <= r_shrg[ {2'b00,shr_byte[3:2]}];
+					shrg_g_pix <= g_shrg[ {2'b00,shr_byte[3:2]}];
+					shrg_b_pix <= b_shrg[ {2'b00,shr_byte[3:2]}];
 				end
 				'b11:
 				begin
-					shrg_r_pix <= r_shrg[ {2'b01,video_data[1:0]}];
-					shrg_g_pix <= g_shrg[ {2'b01,video_data[1:0]}];
-					shrg_b_pix <= b_shrg[ {2'b01,video_data[1:0]}];
+					shrg_r_pix <= r_shrg[ {2'b01,shr_byte[1:0]}];
+					shrg_g_pix <= g_shrg[ {2'b01,shr_byte[1:0]}];
+					shrg_b_pix <= b_shrg[ {2'b01,shr_byte[1:0]}];
 				end
 			endcase
 		end else begin
 			case(h_counter)
 				'b00: 
 				begin
-					if (video_data[7:4]==4'b0 && scb[5]) begin
-					//$display("scb[5] %x use last_pixel %x",scb[5],last_pixel);
+					if (shr_byte[7:4]==4'b0 && scb[5]) begin
 						shrg_r_pix <= r_shrg[ last_pixel ];
 						shrg_g_pix <= g_shrg[ last_pixel ];
 						shrg_b_pix <= b_shrg[ last_pixel ];
 					end else begin
-					    //$display("scb[5] %x  set last_pixel %x",scb[5],video_data[7:4]);
-						last_pixel<=video_data[7:4];
-						shrg_r_pix <= r_shrg[  video_data[7:4]];
-						shrg_g_pix <= g_shrg[  video_data[7:4]];
-						shrg_b_pix <= b_shrg[  video_data[7:4]];
+						last_pixel<=shr_byte[7:4];
+						shrg_r_pix <= r_shrg[  shr_byte[7:4]];
+						shrg_g_pix <= g_shrg[  shr_byte[7:4]];
+						shrg_b_pix <= b_shrg[  shr_byte[7:4]];
 					end
 				end
 				'b10:
 				begin
-					if (video_data[3:0]==4'b0 && scb[5]) begin
+					if (shr_byte[3:0]==4'b0 && scb[5]) begin
 						shrg_r_pix <= r_shrg[ last_pixel ];
 						shrg_g_pix <= g_shrg[ last_pixel ];
 						shrg_b_pix <= b_shrg[ last_pixel ];
 					end else begin
-						last_pixel<=video_data[3:0];
-						shrg_r_pix <= r_shrg[  video_data[3:0]];
-						shrg_g_pix <= g_shrg[  video_data[3:0]];
-						shrg_b_pix <= b_shrg[  video_data[3:0]];
+						last_pixel<=shr_byte[3:0];
+						shrg_r_pix <= r_shrg[  shr_byte[3:0]];
+						shrg_g_pix <= g_shrg[  shr_byte[3:0]];
+						shrg_b_pix <= b_shrg[  shr_byte[3:0]];
 					end
 				end
 			endcase
+		end
 		end
 		// The first 320-mode pixel bypasses this pipeline (first_pix at
 		// H==BL+1), so it has to update the fill colour here.
 		if (H == (BL+1) && !scb[7] && !(scb[5] && video_data[7:4] == 4'd0))
 			last_pixel <= video_data[7:4];
 
-	end else if (H == 10'd750) begin
-		// --- bus-visible late-HBL prefetch (real VGC bus schedule; the
-		// display keeps latching from the existing HTOTAL-4 / H<32 pass).
-		// Everything on this bus shows the LAST byte of its fetch group
-		// (like the pixel slots' byte 4k+3): the palette moves 4 bytes per
-		// 1MHz slot (samples at capture cols 9-16 = bytes 3,7,...,31), and
-		// the SCB is fetched as an even/odd pair for the CURRENT row, the
-		// odd byte visible at col 17 ($9D00 + (nextrow|1)). Palette select
-		// keys off the NEXT row's SCB -- these fetches prepare the row about
-		// to be displayed (capture cells for row r read at the end of line
-		// r-1). Verified against FLOATBUS expct7/expct8 with the test's own
-		// SCB table. ---
-		video_addr_shrg <= 23'h19D00 + {14'b0, (V[7:0]+8'd1)};      // SCB(next row)
-	end else if (H == 10'd752) begin
+	end else if (H == 10'd750 && SHRG && shr_next_valid) begin
+		// True hardware HBL SCB prefetch (~8 Mega II cycles after H_M2_WRAP = 645)
+		video_addr_shrg <= 23'h19D00 + {14'b0, (V[7:0]+8'd1)};
+	end else if (H == 10'd752 && SHRG && shr_next_valid) begin
+		scb <= video_data;
+		if (video_data[6])
+			scanline_irq <= 1'b1;
 		shr_pal_base <= 23'h19E00 + {14'b0, video_data[3:0], 5'b00000};
 		shr_pal_slot <= 3'd0;
-	end else if (H == 10'd758 || H == 10'd772 || H == 10'd786 || H == 10'd800
-	          || H == 10'd814 || H == 10'd828 || H == 10'd842 || H == 10'd856) begin
-		video_addr_shrg <= shr_pal_base + {18'b0, shr_pal_slot, 2'b11};  // byte 4m+3
-		shr_pal_slot <= shr_pal_slot + 3'd1;
-	end else if (H == 10'd870) begin
+		shr_pal_sub  <= 4'd0;
+	end else if (H >= 10'd758 && H < 10'd870 && SHRG && shr_next_valid) begin
+		// Fetch all 32 palette bytes across the 8 Mega II HBL slots (4 bytes per
+		// 14-tick slot) and leave byte 4m+3 on video_addr_shrg during ticks 3..13
+		// so FLOATBUS capture cols 9..16 sample the exact hardware latch byte.
+		case (shr_pal_sub)
+			4'd0: video_addr_shrg <= shr_pal_base + {18'b0, shr_pal_slot, 2'd0};
+			4'd1: video_addr_shrg <= shr_pal_base + {18'b0, shr_pal_slot, 2'd1};
+			4'd2: begin
+				video_addr_shrg <= shr_pal_base + {18'b0, shr_pal_slot, 2'd2};
+				g_shrg[{shr_pal_slot, 1'b0}] <= video_data[7:4];
+				b_shrg[{shr_pal_slot, 1'b0}] <= video_data[3:0];
+			end
+			4'd3: begin
+				video_addr_shrg <= shr_pal_base + {18'b0, shr_pal_slot, 2'd3};
+				r_shrg[{shr_pal_slot, 1'b0}] <= video_data[3:0];
+			end
+			4'd4: begin
+				g_shrg[{shr_pal_slot, 1'b1}] <= video_data[7:4];
+				b_shrg[{shr_pal_slot, 1'b1}] <= video_data[3:0];
+			end
+			4'd5: begin
+				r_shrg[{shr_pal_slot, 1'b1}] <= video_data[3:0];
+			end
+			default: ;
+		endcase
+		if (shr_pal_sub == 4'd13) begin
+			shr_pal_sub  <= 4'd0;
+			shr_pal_slot <= shr_pal_slot + 3'd1;
+		end else begin
+			shr_pal_sub  <= shr_pal_sub + 4'd1;
+		end
+	end else if (H == 10'd870 && SHRG && shr_next_valid) begin
 		// SCB even/odd pair for the NEXT row; the odd byte is what the CPU
-		// samples at capture col 17
+		// samples at FLOATBUS capture col 17 (~H=886)
 		video_addr_shrg <= 23'h19D00 + {14'b0, (V[7:0]+8'd1) | 8'd1};
 	end
 
@@ -369,10 +361,10 @@ end
 
 /* APPLE IIe */
 
-// Flash counter for blinking text (~2Hz, toggles every ~0.25 seconds)
-reg [22:0] flash_cnt;
-always @(posedge clk_vid) if (ce_pix) flash_cnt <= flash_cnt + 1'b1;
-wire flash_state = flash_cnt[21];
+// Mega II hardware text flash counter: toggles every 16 VBL frames (~1.87 Hz NTSC / ~1.56 Hz PAL)
+reg [4:0] flash_vbl_cnt = 5'd0;
+always @(posedge clk_vid) if (ce_pix && vbl_irq) flash_vbl_cnt <= flash_vbl_cnt + 5'd1;
+wire flash_state = flash_vbl_cnt[4];
 
 // Apple IIgs color palette (16 colors) - matches KEGS g_lores_colors
 reg [11:0] palette_rgb_r[0:15] = '{
@@ -394,9 +386,9 @@ reg [11:0] palette_rgb_r[0:15] = '{
     12'hfff  // 15  White
 };
 
-// Color lookup functions using IIgs palette
-// Use latched border color for consistent horizontal lines during raster effects
-wire [11:0] BORGB = palette_rgb_r[bordercolor_latched];
+// Live border color ($C034[3:0]): unlatched so mid-scanline raster splits and
+// overscan border plasmas update on the exact pixel clock, matching real VGC.
+wire [11:0] BORGB = palette_rgb_r[BORDERCOLOR];
 wire [11:0] TRGB = palette_rgb_r[TEXTCOLOR[7:4]];
 wire [11:0] BRGB = palette_rgb_r[TEXTCOLOR[3:0]];
 // Authentic Apple II NTSC Color Artifacting Algorithm  
@@ -415,23 +407,6 @@ initial begin
     basis_r[2] = 8'h07; basis_g[2] = 8'h67; basis_b[2] = 8'h2C; // Color 2
     basis_r[3] = 8'h38; basis_g[3] = 8'h52; basis_b[3] = 8'h07; // Color 3
 end
-
-// 6-pixel shift register for authentic Apple II color detection
-reg [5:0] apple2_shift_reg;
-
-// Horizontal pixel counter for authentic Apple II color phase (modulo 4)
-// Use H counter with offset to maintain proper phase relationship
-reg [10:0] pixel_counter;
-// Color phase for NTSC artifact colors - needs to be aligned with actual Apple II timing
-// The base phase comes from H position with an offset for correct alignment.
-// Bit 7 of the hires byte (stored in graphics_color[0]) shifts the phase by 1,
-// selecting between violet/green (bit7=0) and blue/orange (bit7=1) palettes.
-wire [1:0] color_phase_base = (H[1:0] + 2'b11) & 2'b11; // Offset by 3 for base alignment
-wire [1:0] color_phase = (color_phase_base + {1'b0, graphics_color[0]}) & 2'b11;
-
-// Authentic Apple II tint consistency check
-wire consistent_tint = (apple2_shift_reg[0] == apple2_shift_reg[4]) & 
-                       (apple2_shift_reg[5] == apple2_shift_reg[1]);
 
 // --- Double hi-res 16-color decode (AppleColor RGB card behavior) ----------
 // Ported from gssquared displaypp (VideoScanGenerator_RGB + HiresColorTable):
@@ -474,10 +449,14 @@ endfunction
 // produce rotated hues; 0 matches orange dome / dark blue tapestry / red
 // borders exactly).
 localparam [1:0] DHR_PHASE = 2'b00;
+localparam [1:0] HGR_PHASE = 2'b10;
 
 reg [10:0] dhr_win;
 reg [15:0] dhr_hold;
 reg [1:0]  dhr_nib;
+wire hires40_mode;
+wire [1:0] rgb_lut_phase = hires40_mode ? HGR_PHASE : DHR_PHASE;
+wire [9:0] rgb_lut_hmin  = hires40_mode ? (BLE + 10'd6) : (BLE + 10'd4);
 always @(posedge clk_vid) if (ce_pix) begin
     // Start one tick early so the window also holds head-start bit 0 (BLE-2).
     if (H < BLE - 10'd1 || H >= BRE + 10'd8) begin
@@ -485,10 +464,9 @@ always @(posedge clk_vid) if (ce_pix) begin
         dhr_nib  <= 2'd0;
     end else begin
         dhr_win <= {dhr_win[9:0], graphics_pixel};
-        // First group latch at BLE+4, so it is valid when the window opens
-        // at BLE+5. Latching at BLE+5 showed the previous line's last group
-        // in the first 4 pixels (#4 DHR left-edge garbage).
-        if (H[1:0] == DHR_PHASE && H >= BLE + 10'd4) begin
+        // First group latch at BLE+4 (DHR, po=5) or BLE+6 (HIRES40, po=4),
+        // valid when each mode's window opens one tick later.
+        if (H[1:0] == rgb_lut_phase && H >= rgb_lut_hmin) begin
             dhr_hold <= dhr_lut[{dhr_win[9:0], graphics_pixel}];
             dhr_nib  <= 2'd0;
         end else
@@ -509,80 +487,29 @@ wire [11:0] dhr_rgb   = dhr_pal(dhr_color);
 // BLE+5 (see iie_rgb).
 // ---------------------------------------------------------------------------
 
-// Apple II color generation logic
+// Effective monochrome display mode:
+//   monitor_type == 0: Color RGB (Std) -- $C021 MONOCOLOR only affects composite on real IIgs
+//   monitor_type == 1: Composite ($C021) -- $C021[7]=1 disables chroma & HIRES40 artifacting
+//   monitor_type >= 2: Monochrome White (2), Green P31 (3), Amber P3 (4)
+wire eff_mono = (monitor_type == 3'd1) ? MONOCOLOR : (monitor_type >= 3'd2);
+
+// Apple II color generation logic (HIRES40 & Composite DHIRES are rendered via 24-bit hgr_rgb24 below)
 reg [7:0] apple2_r, apple2_g, apple2_b;
 always @(*) begin
-    if (hires_mode) begin
-        // Start with black background
-        apple2_r = 8'h00;
-        apple2_g = 8'h00;
-        apple2_b = 8'h00;
-
-        // Use NTSC color artifacting for ALL hires modes (including DHIRES)
-        // The dhires_mode monochrome rendering was breaking games like 8bit-Slicks
-        // that run in standard HIRES but with EIGHTYCOL left set by menu software.
-        // True DHIRES color (16-color) mode would need different handling.
-        if (dhires_mode) begin
-            if (DHRG_MONO) begin
-                // Mono double-hi-res (NEWVIDEO[5] set, e.g. A2Desktop): render raw
-                // 1bpp pixels from the registered graphics_pixel. That stream is
-                // byte-exact but one pixel LATE, with a stale garbage bit landing in
-                // the first displayed column (verified against GSSquared: our pixels
-                // were ground truth >> 1). The display window below starts at BLE+1
-                // to skip the garbage column and show the full 560 real pixels; the
-                // whole image sits 1px right of nominal, which beats the comb tap
-                // (its reload bypass skews mid-byte cadence) and the apple2_shift_reg
-                // artifact window (6-deep fill transient mangled the cursor).
-                // Programs that run hires+80col but with AN3=1 (e.g. 8bit-Slicks)
-                // have dhires_mode=0 and keep artifacting.
-                apple2_r = graphics_pixel ? 8'hff : 8'h00;
-                apple2_g = graphics_pixel ? 8'hff : 8'h00;
-                apple2_b = graphics_pixel ? 8'hff : 8'h00;
-            end else begin
-                // Color double-hi-res: AppleColor RGB 16-color decode (see the
-                // dhr_lut pipeline above). 6px decode latency; the dhires-color
-                // border window below is shifted to match.
-                apple2_r = {dhr_rgb[11:8], dhr_rgb[11:8]};
-                apple2_g = {dhr_rgb[7:4],  dhr_rgb[7:4]};
-                apple2_b = {dhr_rgb[3:0],  dhr_rgb[3:0]};
-            end
-        end
-        else if (consistent_tint) begin
-            // Regular hires with consistent tint: display color using basis vectors
-            // Add contributions from 4 adjacent pixels
-            if (apple2_shift_reg[3]) begin
-                apple2_r = apple2_r + basis_r[(color_phase + 1) & 2'b11];
-                apple2_g = apple2_g + basis_g[(color_phase + 1) & 2'b11];
-                apple2_b = apple2_b + basis_b[(color_phase + 1) & 2'b11];
-            end
-            if (apple2_shift_reg[4]) begin
-                apple2_r = apple2_r + basis_r[(color_phase + 2) & 2'b11];
-                apple2_g = apple2_g + basis_g[(color_phase + 2) & 2'b11];
-                apple2_b = apple2_b + basis_b[(color_phase + 2) & 2'b11];
-            end
-            if (apple2_shift_reg[1]) begin
-                apple2_r = apple2_r + basis_r[(color_phase + 3) & 2'b11];
-                apple2_g = apple2_g + basis_g[(color_phase + 3) & 2'b11];
-                apple2_b = apple2_b + basis_b[(color_phase + 3) & 2'b11];
-            end
-            if (apple2_shift_reg[2]) begin
-                apple2_r = apple2_r + basis_r[color_phase];
-                apple2_g = apple2_g + basis_g[color_phase];
-                apple2_b = apple2_b + basis_b[color_phase];
-            end
+    apple2_r = 8'h00;
+    apple2_g = 8'h00;
+    apple2_b = 8'h00;
+    if (hires_mode && dhires_mode) begin
+        if (DHRG_MONO || eff_mono) begin
+            apple2_r = graphics_pixel ? 8'hff : 8'h00;
+            apple2_g = graphics_pixel ? 8'hff : 8'h00;
+            apple2_b = graphics_pixel ? 8'hff : 8'h00;
         end else begin
-            // Tint is changing: display only black, gray, or white
-            case (apple2_shift_reg[3:2])
-                2'b11: begin apple2_r = 8'hFF; apple2_g = 8'hFF; apple2_b = 8'hFF; end // White
-                2'b01, 2'b10: begin apple2_r = 8'h80; apple2_g = 8'h80; apple2_b = 8'h80; end // Gray
-                default: begin apple2_r = 8'h00; apple2_g = 8'h00; apple2_b = 8'h00; end // Black
-            endcase
+            // Color double-hi-res (Color RGB mode): AppleColor RGB 16-color decode.
+            apple2_r = {dhr_rgb[11:8], dhr_rgb[11:8]};
+            apple2_g = {dhr_rgb[7:4],  dhr_rgb[7:4]};
+            apple2_b = {dhr_rgb[3:0],  dhr_rgb[3:0]};
         end
-    end else begin
-        // Not hi-res mode: use existing lores logic
-        apple2_r = 8'h00;
-        apple2_g = 8'h00;
-        apple2_b = 8'h00;
     end
 end
 
@@ -680,7 +607,14 @@ wire textpixel = text_shift_reg[0];
     endfunction
 
 
-        // Double Lores
+        // Double Lores: Aux-bank 4-bit nibbles are phase-rotated left by 1 bit
+        // ({nib[2:0], nib[3]}) relative to Main-bank nibbles per Sather Ch. 8.
+    function automatic bit [3:0] loresNibble(input [7:0] vd, input bit seg, input bit rot_aux);
+        reg [3:0] raw;
+        raw = seg ? vd[7:4] : vd[3:0];
+        return rot_aux ? {raw[2:0], raw[3]} : raw;
+    endfunction
+
     function automatic bit [6:0] expandLores80([7:0] vd, bit seg);
         reg [6:0] vs;
         case (seg)
@@ -754,9 +688,26 @@ reg buffer_needs_reload;         // Flag to reload buffer when chram_x increment
 // Color artifacting for hires mode (simplified version of apple2hack logic)
 
 // Current mode detection using existing line_type_w
-wire lores_mode = (line_type_w == LORES40_LINE) | (line_type_w == LORES80_LINE);
-wire hires_mode = (line_type_w == HIRES40_LINE) | (line_type_w == HIRES80_LINE);
+wire lores80_mode = (line_type_w == LORES80_LINE);
+wire lores_mode = (line_type_w == LORES40_LINE) | lores80_mode;
+assign hires40_mode = (line_type_w == HIRES40_LINE);
+wire hires_mode = hires40_mode | (line_type_w == HIRES80_LINE);
 wire graphics_mode = lores_mode | hires_mode;
+
+// HIRES40 14M half-pixel delay shifter (Sather Ch. 8 Fig. 8.11):
+// Each 7-bit Hi-Res byte expands to 14 14M subpixels; when bit 7 is set (and
+// AN3=1; clearing AN3 without 80COL disables bit 7 to emulate a Rev. 0 Apple ][),
+// the stream is delayed by 1 14M tick (70 ns), shifting in the previous byte's
+// unshifted bit 6 (0 at left border, clamped to 0 at right border col 40).
+reg  [13:0] hgr_shift14;
+reg         hgr_prev_sub;
+wire [13:0] hgr_raw14  = {video_data[6], video_data[6], video_data[5], video_data[5],
+                          video_data[4], video_data[4], video_data[3], video_data[3],
+                          video_data[2], video_data[2], video_data[1], video_data[1],
+                          video_data[0], video_data[0]};
+wire        hgr_dly    = AN3 & video_data[7];
+wire [13:0] hgr_init14 = hgr_dly ? {hgr_raw14[12:0], 1'b0}         : hgr_raw14;
+wire [13:0] hgr_load14 = hgr_dly ? {hgr_raw14[12:0], hgr_prev_sub} : hgr_raw14;
 
 // Current graphics pixel output (combinational for immediate display, no pipeline delay)
 // During buffer reload, output the first pixel of the new byte directly
@@ -783,12 +734,14 @@ wire ldps_load;
 // So ldps_load at xpos=10 gives us reload at xpos=11, which is still too early.
 // We need reload to happen AFTER video_data is valid at xpos=13.
 // Solution: change ldps_load to xpos=12 so reload happens at xpos=13 when data is ready.
+wire [3:0] ii_reload_xpos = lores80_mode ? 4'd5 : (line_is_80 ? 4'd3 : 4'd12);
 assign ldps_load = (SHRG) ?
                    // SHRG mode timing
                    ((H >= (BL-4) && H < BL) || (H >= BL && ((EIGHTYCOL && (xpos == 3)) || (!EIGHTYCOL && (xpos == 12))))) :
-                   // Apple II mode timing (line_is_80: text80/lores80/dhires use the
-                   // 80-col cadence; HIRES40+EIGHTYCOL=1 stays on the 40-col cadence)
-                   ((H >= (BLE-4) && H < BLE) || (H >= BLE && ((line_is_80 && (xpos == 3)) || (!line_is_80 && (xpos == 12)))));
+                   // Apple II mode timing: LORES80 reloads at xpos==6 (ldps_load at 5) so
+                   // every Aux/Main column displays all 7 pixels; DHIRES reloads at xpos==4
+                   // (paired with its 2px BLE-2/BLE-1 head-start); 40-col reloads at xpos==13.
+                   ((H >= (BLE-4) && H < BLE) || (H >= BLE && (xpos == ii_reload_xpos)));
 
 reg [3:0] xpos;
 reg [16:0] aux;
@@ -808,11 +761,73 @@ reg aux_bank_early;
 wire        iie_v      = (V >= V_SCAN) && (V < BBE);
 wire        iie_txtwin = iie_v && (H >= BLE + 10'd1) && (H < BRE + 10'd1);
 wire        iie_gfxwin = iie_v && (H >= BLE + 10'd5) && (H <= BRE + 10'd4);
-wire        iie_fast   = GR && (dhires_mode ? !DHRG_MONO : !lores_mode); // hires, color dhires
-wire        iie_mono   = GR && dhires_mode && DHRG_MONO;
-wire [11:0] iie_slow   = !iie_txtwin ? BORGB :
+wire        iie_fast   = GR && dhires_mode && !(DHRG_MONO || eff_mono); // color dhires
+wire        iie_mono   = GR && dhires_mode && (DHRG_MONO || eff_mono);
+wire [11:0] iie_slow   = (!iie_txtwin || hires40_mode) ? BORGB :
                          GR          ? graphics_rgb :
                          textpixel   ? TRGB : BRGB;
+
+// HIRES40 & Composite-NTSC DHIRES 24-bit finished pixel window:
+// At H = BLE+7+j (91..650), HIRES40 places subpixel j in dhr_win[6] (taps [8:3],
+// phase (H+1)&3) while DHIRES (1 dot earlier head-start + 70ns colorburst shift)
+// places subpixel j in dhr_win[7] (taps [9:4], phase (H+2)&3). Both share the
+// 2-stage hgr_d0->hgr_d1 pipe to land at output H = 93+j alongside centre_d[2].
+wire        dhr_comp_en     = GR && dhires_mode && !DHRG_MONO && (monitor_type == 3'd1) && !eff_mono;
+wire        hgr_win         = iie_v && (hires40_mode || dhr_comp_en) && (H >= BLE + 10'd7) && (H <= BRE + 10'd6);
+wire [5:0]  ntsc_taps       = dhires_mode ? dhr_win[9:4] : dhr_win[8:3];
+wire [1:0]  hgr_ntsc_phase  = (H[1:0] + (dhires_mode ? 2'b10 : 2'b01)) & 2'b11;
+wire        hgr_ntsc_tint   = (ntsc_taps[5] == ntsc_taps[1]) && (ntsc_taps[0] == ntsc_taps[4]);
+reg  [7:0]  hgr_ntsc_r, hgr_ntsc_g, hgr_ntsc_b;
+always @(*) begin
+	hgr_ntsc_r = 8'h00;
+	hgr_ntsc_g = 8'h00;
+	hgr_ntsc_b = 8'h00;
+	if (hgr_ntsc_tint) begin
+		if (ntsc_taps[2]) begin
+			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd1) & 2'b11];
+			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd1) & 2'b11];
+			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd1) & 2'b11];
+		end
+		if (ntsc_taps[1]) begin
+			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd2) & 2'b11];
+			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd2) & 2'b11];
+			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd2) & 2'b11];
+		end
+		if (ntsc_taps[4]) begin
+			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd3) & 2'b11];
+			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd3) & 2'b11];
+			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd3) & 2'b11];
+		end
+		if (ntsc_taps[3]) begin
+			hgr_ntsc_r = hgr_ntsc_r + basis_r[hgr_ntsc_phase];
+			hgr_ntsc_g = hgr_ntsc_g + basis_g[hgr_ntsc_phase];
+			hgr_ntsc_b = hgr_ntsc_b + basis_b[hgr_ntsc_phase];
+		end
+	end else begin
+		case ({ntsc_taps[2], ntsc_taps[3]})
+			2'b11:         begin hgr_ntsc_r = 8'hFF; hgr_ntsc_g = 8'hFF; hgr_ntsc_b = 8'hFF; end
+			2'b01, 2'b10:  begin hgr_ntsc_r = 8'h80; hgr_ntsc_g = 8'h80; hgr_ntsc_b = 8'h80; end
+			default:       begin hgr_ntsc_r = 8'h00; hgr_ntsc_g = 8'h00; hgr_ntsc_b = 8'h00; end
+		endcase
+	end
+end
+wire [23:0] hgr_mono_rgb = !ntsc_taps[3]          ? 24'h000000 :
+                           (monitor_type == 3'd3) ? 24'h3FFF3F :
+                           (monitor_type == 3'd4) ? 24'hFFBE0F :
+                                                    24'hFFFFFF;
+wire [23:0] hgr_rgb24    = eff_mono               ? hgr_mono_rgb :
+                           (monitor_type == 3'd1) ? {hgr_ntsc_r, hgr_ntsc_g, hgr_ntsc_b} :
+                                                    {dhr_rgb[11:8], dhr_rgb[11:8],
+                                                     dhr_rgb[7:4],  dhr_rgb[7:4],
+                                                     dhr_rgb[3:0],  dhr_rgb[3:0]};
+reg  [23:0] hgr_d0, hgr_d1;
+reg         hgr_win_d0, hgr_win_d1;
+always @(posedge clk_vid) if (ce_pix) begin
+	hgr_d0     <= hgr_rgb24;
+	hgr_d1     <= hgr_d0;
+	hgr_win_d0 <= hgr_win;
+	hgr_win_d1 <= hgr_win_d0;
+end
 reg  [11:0] slow_d [0:3];
 reg  [11:0] mono_d [0:5];
 always @(posedge clk_vid) if (ce_pix) begin
@@ -851,6 +866,8 @@ begin
 			// Apple II modes: start loading at H=68
 			// Pre-fetch timing: chram_x=0 at H=68, reload at H=71, data ready at H=72
 			if (H == BLE-4) begin
+				buffer_needs_reload <= 1'b0;
+				hgr_prev_sub <= 1'b0;
 				if (line_is_80) begin
 					chram_x <= 0;
 					chram_x_early <= 0;
@@ -865,19 +882,22 @@ begin
 			end else if (H == (BLE-1)) begin
 				// Pre-load the shift register at H=71 so first pixel is ready at H=72
 				// This is the ONLY place where we load during the init block
-				if (hires_mode) begin
+				if (hires40_mode) begin
+					hgr_shift14 <= {1'b0, hgr_init14[13:1]};
+					hgr_prev_sub <= video_data[6];
+					graphics_color <= {3'b0, video_data[7]};
+					buffer_needs_reload <= 1'b0;
+				end else if (hires_mode) begin
 					// Double hi-res: pre-shifted by 2 -- bits 0 and 1 of the first
 					// aux byte are emitted directly through graphics_pixel below
 					// (the registered pixel path otherwise starts 2px late and the
 					// first mid-line reload clips the byte to 5 of its 7 pixels:
 					// the A2Desktop "doubled cursor" / broken left edge).
-					graphics_pix_shift <= dhires_mode
-						? {video_data[6], video_data[6], video_data[6], video_data[6:2]}
-						: expandHires40(video_data);
+					graphics_pix_shift <= {video_data[6], video_data[6], video_data[6], video_data[6:2]};
 					graphics_color <= {3'b0, video_data[7]};
 				end else if (lores_mode) begin
 					graphics_pix_shift <= {expandLores40(video_data, window_y_w[2]), 1'b0};
-					graphics_color <= window_y_w[2] ? video_data[7:4] : video_data[3:0];
+					graphics_color <= loresNibble(video_data, window_y_w[2], lores80_mode & aux[16]);
 				end
 			end
 		end
@@ -887,16 +907,17 @@ begin
 		if (H < 71) begin
 			graphics_pix_shift <= 8'b0;
 			graphics_color <= 4'b0;
+			hgr_shift14 <= 14'd0;
+			hgr_prev_sub <= 1'b0;
 		end
-		apple2_shift_reg <= 6'b0;
 		graphics_pixel <= 1'b0;
-		pixel_counter <= 11'b0;
 		// Double hi-res head start (after the unconditional clear above so it
 		// wins): emit the first aux byte's bits 0/1 directly; the shift-register
 		// path takes over at bit 2 via the pre-shifted preload. video_data holds
 		// aux byte 0 from H=BLE-2 (address set at BLE-4, one BRAM cycle).
 		if (dhires_mode && H == (BLE-2)) graphics_pixel <= video_data[0];
 		if (dhires_mode && H == (BLE-1)) graphics_pixel <= video_data[1];
+		if (hires40_mode && H == (BLE-1)) graphics_pixel <= hgr_init14[0];
 		text_shift_reg <= 7'b0;
 	end
 	else
@@ -909,66 +930,64 @@ begin
 			         H, xpos, chram_x, buffer_needs_reload, graphics_pix_shift, graphics_pix_shift[0], video_data);
 `endif
 		if (graphics_mode && GR) begin
-			// Reload buffer when chram_x changes (new memory data available)
-			// Only reload if chram_x is within valid range (0-39 for 40-col, 0-59 for 80-col)
-			if (buffer_needs_reload) begin
-				// Only load valid data if chram_x is within valid range (0-59 for 40-col, 0-79 for 80-col)
-				if ((line_is_80 && chram_x < 60) || (!line_is_80 && chram_x < 40)) begin
-					if (lores_mode) begin
-						// Lores: expand nibbles based on line position
-						graphics_pix_shift <= {expandLores40(video_data, window_y_w[2]), 1'b0};
-						graphics_color <= window_y_w[2] ? video_data[7:4] : video_data[3:0];
+			if (hires40_mode) begin
+				if (buffer_needs_reload) begin
+					if (chram_x < 6'd40) begin
+						graphics_pixel <= hgr_load14[0];
+						hgr_shift14    <= {1'b0, hgr_load14[13:1]};
+						hgr_prev_sub   <= video_data[6];
+						graphics_color <= {3'b0, video_data[7]};
+					end else begin
+						// Right border after col 39: clamp lookahead stream to 0 (black)
+						graphics_pixel <= 1'b0;
+						hgr_shift14    <= 14'd0;
+						hgr_prev_sub   <= 1'b0;
+					end
+					buffer_needs_reload <= 1'b0;
+				end else begin
+					graphics_pixel <= hgr_shift14[0];
+					hgr_shift14    <= {1'b0, hgr_shift14[13:1]};
+				end
+			end else begin
+				// Reload buffer when chram_x changes (new memory data available)
+				// Only reload if chram_x is within valid range (0-39 for 40-col, 0-59 for 80-col)
+				if (buffer_needs_reload) begin
+					// chram_x is the 0..39 byte column offset in both 40-col and 80-col modes
+					if (chram_x < 6'd40) begin
+						if (lores_mode) begin
+							// Lores: expand nibbles based on line position (rotate Aux nibbles in LORES80)
+							graphics_pix_shift <= {expandLores40(video_data, window_y_w[2]), 1'b0};
+							graphics_color <= loresNibble(video_data, window_y_w[2], lores80_mode & aux[16]);
+`ifdef VGC_DEBUG
+							if (H >= BL && H <= 100 && V == BT)
+								$display("  LORES RELOAD: H=%d video_data=%h expanded=%b color=%h", H, video_data, {expandLores40(video_data, window_y_w[2]), 1'b0}, window_y_w[2] ? video_data[7:4] : video_data[3:0]);
+`endif
+						end else if (hires_mode) begin
+							graphics_pix_shift <= expandHires40(video_data);
+							graphics_color <= {3'b0, video_data[7]};
+						end
+					end
+					// Always clear reload flag, even if we skipped loading due to out-of-bounds
+					buffer_needs_reload <= 1'b0;
+				end else begin
+					// Shift pixels out: every clock in 80-col, every 2 clocks in 40-col (pixel doubling)
+					// In 40-col mode: shift on odd xpos (1,3,5,7,9,11,13) so each pixel displays twice
+					if (line_is_80 || xpos[0] == 1'b1) begin
+						// Shift with last-pixel fill to avoid introducing black seams
+						graphics_pix_shift <= {graphics_pix_shift[0], graphics_pix_shift[7:1]};
 `ifdef VGC_DEBUG
 						if (H >= BL && H <= 100 && V == BT)
-							$display("  LORES RELOAD: H=%d video_data=%h expanded=%b color=%h", H, video_data, {expandLores40(video_data, window_y_w[2]), 1'b0}, window_y_w[2] ? video_data[7:4] : video_data[3:0]);
+							$display("  PIXEL SHIFT: H=%d xpos=%d shift_before=%b shift_after=%b pixel_out=%b", H, xpos, graphics_pix_shift, {graphics_pix_shift[0], graphics_pix_shift[7:1]}, graphics_pix_shift[0]);
 `endif
-					end else if (hires_mode) begin
-						// Hires: expand pixel bits (0-6), store color bit (7) separately
-						// Always store bit 7 for color phase - even in "DHIRES" mode since
-						// games like 8bit-Slicks run with EIGHTYCOL set but still need color
-						graphics_pix_shift <= expandHires40(video_data);
-						graphics_color <= {3'b0, video_data[7]};  // Store color/palette bit
+					end else begin
+						// Hold pixel for doubling in 40-column mode
+`ifdef VGC_DEBUG
+						if (H >= BL && H <= 100 && V == BT)
+							$display("  PIXEL HOLD: H=%d xpos=%d shift=%b pixel_out=%b", H, xpos, graphics_pix_shift, graphics_pix_shift[0]);
+`endif
 					end
 				end
-				// Always clear reload flag, even if we skipped loading due to out-of-bounds
-				buffer_needs_reload <= 1'b0;
-			end else begin
-				// Shift pixels out: every clock in 80-col, every 2 clocks in 40-col (pixel doubling)
-				// In 40-col mode: shift on odd xpos (1,3,5,7,9,11,13) so each pixel displays twice
-                if (line_is_80 || xpos[0] == 1'b1) begin
-                    // Shift with last-pixel fill to avoid introducing black seams
-                    graphics_pix_shift <= {graphics_pix_shift[0], graphics_pix_shift[7:1]};
-`ifdef VGC_DEBUG
-                    if (H >= BL && H <= 100 && V == BT)
-                        $display("  PIXEL SHIFT: H=%d xpos=%d shift_before=%b shift_after=%b pixel_out=%b", H, xpos, graphics_pix_shift, {graphics_pix_shift[0], graphics_pix_shift[7:1]}, graphics_pix_shift[0]);
-`endif
-                end else begin
-					// Hold pixel for doubling in 40-column mode
-`ifdef VGC_DEBUG
-					if (H >= BL && H <= 100 && V == BT)
-						$display("  PIXEL HOLD: H=%d xpos=%d shift=%b pixel_out=%b", H, xpos, graphics_pix_shift, graphics_pix_shift[0]);
-`endif
-				end
-			end
-			graphics_pixel <= graphics_pix_shift[0];
-			
-			// Update Apple II 6-pixel shift register for color artifacting
-			apple2_shift_reg <= {graphics_pixel, apple2_shift_reg[5:1]};
-			
-			// Increment pixel counter for color phase (during active video)
-			// Mode-dependent boundaries: SHRG uses full width, Apple II modes are centered
-			if (SHRG) begin
-				// SHRG mode: use full 640-pixel width (within 704 visible area)
-				if (H >= BL && H < BR && V >= V_SCAN && V < BB)
-					pixel_counter <= pixel_counter + 1'b1;
-				else if (H < BL)
-					pixel_counter <= 11'b0; // Reset at start of each line
-			end else begin
-				// Apple II modes: 192 lines starting at V=16 (scanline 0 to 191)
-				if (H >= BLE && H < BRE && V >= V_SCAN && V < BBE)
-					pixel_counter <= pixel_counter + 1'b1;
-				else if (H < BLE)
-					pixel_counter <= 11'b0; // Reset at start of each line
+				graphics_pixel <= graphics_pix_shift[0];
 			end
 		end
 
@@ -1042,7 +1061,8 @@ begin
 		end
 		if (!SHRG && GR && H > (BRE+4)) begin
 			graphics_pix_shift <= 8'b0;
-			apple2_shift_reg <= 6'b0;
+			hgr_shift14 <= 14'd0;
+			hgr_prev_sub <= 1'b0;
 			graphics_pixel <= 1'b0;
 			graphics_color <= 4'b0;  // Clear color to prevent stale palette lookups
 		end
@@ -1117,14 +1137,48 @@ end
 localparam [2:0] CENTRE_SHR = 3'd7;
 localparam [2:0] CENTRE_IIE = 3'd3;
 reg  [7:0] r0, g0, b0;
+wire [15:0] mono_y_sum = (16'd77 * {8'd0, r0}) + (16'd150 * {8'd0, g0}) + (16'd29 * {8'd0, b0});
+wire [7:0]  mono_y     = mono_y_sum[15:8];
+wire [7:0]  r0_out = !eff_mono               ? r0 :
+                     (monitor_type == 3'd3)  ? {2'b00, mono_y[7:2]} :
+                                               mono_y;
+wire [7:0]  g0_out = !eff_mono               ? g0 :
+                     (monitor_type == 3'd4)  ? ({1'b0, mono_y[7:1]} + {2'b00, mono_y[7:2]}) :
+                                               mono_y;
+wire [7:0]  b0_out = !eff_mono               ? b0 :
+                     (monitor_type == 3'd3)  ? {2'b00, mono_y[7:2]} :
+                     (monitor_type == 3'd4)  ? {4'b0000, mono_y[7:4]} :
+                                               mono_y;
 reg [23:0] centre_d [0:6];
+reg [23:0] centre_d7;
+reg [7:0]  shr_640_pipe;
+reg        shr_640_r0;
+// Clock shr_640_r0 on free-running clk_vid (not ce_pix) to match r0's exact
+// latency on both dual-rate FPGA clk_vid (28.636 MHz, 0.5px before ce_pix) and
+// single-rate Verilator sim, so shr_640_pipe[6] aligns identically with
+// centre_d[6] (H=52..691) and never leaks into video_geom's SHR_END=692 border.
+always @(posedge clk_vid) begin
+	shr_640_r0 <= SHRG && scb[7] && (H >= (BL + 10'd1)) && (H <= BR) && (V >= V_SCAN) && (V < BB);
+end
 always @(posedge clk_vid) if (ce_pix) begin
-	centre_d[0] <= {r0, g0, b0};
+	shr_640_pipe <= {shr_640_pipe[6:0], shr_640_r0};
+	centre_d[0] <= {r0_out, g0_out, b0_out};
 	centre_d[1] <= centre_d[0]; centre_d[2] <= centre_d[1]; centre_d[3] <= centre_d[2];
 	centre_d[4] <= centre_d[3]; centre_d[5] <= centre_d[4]; centre_d[6] <= centre_d[5];
+	centre_d7   <= centre_d[6];
 end
-always @(*)
-	{R, G, B} = centre_d[(SHRG ? CENTRE_SHR : CENTRE_IIE) - 3'd1];
+wire shr_640_blend = SHRG && (monitor_type == 3'd1) && !MONOCOLOR && shr_640_pipe[6] && shr_640_pipe[7];
+wire [8:0] shr_bl_r = {1'b0, centre_d[6][23:16]} + {1'b0, centre_d7[23:16]};
+wire [8:0] shr_bl_g = {1'b0, centre_d[6][15:8]}  + {1'b0, centre_d7[15:8]};
+wire [8:0] shr_bl_b = {1'b0, centre_d[6][7:0]}   + {1'b0, centre_d7[7:0]};
+always @(*) begin
+	if (!SHRG && hgr_win_d1)
+		{R, G, B} = hgr_d1;
+	else if (shr_640_blend)
+		{R, G, B} = {shr_bl_r[8:1], shr_bl_g[8:1], shr_bl_b[8:1]};
+	else
+		{R, G, B} = centre_d[(SHRG ? CENTRE_SHR : CENTRE_IIE) - 3'd1];
+end
 
 
 //assign a = chrom_data_out[chpos_x[2:0]];
@@ -1146,22 +1200,20 @@ wire GR = ~(TEXTG | mixed_mode_active);
 wire [15:0] lineaddr_result = lineaddr({2'b0, apple_ii_y_clamped});
 wire [22:0] video_addr_ii_base = {7'b0, lineaddr_result} + {17'b0, (dhires_mode ? chram_x_early : chram_x)};
 
-// 80-column modes (text80 and double hi-res) need aux memory bank switching
+// 80-column modes (text80, double lo-res, double hi-res) need aux memory bank switching
 wire text80_mode = (!GR & EIGHTYCOL);
 wire dhires_mode = (GR & HIRES_MODE & EIGHTYCOL & !AN3);  // Double Hi-Res mode
-wire use_aux_bank = (text80_mode | dhires_mode) & (dhires_mode ? aux_bank_early : aux[16]);
-// text80 floating-bus fetch: the real Mega II shows the pair's MAIN byte to
-// the CPU ("col80 is a nop" for the FLOATBUS capture), but our schedule has
-// the aux byte on video_data at the CPU sample tick (xpos 0 of the aux
-// half). The text path consumes video_data ONLY at xpos 6 (char ROM lookup;
-// the ROM registers it that tick and xpos 0 loads from chrom_data_out), so
-// overriding the ADDRESS at xpos 6 is invisible to the display -- the main
-// byte lands on video_data at xpos 0, right on the sample tick, and
-// persists through xpos 4 (covering the 2px sample-phase shift the NTSC
-// stretch introduces). aux[16] is already high at the preceding slot's
-// xpos 6 and chram_x already points at the current pair. Text80 only:
-// dhires consumes video_data continuously and must not be disturbed.
-wire fb_main_slot = text80_mode & aux[16] & (xpos == 4'd6);
+wire use_aux_bank = (text80_mode | lores80_mode | dhires_mode) & (dhires_mode ? aux_bank_early : aux[16]);
+// 80-column floating-bus fetch: on real Mega II hardware, only the MAIN RAM
+// byte of each column is connected to the CPU-visible 8-bit bus ("col80 is a
+// nop" for FLOATBUS). Drive the MAIN address on every idle BRAM cycle where
+// the display pipeline is not reading Aux so video_data holds the MAIN byte
+// across the entire CPU sample window (including the 2px NTSC stretch shift).
+wire fb_80_main   = (text80_mode | lores80_mode) &
+                    ((H == (BLE - 10'd1)) | ((H >= BLE) & aux[16] & ((xpos == 4'd6) | (xpos <= 4'd4))));
+wire fb_dhr_main  = dhires_mode &
+                    ((H == (BLE - 10'd1)) | ((H >= BLE) & aux[16] & aux_bank_early));
+wire fb_main_slot = fb_80_main | fb_dhr_main;
 wire [22:0] video_addr_ii = fb_main_slot ? video_addr_ii_base :
                             use_aux_bank ? video_addr_ii_base + 23'h10000 :
                                            video_addr_ii_base;
@@ -1182,7 +1234,29 @@ wire [2:0] chpos_y = apple_ii_y_clamped[2:0];
 //   bits 2:0: row within character (chpos_y)
 wire chrom_bit10 = video_data[7] | (video_data[6] & flash_state & ~ALTCHARSET);
 wire chrom_bit9 = video_data[6] & (ALTCHARSET | video_data[7]);
-assign chrom_addr = {1'b0, chrom_bit10, chrom_bit9, video_data[5:0], chpos_y};
+wire [7:0] base_glyph = {chrom_bit10, chrom_bit9, video_data[5:0]};
+reg        intl_hit;
+reg  [3:0] intl_idx;
+always @(*) begin
+    intl_hit = 1'b1;
+    intl_idx = 4'd0;
+    case (base_glyph)
+        8'h23, 8'hA3:        intl_idx = 4'd0; // #
+        8'h00, 8'h80, 8'hC0: intl_idx = 4'd1; // @
+        8'h1B, 8'h9B, 8'hDB: intl_idx = 4'd2; // [
+        8'h1C, 8'h9C, 8'hDC: intl_idx = 4'd3; // \
+        8'h1D, 8'h9D, 8'hDD: intl_idx = 4'd4; // ]
+        8'h60, 8'hE0:        intl_idx = 4'd5; // `
+        8'h7B, 8'hFB:        intl_idx = 4'd6; // {
+        8'h7C, 8'hFC:        intl_idx = 4'd7; // |
+        8'h7D, 8'hFD:        intl_idx = 4'd8; // }
+        8'h7E, 8'hFE:        intl_idx = 4'd9; // ~
+        default:             intl_hit = 1'b0;
+    endcase
+end
+assign chrom_addr = ((LANGSEL != 3'd0) && intl_hit)
+                  ? {1'b1, LANGSEL, chrom_bit10, intl_idx, chpos_y}
+                  : {1'b0, chrom_bit10, chrom_bit9, video_data[5:0], chpos_y};
 
 // Debug: trace MouseText character rendering
 // Uncomment to see what's happening with specific characters
@@ -1227,9 +1301,9 @@ end
 
 
 // VBL Pulse Generation
-// Generate a single-cycle pulse at the start of the vertical blanking interval
-// to avoid IRQ storms.
-wire v_blank = (V >= BBE); // V=208 is scanline 192 (V-16), where VBL begins per TN.IIGS.040
+// Fire on the authentic Mega II VBL rising edge (V == BBE-1, H > H_M2_WRAP=643),
+// matching $C019 (mega2_vbl) and $C02E/$C02F line-192 entry in video_timing.v.
+wire v_blank = ((V == (BBE - 9'd1)) && (H > 10'd643)) || (V >= BBE);
 reg v_blank_d;
 always @(posedge clk_vid) if(ce_pix) v_blank_d <= v_blank;
 assign vbl_irq = v_blank & ~v_blank_d;

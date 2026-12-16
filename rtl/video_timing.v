@@ -81,7 +81,7 @@ localparam [6:0]  HIDX_AT_H0  = 7'd0;
 // NOTE: this moves ONLY the CPU-visible counters ($C02E/$C02F) and the PH0
 // grid anchor; rendering (vcount/hcount, SHR SCB prefetch, blanking) is
 // untouched.
-localparam [10:0] H_M2_WRAP = 11'd645;
+localparam [10:0] H_M2_WRAP = 11'd643;
 reg [6:0] hidx;
 reg [3:0] hsub;
 reg [9:0] m2_v;
@@ -120,32 +120,31 @@ parameter V_BLANKING = 22; // Blanking lines
 // causes the counter reset to occur during the top border period
 // rather than at a transition.
 parameter V_LOAD = 250;                           // remainder of top border (NTSC)
-// PAL (LANGSEL bit 4): 312 lines/frame. The counter scheme maps directly to
-// the Sather vertical counter presets: NTSC loads $FA (250, 262 lines), PAL
-// loads $C8 (200, 312 lines). Everything else stays anchored at V_SCAN=256:
-// the 50 extra PAL lines (200-249) extend the top border / VBL region, the
-// vsync position is unchanged, and the visible frame grows to ~289 lines --
-// standard PAL. Takes effect at the next frame wrap when software toggles
-// $C02B mid-session (FTA demos, FLOATBUS "Hz" modes).
-wire [9:0] v_load = pal ? 10'd200 : 10'd250;
+// PAL (LANGSEL bit 4): 312 lines/frame, 910 pixels/line (65 * 14, no colorburst stretch).
+// Shift PAL VBlank by +25 lines so the 290-line visible frame has symmetric top/bottom
+// borders (44 top + 200 active + 46 bottom) instead of 69 top / 21 bottom.
+wire [10:0] hwl    = pal ? 11'd909 : HWL[10:0];
+wire [9:0]  v_load = pal ? 10'd200 : 10'd250;
 parameter V_SCAN = 256;                           // Buffer scanout
-parameter VFP = V_SCAN + B_BORDER + V_ACTIVE - 1; // Front porch
-parameter VSP = VFP + 3;                          // vsync
-parameter VBP = VSP + 4;                          // back porch
-parameter VTB = VBP + 15;                         // top border
+parameter VFP = V_SCAN + B_BORDER + V_ACTIVE - 1; // Front porch (476 NTSC)
+parameter VSP = VFP + 3;                          // vsync (479 NTSC)
+parameter VBP = VSP + 4;                          // back porch (483 NTSC)
+parameter VTB = VBP + 15;                         // top border (498 NTSC)
 parameter V_END = 10'd511;                        // counter resets
+wire [9:0] vfp = pal ? 10'd501 : VFP[9:0];
+wire [9:0] vsp = pal ? 10'd504 : VSP[9:0];
+wire [9:0] vbp = pal ? 10'd508 : VBP[9:0];
+wire [9:0] vtb = pal ? 10'd211 : VTB[9:0];
 
 parameter V_M2_VBL = V_SCAN + 191;
 
 always @(posedge clk_vid) if (ce_pix) begin
   hcount <= hcount + 11'd1;
 
-  case (hcount)
-    HFP: hblank <= 1;
-    HSP: hsync <= 0;
-    HBP: hsync <= 1;
-    HWL: begin hblank <= 0; hcount <= 0; end
-  endcase // case (hcount)
+  if (hcount == HFP)      hblank <= 1;
+  else if (hcount == HSP) hsync  <= 0;
+  else if (hcount == HBP) hsync  <= 1;
+  if (hcount >= hwl) begin hblank <= 0; hcount <= 0; end
 
   // Mega II horizontal counter: one char every 14 pixels; realign at the Mega
   // II wrap (H_M2_WRAP) so the 2-pixel stretch is absorbed there (during HBL,
@@ -162,7 +161,7 @@ always @(posedge clk_vid) if (ce_pix) begin
     // its whole capture phase from this edge.
     if (vcount == V_M2_VBL) mega2_vbl <= 1;
     if (vcount == V_SCAN - 1) mega2_vbl <= 0;
-  end else if (hsub == 4'd13) begin
+  end else if (hsub == ((!pal && hidx == 7'd2) ? 4'd15 : 4'd13)) begin
     hsub <= 4'd0;
     hidx <= (hidx == 7'd64) ? 7'd0 : hidx + 7'd1;
   end else begin
@@ -174,16 +173,14 @@ always @(posedge clk_vid) if (ce_pix) begin
 `endif
 end
 
-always @(posedge clk_vid) if (ce_pix && hcount == HWL) begin
+always @(posedge clk_vid) if (ce_pix && hcount >= hwl) begin
   vcount <= vcount + 10'd1;
 
-  case (vcount)
-    VFP: vblank <= 1;
-    VSP: vsync <= 0;
-    VBP: vsync <= 1;
-    VTB: vblank <= 0;
-    V_END: vcount <= v_load;
-  endcase // case (vcount)
+  if (vcount == vfp)             vblank <= 1;
+  else if (vcount == vsp)        vsync  <= 0;
+  else if (vcount == vbp)        vsync  <= 1;
+  else if (vcount == vtb || vcount == 10'd255) vblank <= 0;
+  if (vcount == V_END)           vcount <= v_load;
 end
 
 endmodule
