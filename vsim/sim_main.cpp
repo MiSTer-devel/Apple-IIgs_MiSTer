@@ -220,6 +220,9 @@ bool twgs_flag = false;           // --twgs: Accelerator card = TransWarp GS
 // --uthernet <3|4>: Uthernet II card in that slot, on a virtual network (sim/sim_uthernet2.cpp)
 int uthernet_slot = 0;
 bool serial_port_printer_flag = false;     // false = Modem (ch B), true = Printer (ch A)
+int  phasor_mode_flag = 0;                 // 0=Off, 1=Phasor (SW), 2=Mockingboard, 3=Echo+
+int  phasor_slot_flag = 4;                 // 4 or 5
+int  phasor_vol_flag  = 0;                 // 0=100%, 1=75%, 2=50%, 3=25%
 FILE* serial_out_file = nullptr;
 const char* serial_out_path = nullptr;
 int serial_baud = 9600;
@@ -1278,6 +1281,9 @@ int verilate() {
 		top->twgs_card = twgs_flag ? 1 : 0;
 		top->serial_port_printer = serial_port_printer_flag ? 1 : 0;
 		top->uth_slot = uthernet_slot;
+		top->phasor_mode = phasor_mode_flag & 3;
+		top->phasor_slot_sel = (phasor_slot_flag == 5) ? 1 : 0;
+		top->phasor_vol = phasor_vol_flag & 3;
 
 		// CPU speed step (--speed). Level signal; zipgs_regs applies it on change.
 		// --speed-after <frame>:<code> models the REAL MiSTer boot, where the
@@ -4773,6 +4779,11 @@ void show_help() {
 	printf("  --printer                     Same as --serial-port printer\n");
 	printf("  --serial-out <file>           Decode the MiSTer UART TX pin (8N1) into <file>\n");
 	printf("  --serial-baud <n>             Baud rate for --serial-out (default 9600)\n");
+	printf("  --phasor                      Enable Phasor 12-Voice stereo sound card (software-selectable mode)\n");
+	printf("  --mockingboard                Enable sound card locked to Mockingboard mode (6-voice)\n");
+	printf("  --echoplus                    Enable sound card locked to Echo+ mode (6-voice dual-mono)\n");
+	printf("  --phasor-slot <4|5>           Select sound card expansion slot (default 4)\n");
+	printf("  --phasor-vol <0..3>           Select sound card volume: 0=100%%, 1=75%%, 2=50%%, 3=25%% (default 0)\n");
 	printf("  --speed <step|MHz>            CPU accelerator speed: 0-4 or 2.8/3.6/4.8/7.2/14.3 (MHz).\n");
 	printf("                                Fast cycles only; I/O + banks E0/E1 stay 1 MHz (ZipGS-style).\n");
 	printf("                                Shares state with the ZipGS $C058-$C05F software interface.\n");
@@ -5044,6 +5055,28 @@ int main(int argc, char** argv, char** env) {
 		} else if (strcmp(argv[i], "--twgs") == 0) {
 			twgs_flag = true;
 			printf("Accelerator card: TransWarp GS\n");
+		} else if (strcmp(argv[i], "--phasor") == 0) {
+			phasor_mode_flag = 1;
+			printf("Sound card: Phasor 12-Voice (SW-selectable) in slot %d\n", phasor_slot_flag);
+		} else if (strcmp(argv[i], "--mockingboard") == 0) {
+			phasor_mode_flag = 2;
+			printf("Sound card: Mockingboard (locked) in slot %d\n", phasor_slot_flag);
+		} else if (strcmp(argv[i], "--echoplus") == 0) {
+			phasor_mode_flag = 3;
+			printf("Sound card: Echo+ (locked) in slot %d\n", phasor_slot_flag);
+		} else if (strcmp(argv[i], "--phasor-slot") == 0 && i + 1 < argc) {
+			phasor_slot_flag = atoi(argv[++i]);
+			if (phasor_slot_flag != 4 && phasor_slot_flag != 5) {
+				fprintf(stderr, "Error: --phasor-slot takes 4 or 5\n");
+				return 1;
+			}
+			printf("Sound card slot: %d\n", phasor_slot_flag);
+		} else if (strcmp(argv[i], "--phasor-vol") == 0 && i + 1 < argc) {
+			phasor_vol_flag = atoi(argv[++i]);
+			if (phasor_vol_flag < 0 || phasor_vol_flag > 3) {
+				fprintf(stderr, "Error: --phasor-vol takes 0..3 (0=100%%, 1=75%%, 2=50%%, 3=25%%)\n");
+				return 1;
+			}
 		} else if (strcmp(argv[i], "--serial-loopback") == 0) {
 			serial_loopback_flag = true;
 			printf("Serial loopback enabled - SCC channels A<->B cross-wired (external loopback cable)\n");

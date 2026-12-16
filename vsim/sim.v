@@ -74,6 +74,11 @@ module emu (
         input serial_port_printer,
         output uart_txd,
 
+        // Sim-only Phasor / Mockingboard / Echo+ Sound Card:
+        input  [1:0]  phasor_mode,
+        input         phasor_slot_sel,
+        input  [1:0]  phasor_vol,
+
         // Sim-only Uthernet II: card slot (0 = off) and its DDR3 port, served
         // by sim_main.cpp from a 64 KB window shared with the W5100 model
         input  [2:0]  uth_slot,
@@ -451,6 +456,9 @@ iigs  iigs(
         // Audio outputs
         .AUDIO_L(AUDIO_L),
         .AUDIO_R(AUDIO_R),
+        .phasor_mode(phasor_mode),
+        .phasor_slot_sel(phasor_slot_sel),
+        .phasor_vol(phasor_vol),
 
         // Serial (SCC Channel B = Modem by default with serial_port_printer=0; Channel A = Printer when 1)
         .UART_TXD(UART_TXD),

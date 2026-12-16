@@ -127,6 +127,10 @@ V_SRC = \
 	$(RTL)/soundglu.v \
 	$(RTL)/syncram.v \
 	$(RTL)/es5503.v \
+	$(RTL)/via6522.sv \
+	$(RTL)/ay8913.sv \
+	$(RTL)/ssi263.sv \
+	$(RTL)/phasor.sv \
 	$(RTL)/paddle_timer.v \
 	$(RTL)/iwm_woz.v \
 	$(RTL)/iwm_flux.v \
@@ -197,6 +201,12 @@ cputest:
 	(cd obj_dir_cpu; make -f Vcpu_clk_top.mk)
 	./obj_dir_cpu/Vcpu_tb
 
+# Standalone Applied Engineering Phasor (2x R6522 + 4x AY-3-8913 + SSI-263) unit test.
+phasortest:
+	$V -cc --exe --top-module phasor --Mdir ./obj_dir_phasor -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" ../rtl/via6522.sv ../rtl/ay8913.sv ../rtl/ssi263.sv ../rtl/phasor.sv phasor_tb.cpp -o Vphasor_tb
+	(cd obj_dir_phasor; make -f Vphasor.mk)
+	./obj_dir_phasor/Vphasor_tb
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_cpu
+	rm -rf obj_dir_mmu obj_dir_scc8530 obj_dir_cpu obj_dir_phasor
