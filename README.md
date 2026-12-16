@@ -68,7 +68,7 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
   * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2; recommended for maximum accuracy and copy-protected titles).
   * **`.po`** / **`.2mg`**: ProDOS-ordered and 2IMG disk images (Drive 1 `S2`, converted to WOZ in RAM by MiSTer Main).
 * **Key Features**:
-  * Full read and write support.
+  * Full read, write, and in-core disk formatting support (including formatting blank/unmapped WOZ1 & WOZ2 tracks, automatic IEEE `CRC-32` header updates, and pre-swap dirty-track flushing when opening the OSD).
   * Emulates the Apple 3.5" drive's internal microcontroller, supporting the SmartPort protocol over the IWM bus (using registers `$C0EC`/`$C0ED` and REQ/BSY handshaking).
   * Emulates variable track layout bit-densities across five speed groups (e.g., 75,136 bits for outer tracks down to 51,200 bits for inner tracks).
   * Supports write-protect SENSE status detection.
@@ -81,7 +81,7 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
   * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2; supports complex copy-protection, half-tracking, and weak bits).
   * **`.dsk` / `.do` / `.po` / `.nib` / `.2mg`**: Sector-level and nibble disk images (Drive 1 `S3`, converted to WOZ in RAM by MiSTer Main).
 * **Key Features**:
-  * Full read and write support.
+  * Full read, write, and in-core disk formatting support (including formatting blank/unmapped WOZ1 & WOZ2 tracks, automatic IEEE `CRC-32` header updates, and pre-swap dirty-track flushing when opening the OSD).
   * Emulates head positioning, stepper motor phase transitions, and track writes using block RAM (BRAM).
   * Hardware-level support for half-tracks (`track_id = qtrack - 2` logic) and weak bits to ensure compatibility with classic protected software (such as *Lode Runner*).
   * Saves modified track data back to the SD card on track seek or disk unmount.
