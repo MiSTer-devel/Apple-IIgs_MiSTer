@@ -351,10 +351,7 @@ module iigs
 
   logic               valid;
 
-  logic [7:0]         prtc_din;
   logic [7:0]         prtc_dout;
-  logic               prtc_addr;
-  logic               prtc_rw, prtc_strobe;
 
   // Edge-detect for IRQ sources
   logic               vbl_irq_d;
@@ -474,17 +471,15 @@ module iigs
   end
 
   // Combinational ADB read detection - bypasses io_dout timing issue for ADB reads
-  // ADB addresses: $C000, $C010, $C024, $C025, $C026, $C027, $C044, $C045
-  // NOTE: $C064-$C067 are paddle timer reads, $C070 is paddle trigger - NOT ADB
+  // ADB addresses: $C000, $C010, $C024, $C025, $C026, $C027
+  // NOTE: $C044/$C045 are Mega II MMDELTAX/Y (always $00 on IIgs), NOT KeyGLU/ADB!
   wire adb_read = IO & ~we & (
     addr_bef[7:0] == 8'h00 |  // $C000 - Keyboard data
     addr_bef[7:0] == 8'h10 |  // $C010 - Keyboard strobe
     addr_bef[7:0] == 8'h24 |  // $C024 - Mouse data
     addr_bef[7:0] == 8'h25 |  // $C025 - Modifier keys
     addr_bef[7:0] == 8'h26 |  // $C026 - ADB command/data
-    addr_bef[7:0] == 8'h27 |  // $C027 - ADB status
-    addr_bef[7:0] == 8'h44 |  // $C044 - Mouse X (alternate)
-    addr_bef[7:0] == 8'h45    // $C045 - Mouse Y (alternate)
+    addr_bef[7:0] == 8'h27    // $C027 - ADB status
   );
 
   // Use combinational logic but add debug to detect timing issues
@@ -806,6 +801,8 @@ module iigs
           12'h02f: io_dout = {V_M2[0], H_CHAR};  // VA (V[0]) + Mega II horiz counter, per TN.IIGS.039
           12'h031: io_dout = DISK35;
           12'h032: io_dout = VGCINT;
+          12'h033, 12'h034:
+            io_dout = prtc_dout;
           12'h035: io_dout = shadow;
           12'h036: io_dout = CYAREG;
           12'h037: io_dout = 'h0; // from gsplus
@@ -813,7 +810,7 @@ module iigs
             io_dout = scc_dout_reg;
           12'h041: io_dout = INTEN;
           12'h044, 12'h045: io_dout = 8'h00; // MMDELTAX/Y (read by AppleTalk)
-          12'h046: io_dout = {irq_pending[7:6], AN3, irq_pending[4:0]};
+          12'h046: io_dout = INTFLAG;
           12'h047: io_dout = 8'h00;
           12'h060: io_dout = {sw3_n, mega2_float[6:0]};
           12'h061: io_dout = {sw0,   mega2_float[6:0]};
@@ -834,7 +831,6 @@ module iigs
 
         // Submodule strobes override generic I/O
         if (adb_strobe)  io_dout = adb_dout;
-        if (prtc_strobe) io_dout = prtc_dout;
         if (iwm_strobe)  io_dout = iwm_dout;
         if (snd_strobe)  io_dout = snd_dout;
     end // block: io_read
@@ -933,8 +929,6 @@ module iigs
     end
     adb_strobe <= 1'b0;
 
-    prtc_strobe <= 1'b0;
-
     // Check iwm_strobe BEFORE resetting it
     if (iwm_strobe & ~we & phi2) begin
 `ifdef DEBUG_VERBOSE
@@ -1002,14 +996,21 @@ module iigs
             12'h00E: begin if (iie_switch_bank) begin ALTCHARSET<= 1'b0; end end
             12'h00F: begin if (iie_switch_bank) begin ALTCHARSET<= 1'b1; end end
 `endif
-            12'h010, 12'h026, 12'h027, 12'h070: begin
-              // Note: $C010 (key strobe clear) now handled directly by ADB module
-              if (addr[11:0]==12'h070) begin
-                paddle_trigger <= 1'b1;  // Trigger paddle timers
+            12'h070: begin
+              paddle_trigger <= 1'b1;  // Trigger paddle timers
 `ifdef DEBUG_IO
-                $display("PADDLE TRIGGER");
+              $display("PADDLE TRIGGER");
 `endif
-              end
+            end
+            12'h010, 12'h011, 12'h012, 12'h013, 12'h014, 12'h015, 12'h016, 12'h017,
+            12'h018, 12'h019, 12'h01a, 12'h01b, 12'h01c, 12'h01d, 12'h01e, 12'h01f: begin
+              // Writing ANY address in $C010-$C01F clears the keyboard strobe (IIgs HW Ref Table 6-4)
+              adb_addr <= 8'h10;
+              adb_strobe <= 1'b1;
+              adb_din <= dout;
+              adb_rw <= 1'b0;
+            end
+            12'h025, 12'h026, 12'h027: begin
               adb_addr <= addr[7:0];
               adb_strobe <= 1'b1;
               adb_din <= dout;
@@ -1018,11 +1019,6 @@ module iigs
               $display("ADB WR %03h <= %02h", addr[11:0], dout);
 `endif
             end
-            12'h011,12'h12,12'h13,12'h14,12'h15,12'h16,12'h17,12'h18,12'h19,12'h1a,12'h1b,12'h1c,
-              12'h01d,12'h1e,12'h1f:
-                begin
-                  //key_reads<=1;
-                end
             12'h021: ;  // MONOCHROME latch removed (write-only, never read)
             12'h022: TEXTCOLOR <= dout;
 `ifdef DEBUG_IO
@@ -1071,10 +1067,6 @@ module iigs
                   VGCINT[7]<=1'b0;
               end
             12'h033, 12'h034: begin
-              prtc_rw <= 1'b0;
-              prtc_strobe <= 1'b1;
-              prtc_addr <= ~addr[0];
-              prtc_din <= dout;
               if (~addr[0])
                 BORDERCOLOR=dout[3:0];
             end
@@ -1319,7 +1311,7 @@ module iigs
 `endif
             end
             12'h000, 12'h010, 12'h024, 12'h025,
-            12'h026, 12'h027, 12'h044, 12'h045: begin
+            12'h026, 12'h027: begin
               // ADB addresses - handled by ADB module
               adb_addr <= addr[7:0];
               adb_strobe <= 1'b1;
@@ -1380,9 +1372,6 @@ module iigs
 `endif
             end
             12'h033, 12'h034: begin
-              prtc_addr <= ~addr[0];
-              prtc_rw <= 1'b1;
-              prtc_strobe <= 1'b1;
             end
 `ifdef DEBUG_IO
             12'h036: $display("__CYAREG %x",CYAREG);
@@ -2043,13 +2032,7 @@ wire [7:0] din =
       // Trace entry to central ROM ISR locations we’ve seen in logs
       if (cpu_addr[23:0] == 24'hFEFC3A) begin
         $display("PC_ROM_ISR: FE:FC3A entry cpu_addr=%06x INTFLAG=%02h INTEN=%02h VBlank=%0d pending[3]=%0d",
-                 cpu_addr, irq_pending[7:0], INTEN, VBlank, irq_pending[3]);
-        // If ROM ISR enters during VBlank with VBL enabled but pending bit not yet visible,
-        // assert it so C046 reports VBL pending to the dispatcher (doc-aligned behavior).
-        if (INTEN[3] && VBlank && !irq_pending[3]) begin
-          irq_pending[3] <= 1'b1;
-          $display("ISR_LATCH_VBL: Set VBL pending at ISR entry (VBlank=1, INTEN3=1)");
-        end
+                 cpu_addr, INTFLAG, INTEN, VBlank, irq_pending[3]);
       end
       if (cpu_addr[23:0] == 24'hFEFCE3) begin
         $display("PC_ROM_ISR: FE:FCE3 rtl cpu_addr=%06x", cpu_addr);
@@ -2130,211 +2113,84 @@ wire ready_out;
               );
   wire cpu_i_flag;
 
-  // Centralized IRQ management - matches GSplus/Clemens architecture
-  reg [15:0] irq_pending = 0;  // 16-bit interrupt pending register (bit 0=aggregator, 3=VBL, 4=QSEC, 7=SCC)
-  reg interrupt_clear_pulse = 0;
-  reg qtrsecond_irq_d = 0;
+  // Centralized Mega II & System IRQ management (MAME apple2gs.cpp):
+  //   - Mega II status flags in $C046 (bit 4 = QSEC, bit 3 = VBL) latch
+  //     UNCONDITIONALLY on their hardware edges even when INTEN[4:3] == 0,
+  //     and clear ONLY on $C047 (CLRVBLINT) read/write or hardware reset.
+  //   - $C046 bits [7:6] (DIAGTYPE/MOUSEDOWN, MOUSEDOWNLAST) and [2:1]
+  //     (Mega II quadrature mouse switch/move) are 0 on the IIgs motherboard.
+  //   - $C046 bit 5 = AN3; bit 0 = INTFLAG_IRQASSERTED (live composite cpu_irq).
+  reg [15:0] irq_pending = 16'd0;
+  reg        vbl_irq_pulse_d = 1'b0;
+  reg        qtrsecond_irq_d = 1'b0;
 `ifdef DEBUG_VERBOSE
-  reg       irq3_prev = 1'b0;
+  reg        irq3_prev = 1'b0;
+  reg [15:0] frame_count = 16'd0;
+  reg        vgc_vbl_irq_pulse_d = 1'b0;
+  reg        snd_irq_prev = 1'b0;
+  reg        scc_irq_n_prev = 1'b1;
+  reg [15:0] irq_pending_prev = 16'd0;
+  reg        cpu_irq_prev = 1'b0;
 `endif
 
-`ifdef DEBUG_VERBOSE
-  // Frame counter for debugging (increments on VBL pulse)
-  reg [15:0] frame_count = 0;
-  reg vgc_vbl_irq_pulse_d = 0;
-
-  // Previous values for interrupt source change detection
-  reg snd_irq_prev = 0;
-  reg scc_irq_n_prev = 1;
-  reg [15:0] irq_pending_prev = 0;
-  reg cpu_irq_prev = 0;
-`endif
-  
-  // Control signals for centralized IRQ management (combinational detection)
-  
-  // Detect C046 reads combinationally (scope to IO region)  
-
-  // Centralized interrupt management - single always block handles all IRQ sources
   always @(posedge CLK_14M) begin
     if (reset) begin
-      irq_pending <= 16'h0000;
+      irq_pending     <= 16'h0000;
+      vbl_irq_pulse_d <= 1'b0;
       qtrsecond_irq_d <= 1'b0;
-      interrupt_clear_pulse <= 1'b0;
 `ifdef DEBUG_VERBOSE
-      frame_count <= 16'h0000;
+      frame_count         <= 16'h0000;
       vgc_vbl_irq_pulse_d <= 1'b0;
-      snd_irq_prev <= 1'b0;
-      scc_irq_n_prev <= 1'b1;
-      irq_pending_prev <= 16'h0000;
-      cpu_irq_prev <= 1'b0;
+      snd_irq_prev        <= 1'b0;
+      scc_irq_n_prev      <= 1'b1;
+      irq_pending_prev    <= 16'h0000;
+      cpu_irq_prev        <= 1'b0;
 `endif
     end else begin
-
-`ifdef DEBUG_VERBOSE
-      // Increment frame counter on VBL pulse
-      vgc_vbl_irq_pulse_d <= vgc_vbl_irq_pulse;
-      if (vgc_vbl_irq_pulse && !vgc_vbl_irq_pulse_d) begin
-        frame_count <= frame_count + 1;
-        if (frame_count >= 118 && frame_count <= 138) begin
-          $display("FRAME_DEBUG[%0d]: VBL pulse occurred", frame_count);
-        end
-      end
-`endif
-
-      // Handle C047 clear on BOTH read and write (scope to IO region)
-      // Reference emulators (Clemens, GSplus) clear VBL/QSEC on both read and write operations
-      if (IO && phi2 && (addr_bef[11:0] == 12'h047)) begin
-        interrupt_clear_pulse <= 1'b1;
-`ifdef DEBUG_VERBOSE
-        if (we) begin
-          $display("IRQ_MANAGER: C047 clear request processed (write)");
-        end else begin
-          $display("IRQ_MANAGER: C047 clear request processed (read)");
-        end
-`endif
-      end
-
-      // VBL interrupt (bit 3) management
-      // VBL pending flag stays set until explicitly cleared by C046 read or C047 write
-      // Disabling INTEN[3] does NOT clear the pending flag - this allows ROM to read C046 after disabling
-
-      // 1. VBL pulse from VGC (normal case - once per frame at V=199)
-      if (vgc_vbl_irq_pulse && INTEN[3]) begin
-        irq_pending[3] <= 1'b1;
-`ifdef DEBUG_VERBOSE
-        if (frame_count >= 118 && frame_count <= 138) begin
-          $display("FRAME_DEBUG[%0d]: VBL interrupt set (V=%0d, INTEN[3]=1)", frame_count, V);
-        end else begin
-          $display("VBL_INTERRUPT: Pulse detected at V=%0d, INTEN[3]=%0d. IRQ pending.", V, INTEN[3]);
-        end
-`endif
-      end
-
-      // 2. Ensure ROM ISR sees VBL pending when entering dispatcher during VBlank
-      // This matches emulator behavior: with VBL enabled and currently in VBlank,
-      // the VBL cause is visible to the dispatcher even if the enable toggled mid-VBlank.
-      if (cpu_vpa && cpu_vda && (cpu_addr[23:0] == 24'hFEFC3A)) begin
-        if (INTEN[3] && VBlank && !irq_pending[3]) begin
-          irq_pending[3] <= 1'b1;
-`ifdef DEBUG_VERBOSE
-          $display("ISR_LATCH_VBL: Set VBL pending at ISR entry (VBlank=1, INTEN3=1)");
-`endif
-        end
-      end
-
-      // VBL interrupt is edge-triggered at scan line 192 per TN.IIGS.040.
-      // Enabling INTEN[3] during VBlank does NOT retroactively trigger the interrupt.
-      // This matches Clemens clem_vgc.c:255-259 and GSplus do_vbl_int() behavior.
-      // The vgc_vbl_irq_pulse above is the ONLY way VBL pending gets set.
-
-      // Quarter-second interrupt (bit 4) - edge detection
-      // QSEC pending flag stays set until explicitly cleared by C046 read or C047 write
-      // Disabling INTEN[4] does NOT clear the pending flag - allows ROM to read C046 after disabling
+      vbl_irq_pulse_d <= vgc_vbl_irq_pulse;
       qtrsecond_irq_d <= qtrsecond_irq;
-      if ((qtrsecond_irq & ~qtrsecond_irq_d) && INTEN[4]) begin
-        irq_pending[4] <= 1'b1;  // Set quarter-second interrupt pending
-`ifdef DEBUG_VERBOSE
-        if (frame_count >= 118 && frame_count <= 138) begin
-          $display("FRAME_DEBUG[%0d]: QSEC interrupt set (INTEN[4]=1)", frame_count);
-        end else begin
-          $display("QSEC_INTERRUPT: Set, INTEN[4]=%0d", INTEN[4]);
-        end
-`endif
-      end
-      
-      // VGC interrupts (bits 1, 2)
-      if (VGCINT[5] & VGCINT[1]) begin
-        irq_pending[1] <= 1'b1;  // VGC scanline interrupt
-      end else begin
-        irq_pending[1] <= 1'b0;
-      end
-      
-      if (VGCINT[6] & VGCINT[2]) begin
-        irq_pending[2] <= 1'b1;  // VGC second interrupt  
-      end else begin
-        irq_pending[2] <= 1'b0;
-      end
-      
-      // SCC interrupt (bit 7) - level driven from SCC core (not gated by INTEN)
-      // Note: cleared by SCC register ops; C047 does not affect this bit
-      irq_pending[7] <= (~scc_irq_n);
-      
-      // Interrupt clearing (C047 write)
-      if (interrupt_clear_pulse) begin
-`ifdef DEBUG_VERBOSE
-        $display("INTERRUPTS: Before clear: INTEN=%02h INTFLAG=%02h VGCINT=%02h V=%0d H=%0d", INTEN, INTFLAG, VGCINT, V, H);
-`endif
-        irq_pending[3] <= 1'b0;  // Clear VBL interrupt
-        irq_pending[4] <= 1'b0;  // Clear quarter-second interrupt
-        interrupt_clear_pulse <= 1'b0;  // Auto-clear the pulse after one cycle
-`ifdef DEBUG_VERBOSE
-        $display("INTERRUPTS: Cleared VBL and QSEC flags via C047 write");
-`endif
-      end
-      
-      // Set aggregator bit (bit 0) - OR of all interrupt sources
-      irq_pending[0] <= |irq_pending[15:1];
 
+`ifdef DEBUG_VERBOSE
+      vgc_vbl_irq_pulse_d <= vgc_vbl_irq_pulse;
+      if (vgc_vbl_irq_pulse && !vgc_vbl_irq_pulse_d)
+        frame_count <= frame_count + 16'd1;
+`endif
 
-      // Debug: track VBL pending transitions explicitly
+      // $C047 (CLRVBLINT): any read or write clears Mega II VBL and QSEC status flags
+      if (IO && valid && ~hdd_dma && phi2 && (addr_bef[11:0] == 12'h047)) begin
+        irq_pending[3] <= 1'b0;
+        irq_pending[4] <= 1'b0;
+      end
+
+      // Mega II VBL status flag (bit 3): set unconditionally on VBL edge
+      if (vgc_vbl_irq_pulse && !vbl_irq_pulse_d)
+        irq_pending[3] <= 1'b1;
+
+      // Mega II Quarter-Second status flag (bit 4): set unconditionally on QSEC edge
+      if (qtrsecond_irq && !qtrsecond_irq_d)
+        irq_pending[4] <= 1'b1;
+
 `ifdef DEBUG_VERBOSE
       if (irq_pending[3] != irq3_prev) begin
         $display("IRQ_DEBUG: VBL pending %0d -> %0d at V=%0d H=%0d INTEN=%02h", irq3_prev, irq_pending[3], V, H, INTEN);
         irq3_prev <= irq_pending[3];
       end
-
-      // Comprehensive interrupt source tracking for GS/OS boot debug (frames 118-138)
-      if (frame_count >= 118 && frame_count <= 138) begin
-        // Track sound interrupt changes
-        if (snd_irq != snd_irq_prev) begin
-          $display("FRAME_DEBUG[%0d]: snd_irq changed %0d -> %0d", frame_count, snd_irq_prev, snd_irq);
-        end
-        snd_irq_prev <= snd_irq;
-
-        // Track SCC interrupt changes
-        if (scc_irq_n != scc_irq_n_prev) begin
-          $display("FRAME_DEBUG[%0d]: scc_irq_n changed %0d -> %0d (SCC IRQ active=%0d)",
-                   frame_count, scc_irq_n_prev, scc_irq_n, ~scc_irq_n);
-        end
-        scc_irq_n_prev <= scc_irq_n;
-
-        // Track irq_pending register changes (any bit)
-        if (irq_pending != irq_pending_prev) begin
-          $display("FRAME_DEBUG[%0d]: irq_pending changed %04h -> %04h (VBL=%0d QSEC=%0d SCC=%0d VGC1=%0d VGC2=%0d)",
-                   frame_count, irq_pending_prev, irq_pending,
-                   irq_pending[3], irq_pending[4], irq_pending[7], irq_pending[1], irq_pending[2]);
-        end
-        irq_pending_prev <= irq_pending;
-
-        // Track cpu_irq changes
-        if (cpu_irq != cpu_irq_prev) begin
-          $display("FRAME_DEBUG[%0d]: cpu_irq changed %0d -> %0d (INTEN=%02h INTFLAG=%02h snd=%0d)",
-                   frame_count, cpu_irq_prev, cpu_irq, INTEN, INTFLAG, snd_irq);
-        end
-        cpu_irq_prev <= cpu_irq;
-      end
 `endif
-
     end
   end
-  
-  // Map centralized IRQ register to INTFLAG for compatibility (no read side-effects here)
+
+  wire vgc_irq_active = (VGCINT[5] & VGCINT[1]) | (VGCINT[6] & VGCINT[2]);
+
+  assign cpu_irq = (irq_pending[4] & INTEN[4]) |  // Mega II Quarter-Second (gated by $C041[4])
+                   (irq_pending[3] & INTEN[3]) |  // Mega II VBL (gated by $C041[3])
+                   vgc_irq_active              |  // VGC scanline / 1-second ($C023)
+                   (~scc_irq_n)                |  // Z8530 SCC
+                   snd_irq                     |  // Ensoniq ES5503 DOC
+                   adb_irq;                       // KeyGLU / ADB
+
   always @(*) begin
-    INTFLAG = irq_pending[7:0];
+    INTFLAG = {2'b00, AN3, irq_pending[4:3], 2'b00, cpu_irq};
   end
-  
-  // Centralized CPU interrupt output - single point of control
-  // Match Clemens/GSplus: Video IRQs are driven via the VGC path (C023/C032),
-  // not by the Mega II VBL/QSEC (C041/C046) directly. Exclude bits 3 (VBL) and 4 (QSEC)
-  // from the cpu_irq OR to avoid a persistent level-driven VBL from Mega II.
-  // Sound interrupts (snd_irq) go directly to CPU per Clemens emulator_mmio.c:580 and GSplus sound.c
-  //assign cpu_irq = |(irq_pending & 16'hFFE6);  // mask out bit0 (aggregator), bit3 (VBL), bit4 (QSEC)
-       assign cpu_irq = |(irq_pending[15:5])        |  // bits 15-5: other interrupts
-                             (irq_pending[4] & INTEN[4]) |  // bit 4: QSEC (gated by enable)
-                             (irq_pending[3] & INTEN[3]) |  // bit 3: VBL (gated by enable)
-                             |(irq_pending[2:1])        |  // bits 2-1: VGC interrupts (bit 0 is aggregator)
-                             snd_irq                    |  // sound/DOC interrupt (not in C046 INTFLAG)
-                             adb_irq;                      // ADB mouse/kbd/SRQ interrupt
 
 
   always @(posedge CLK_14M)
@@ -2371,10 +2227,11 @@ wire ready_out;
   wire adb_akd;
   wire [7:0] adb_K;
   wire adb_reset_key_pressed;  // Reset key (F11) is pressed
+  wire adb_sys_reset_req;      // ADB command $10 (resetSys) warm reset request
 
   // Keyboard-triggered reset logic
-  // Ctrl+F11 = warm reset, Ctrl+OpenApple+F11 = cold reset
-  assign keyboard_reset = adb_reset_key_pressed & adb_ctrl;
+  // Ctrl+F11 (or ADB cmd $10) = warm reset, Ctrl+OpenApple+F11 = cold reset
+  assign keyboard_reset = (adb_reset_key_pressed & adb_ctrl) | adb_sys_reset_req;
   assign keyboard_cold_reset = adb_reset_key_pressed & adb_ctrl & adb_open_apple;
 
   // For ADB reads, use combinational address for immediate response
@@ -2411,21 +2268,23 @@ wire ready_out;
           .apple_ctrl(adb_ctrl),           // Control key
           .akd(adb_akd),                   // Any key down
           .K(adb_K),                       // Apple IIe character with strobe
-          .reset_key_pressed(adb_reset_key_pressed)  // Reset key (F11) is pressed
+          .reset_key_pressed(adb_reset_key_pressed), // Reset key (F11) is pressed
+          .sys_reset_req(adb_sys_reset_req)          // ADB cmd $10 system reset
           );
 
+  wire prtc_io_sel = IO & valid & ~hdd_dma & ((addr_bef[11:0] == 12'h033) | (addr_bef[11:0] == 12'h034));
   prtc prtc(
             .CLK_14M(CLK_14M),
-            .cen(phi2),
+            .cen(phi2 & ~hdd_dma & ~mem_stall & ~uth_stall),
             .timestamp(timestamp),
             .reset(reset),
-            .addr(prtc_addr),
-            .din(prtc_din),
+            .addr(~addr_bef[0]),
+            .din(dout),
             .dout(prtc_dout),
             .onesecond_irq(onesecond_irq),
             .qtrsecond_irq(qtrsecond_irq),
-            .rw(prtc_rw),
-            .strobe(prtc_strobe),
+            .rw(~we),
+            .strobe(prtc_io_sel),
             .bk_addr(nv_addr[7:0]),
             .bk_wr(nv_wr & nv_pram_sel),
             .bk_data(nv_din),
