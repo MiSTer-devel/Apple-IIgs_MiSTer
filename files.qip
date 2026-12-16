@@ -40,6 +40,10 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/video_geom.sv
 set_global_assignment -name VERILOG_FILE rtl/sound.v
 set_global_assignment -name VERILOG_FILE rtl/soundglu.v
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/es5503.v
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/via6522.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/ay8913.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/ssi263.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/phasor.sv
 
 # --- Input / RTC ---
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/adb.v
