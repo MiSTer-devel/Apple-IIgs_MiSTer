@@ -400,9 +400,14 @@ int main(int argc, char** argv) {
     printf("PASS 5: BBS &D2 DTR line busy-out & SSC 115,200 bps (even with turbo_57k6=1!) incoming call answer\n");
 
     // 6. Phase 5: SSC 2 KB $C800-$CFFF Ctrl-A Firmware M10K ROM + Passport 6840/6850 MIDI Card!
-    // (a) Verify $C250 jumps to $C800 (4C 00 C8) and $C800 M10K firmware reads 0x48 (PHA), $C984 INIT_HOLES reads 0xAD (LDA $C0A1)
-    CHECK(h.rom_read(0x50) == 0x4C && h.rom_read(0x51) == 0x00 && h.rom_read(0x52) == 0xC8,
-          "SSC $C250 BASIC_OUT expected JMP $C800 (4C 00 C8)");
+    // (a) Verify $C21E & $C250 execute BIT $CFFF (2C FF CF) before JSR $C984 / JMP $C800 (releasing INTC8ROM),
+    //     and $C800 M10K firmware reads 0x48 (PHA), $C984 INIT_HOLES reads 0xAD (LDA $C0A1)
+    CHECK(h.rom_read(0x1E) == 0x2C && h.rom_read(0x1F) == 0xFF && h.rom_read(0x20) == 0xCF &&
+          h.rom_read(0x21) == 0x20 && h.rom_read(0x22) == 0x84 && h.rom_read(0x23) == 0xC9,
+          "SSC $C21E BASIC_ENTRY expected BIT $CFFF ; JSR $C984");
+    CHECK(h.rom_read(0x50) == 0x2C && h.rom_read(0x51) == 0xFF && h.rom_read(0x52) == 0xCF &&
+          h.rom_read(0x53) == 0x4C && h.rom_read(0x54) == 0x00 && h.rom_read(0x55) == 0xC8,
+          "SSC $C250 BASIC_OUT expected BIT $CFFF ; JMP $C800");
     auto c8_read = [&](uint16_t off) -> uint8_t {
         h.dut.c8_sel = 1;
         h.dut.addr11 = off & 0x7FF;
@@ -441,8 +446,16 @@ int main(int argc, char** argv) {
         h.dut.pm_ph0_en = 1; h.tick(); h.dut.pm_ph0_en = 0; h.tick();
     }
     CHECK(h.dut.pm_irq == 1 && (pm_rd(0x01) & 0x81) == 0x81, "PTM T1 failed to assert IRQ & SR=$81");
-    (void)pm_rd(0x02); // Reading T1 MSB after SR read MUST clear T1 IRQ!
-    CHECK(h.dut.pm_irq == 0 && (pm_rd(0x01) & 0x81) == 0x00, "PTM SR + T1 MSB read failed to clear IRQ");
+    // Now arm T2 = 0x0000 so T2 expires AFTER SR was read (only T1 was observed in SR!):
+    // Reading T1 ($02) clears T1, and reading T2 ($04) WITHOUT re-reading SR MUST NOT clear T2!
+    pm_wr(0x01, 0x41); // CR2: IE=1, internal PH0
+    pm_wr(0x04, 0x00); pm_wr(0x05, 0x00); // T2 latch = 0
+    h.dut.pm_ph0_en = 1; h.tick(); h.dut.pm_ph0_en = 0; h.tick(); // T2 underflows AFTER SR read!
+    (void)pm_rd(0x02); // Clears T1 (which WAS armed by prior SR read)
+    (void)pm_rd(0x04); // Must NOT clear T2 (T2 was NOT set when SR was read!)
+    CHECK(h.dut.pm_irq == 1 && (pm_rd(0x01) & 0x83) == 0x82, "PTM per-timer SR arming failed: T2 cleared prematurely!");
+    (void)pm_rd(0x04); // Now SR saw T2=1 -> reading T2 clears T2!
+    CHECK(h.dut.pm_irq == 0 && (pm_rd(0x01) & 0x83) == 0x00, "PTM SR + T2 MSB read failed to clear T2 IRQ");
     pm_wr(0x00, 0x01); // Hold PTM in preset
 
     // MC6850 ACIA ($C0n8/$C0n9): master reset ($03), then 8N1 ÷16 31,250 bps + RX IRQ ($95)!

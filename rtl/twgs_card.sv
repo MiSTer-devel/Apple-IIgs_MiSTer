@@ -227,7 +227,7 @@ module twgs_card (
                 sel_cfg  ? cfg_reg    :
                 sel_sdat ? nvram_dout : 8'hFF;
 
-`ifdef VERILATOR
+`ifdef DEBUG_VERBOSE
   reg [15:0] dbg_alloc_cnt;
   always @(posedge clk) begin
     if (reset) dbg_alloc_cnt <= 0;

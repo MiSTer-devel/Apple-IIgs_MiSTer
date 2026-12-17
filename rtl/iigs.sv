@@ -267,7 +267,6 @@ module iigs
    output [15:0]      WOZ_TRACK2_BIT_WR_ADDR,
 
    input [3:0]        DISK_READY,
-   input              FLOPPY_WP,
 
     output        UART_TXD,
     input         UART_RXD,
@@ -337,12 +336,12 @@ module iigs
    logic [7:0]       bank;
    logic [15:0]      addr;
    logic [7:0]       dout;
-   logic       slowram_ce/*verilator public_flat*/;
-   logic       rom1_ce/*verilator public_flat*/;
-   logic       rom2_ce/*verilator public_flat*/;
-   logic       romc_ce/*verilator public_flat*/;
-   logic       romd_ce/*verilator public_flat*/;
-   logic [7:0] shadow/*verilator public_flat*/;
+   logic       slowram_ce/*verilator public_flat_rd*/;
+   logic       rom1_ce/*verilator public_flat_rd*/;
+   logic       rom2_ce/*verilator public_flat_rd*/;
+   logic       romc_ce/*verilator public_flat_rd*/;
+   logic       romd_ce/*verilator public_flat_rd*/;
+   logic [7:0] shadow/*verilator public_flat_rd*/;
    logic [7:0] TEXTCOLOR;
    logic [3:0] BORDERCOLOR;
    logic       MONOCOLOR;
@@ -354,21 +353,21 @@ module iigs
    logic       RDROM;
    logic       LC_WE;
    logic       LCRAM2;
-   logic       PAGE2/*verilator public_flat*/;
-   logic       TEXTG/*verilator public_flat*/;
-   logic       MIXG/*verilator public_flat*/;
-   logic       HIRES_MODE/*verilator public_flat*/;
-   logic       ALTCHARSET/*verilator public_flat*/;
-   logic       EIGHTYCOL/*verilator public_flat*/;
+   logic       PAGE2/*verilator public_flat_rd*/;
+   logic       TEXTG/*verilator public_flat_rd*/;
+   logic       MIXG/*verilator public_flat_rd*/;
+   logic       HIRES_MODE/*verilator public_flat_rd*/;
+   logic       ALTCHARSET/*verilator public_flat_rd*/;
+   logic       EIGHTYCOL/*verilator public_flat_rd*/;
    logic       AN0;
    logic       AN1;
    logic       AN2;
-   logic       AN3/*verilator public_flat*/;
-   logic [7:0] NEWVIDEO/*verilator public_flat*/;
+   logic       AN3/*verilator public_flat_rd*/;
+   logic [7:0] NEWVIDEO/*verilator public_flat_rd*/;
   assign SHRG = NEWVIDEO[7];
-   logic IO/*verilator public_flat*/;
-   logic slow/*verilator public_flat*/;
-   logic slowMem/*verilator public_flat*/;
+   logic IO/*verilator public_flat_rd*/;
+   logic slow/*verilator public_flat_rd*/;
+   logic slowMem/*verilator public_flat_rd*/;
    logic ph0_state;
    wire  ph0_en;
    wire  ph2_en;
@@ -378,9 +377,9 @@ module iigs
    parameter RAMSIZE = 128; // 16x64k = 1MB, max = 127x64k = 8MB
 
    logic [9:0]        H;
-   logic [8:0]        V/*verilator public_flat*/;
+   logic [8:0]        V/*verilator public_flat_rd*/;
    logic [8:0]        V_M2;            // Mega II CPU-visible vertical counter ($C02E/$C02F); leads V by the HBL-side 266px (see video_timing H_M2_WRAP)
-   logic [6:0]        H_CHAR/*verilator public_flat*/;  // Mega II horizontal counter ($C02F), per TN.IIGS.039
+   logic [6:0]        H_CHAR/*verilator public_flat_rd*/;  // Mega II horizontal counter ($C02F), per TN.IIGS.039
    logic [3:0]        PH0_PHASE_VID;   // video PH0 sub-char phase (=hsub) for clock_divider slaving
    logic              PH0_STB_VID;     // video PH0 boundary strobe (first pixel of each Mega II char)
    logic              LINE_STB_VID;    // video line-boundary strobe (hcount wrap) for PH0 grid anchoring
@@ -397,7 +396,7 @@ module iigs
 
   logic [23:0]        cpu_addr;
   logic [7:0]         cpu_dout;
-  logic [23:0]        addr_bus /* verilator public_flat */;
+  logic [23:0]        addr_bus /* verilator public_flat_rd */;
   logic [23:0]        fastram_addr_bus;
   logic [15:0]        hdd_dma_addr;
   logic [7:0]         hdd_dma_bank;
@@ -912,8 +911,8 @@ module iigs
 
   // IO side effects (reset, write, address-sensitive)
   always_ff @(posedge CLK_14M) begin
-    // Track active read cycle for SCC to one-shot cs
-    if (!(io_valid && ~we && (addr[11:0] >= 12'h038) && (addr[11:0] <= 12'h03b))) begin
+    // Track active read cycle for SCC to one-shot cs (reset on phi2 so back-to-back 16-bit reads strobe each byte)
+    if (phi2 || !(io_valid && ~we && (addr[11:0] >= 12'h038) && (addr[11:0] <= 12'h03b))) begin
       scc_rd_active <= 1'b0;
     end
 `ifdef DEBUG_RESET
@@ -947,11 +946,6 @@ module iigs
 `endif
       NEWVIDEO <= 8'h01; // Authentic VGC reset: $01 (Bank Latch=1, SHR=0, Linearize=0)
       C02BVAL <= 8'h08;
-
-      // FROM GSPLUS
-      INTCXROM<=1'b1;
-      RDROM<=1'b1;
-      LCRAM2<=1'b1;
       LC_WE_PRE<=1'b0;  // Sather: PRE-WRITE is reset by a system reset (LC_WE itself resets enabled)
 
       SLTROMSEL<=0;
@@ -972,14 +966,17 @@ module iigs
       EIGHTYCOL<=0;
       ALTCHARSET<=0;
       PAGE2<=0;
+      TEXTG<=1'b1;
+      MIXG<=1'b0;
+      HIRES_MODE<=1'b0;
       AN0<=0;
       AN1<=0;
       AN2<=0;
       AN3<=0;
       RDROM<=1;
       LCRAM2<=1;  // Fix: Should be 1 to match STATEREG initialization (bit 1 = LCRAM2)
-      LC_WE<=1;  // Per Apple IIgs HW ref: "reset initializes for writing to the RAM"
-      ROMBANK<=0;;
+      LC_WE<=1;   // Per Apple IIgs HW ref: "reset initializes for writing to the RAM"
+      ROMBANK<=0;
 `ifdef DEBUG_RESET
       $display("RESET_TRACE: All registers initialized, waiting for reset release");
 `endif
@@ -1024,7 +1021,7 @@ module iigs
     end
 
     scc_cs <= 1'b0;
-    if (io_valid) begin
+    if (!reset && io_valid) begin
       // interrupt_clear_pulse is now auto-cleared after use, no need to clear here
       
       if (we)
@@ -1037,22 +1034,22 @@ module iigs
             // so these respond in every bank where IO is decoded, E1 included
             // (Crystal Quest; see iie_switch_bank).
 `ifdef DEBUG_IO
-            12'h000: begin if (iie_switch_bank) begin $display("**STORE80 %x",0); STORE80<= 1'b0 ; end end
-            12'h001: begin if (iie_switch_bank) begin $display("**STORE80 %x",1); STORE80<= 1'b1 ; end end
-            12'h002: begin if (iie_switch_bank) begin $display("**RAMRD %x",0); RAMRD<= 1'b0 ; end end
-            12'h003: begin if (iie_switch_bank) begin $display("**RAMRD %x",1); RAMRD<= 1'b1 ; end end
-            12'h004: begin if (iie_switch_bank) begin $display("**RAMWRT %x",0); RAMWRT<= 1'b0 ; end end
-            12'h005: begin if (iie_switch_bank) begin $display("**RAMWRT %x",1); RAMWRT<= 1'b1 ; end end
-            12'h006: begin if (iie_switch_bank) begin $display("**INTCXROM %x",0);INTCXROM<= 1'b0; end end
-            12'h007: begin if (iie_switch_bank) begin $display("**INTCXROM %x",1);INTCXROM <= 1'b1; end end
-            12'h008: begin if (iie_switch_bank) begin $display("**ALTZP %x",0); ALTZP<= 1'b0; end end
-            12'h009: begin if (iie_switch_bank) begin $display("**ALTZP %x",1); ALTZP<= 1'b1; end end
-            12'h00A: begin if (iie_switch_bank) begin $display("**SLOTC3ROM %x",0);SLOTC3ROM<= 1'b0; end end
-            12'h00B: begin if (iie_switch_bank) begin $display("**SLOTC3ROM %x",1);SLOTC3ROM<= 1'b1; end end
-            12'h00C: begin if (iie_switch_bank) begin $display("**EIGHTYCOL %x",0); EIGHTYCOL<= 1'b0; end end
-            12'h00D: begin if (iie_switch_bank) begin $display("**EIGHTYCOL %x",1); EIGHTYCOL<= 1'b1; end end
-            12'h00E: begin if (iie_switch_bank) begin $display("**ALTCHARSET %x",0); ALTCHARSET<= 1'b0; end end
-            12'h00F: begin if (iie_switch_bank) begin $display("**ALTCHARSET %x",1); ALTCHARSET<= 1'b1; end end
+            12'h000: begin if (phi2 && iie_switch_bank) begin $display("**STORE80 %x",0); STORE80<= 1'b0 ; end end
+            12'h001: begin if (phi2 && iie_switch_bank) begin $display("**STORE80 %x",1); STORE80<= 1'b1 ; end end
+            12'h002: begin if (phi2 && iie_switch_bank) begin $display("**RAMRD %x",0); RAMRD<= 1'b0 ; end end
+            12'h003: begin if (phi2 && iie_switch_bank) begin $display("**RAMRD %x",1); RAMRD<= 1'b1 ; end end
+            12'h004: begin if (phi2 && iie_switch_bank) begin $display("**RAMWRT %x",0); RAMWRT<= 1'b0 ; end end
+            12'h005: begin if (phi2 && iie_switch_bank) begin $display("**RAMWRT %x",1); RAMWRT<= 1'b1 ; end end
+            12'h006: begin if (phi2 && iie_switch_bank) begin $display("**INTCXROM %x",0);INTCXROM<= 1'b0; end end
+            12'h007: begin if (phi2 && iie_switch_bank) begin $display("**INTCXROM %x",1);INTCXROM <= 1'b1; end end
+            12'h008: begin if (phi2 && iie_switch_bank) begin $display("**ALTZP %x",0); ALTZP<= 1'b0; end end
+            12'h009: begin if (phi2 && iie_switch_bank) begin $display("**ALTZP %x",1); ALTZP<= 1'b1; end end
+            12'h00A: begin if (phi2 && iie_switch_bank) begin $display("**SLOTC3ROM %x",0);SLOTC3ROM<= 1'b0; end end
+            12'h00B: begin if (phi2 && iie_switch_bank) begin $display("**SLOTC3ROM %x",1);SLOTC3ROM<= 1'b1; end end
+            12'h00C: begin if (phi2 && iie_switch_bank) begin $display("**EIGHTYCOL %x",0); EIGHTYCOL<= 1'b0; end end
+            12'h00D: begin if (phi2 && iie_switch_bank) begin $display("**EIGHTYCOL %x",1); EIGHTYCOL<= 1'b1; end end
+            12'h00E: begin if (phi2 && iie_switch_bank) begin $display("**ALTCHARSET %x",0); ALTCHARSET<= 1'b0; end end
+            12'h00F: begin if (phi2 && iie_switch_bank) begin $display("**ALTCHARSET %x",1); ALTCHARSET<= 1'b1; end end
 `else
             12'h000: begin if (phi2 && iie_switch_bank) begin STORE80<= 1'b0 ; end end
             12'h001: begin if (phi2 && iie_switch_bank) begin STORE80<= 1'b1 ; end end
@@ -1190,22 +1187,22 @@ module iigs
               end
             end // clear the interrupts
 `ifdef DEBUG_IO
-            12'h050: begin $display("**TEXTG %x",0); TEXTG<=1'b0;end
-            12'h051: begin $display("**TEXTG %x",1); TEXTG<=1'b1;end
-            12'h052: begin $display("**MIXG %x",0); MIXG<=1'b0;end
-            12'h053: begin $display("**MIXG %x",1); MIXG<=1'b1;end
-            12'h054: begin $display("**PAGE2 %x",0);PAGE2<=1'b0; end
-            12'h055: begin $display("**PAGE2 %x",1);PAGE2<=1'b1; end
-            12'h056: begin $display("**LORES %x",0);HIRES_MODE<=1'b0; end // LORES - turn off hi-res
-            12'h057: begin $display("**HIRES %x",1);HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
+            12'h050: if (phi2) begin $display("**TEXTG %x",0); TEXTG<=1'b0;end
+            12'h051: if (phi2) begin $display("**TEXTG %x",1); TEXTG<=1'b1;end
+            12'h052: if (phi2) begin $display("**MIXG %x",0); MIXG<=1'b0;end
+            12'h053: if (phi2) begin $display("**MIXG %x",1); MIXG<=1'b1;end
+            12'h054: if (phi2) begin $display("**PAGE2 %x",0);PAGE2<=1'b0; end
+            12'h055: if (phi2) begin $display("**PAGE2 %x",1);PAGE2<=1'b1; end
+            12'h056: if (phi2) begin $display("**LORES %x",0);HIRES_MODE<=1'b0; end // LORES - turn off hi-res
+            12'h057: if (phi2) begin $display("**HIRES %x",1);HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
             12'h058: if (phi2 && !zip_unlocked) AN0<=1'b0;
             12'h059: if (phi2 && !zip_unlocked) AN0<=1'b1;
             12'h05a: if (phi2 && !zip_unlocked) AN1<=1'b0;
             12'h05b: if (phi2 && !zip_unlocked) AN1<=1'b1;
             12'h05c: if (phi2 && !zip_unlocked) AN2<=1'b0;
             12'h05d: if (phi2 && !zip_unlocked) AN2<=1'b1;
-            12'h05e: begin if (!zip_unlocked) begin $display("**CLRAN3"); AN3<=1'b0; end end  // CLRAN3 (annunciator only while ZipGS locked)
-            12'h05f: begin if (!zip_unlocked) begin $display("**SETAN3"); AN3<=1'b1; end end  // SETAN3 (annunciator only while ZipGS locked)
+            12'h05e: if (phi2 && !zip_unlocked) begin $display("**CLRAN3"); AN3<=1'b0; end  // CLRAN3 (annunciator only while ZipGS locked)
+            12'h05f: if (phi2 && !zip_unlocked) begin $display("**SETAN3"); AN3<=1'b1; end  // SETAN3 (annunciator only while ZipGS locked)
 `else
             12'h050: if (phi2) begin TEXTG<=1'b0;end
             12'h051: if (phi2) begin TEXTG<=1'b1;end
@@ -1471,22 +1468,22 @@ module iigs
             // Note: 12'h046 (INTFLAG) is handled earlier in this case statement (line ~1197)
             //12'h047: begin io_dout <= 'h0; C046VAL &= 'he7; end// some kind of interrupt thing
 `ifdef DEBUG_IO
-            12'h050: begin $display("**TEXTG %x",0); TEXTG<=1'b0;end
-            12'h051: begin $display("**TEXTG %x",1); TEXTG<=1'b1;end
-            12'h052: begin $display("**MIXG %x",0); MIXG<=1'b0;end
-            12'h053: begin $display("**MIXG %x",1); MIXG<=1'b1;end
-            12'h054: begin $display("**PAGE2 %x",0);PAGE2<=1'b0; end
-            12'h055: begin $display("**PAGE2 %x",1);PAGE2<=1'b1; end
-            12'h056: begin $display("**LORES %x",0);HIRES_MODE<=1'b0; end // LORES - turn off hi-res
-            12'h057: begin $display("**HIRES %x",1);HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
+            12'h050: if (phi2) begin $display("**TEXTG %x",0); TEXTG<=1'b0;end
+            12'h051: if (phi2) begin $display("**TEXTG %x",1); TEXTG<=1'b1;end
+            12'h052: if (phi2) begin $display("**MIXG %x",0); MIXG<=1'b0;end
+            12'h053: if (phi2) begin $display("**MIXG %x",1); MIXG<=1'b1;end
+            12'h054: if (phi2) begin $display("**PAGE2 %x",0);PAGE2<=1'b0; end
+            12'h055: if (phi2) begin $display("**PAGE2 %x",1);PAGE2<=1'b1; end
+            12'h056: if (phi2) begin $display("**LORES %x",0);HIRES_MODE<=1'b0; end // LORES - turn off hi-res
+            12'h057: if (phi2) begin $display("**HIRES %x",1);HIRES_MODE<=1'b1; end // HIRES - turn on hi-res
             12'h058: if (phi2 && !zip_unlocked) AN0<=1'b0;
             12'h059: if (phi2 && !zip_unlocked) AN0<=1'b1;
             12'h05a: if (phi2 && !zip_unlocked) AN1<=1'b0;
             12'h05b: if (phi2 && !zip_unlocked) AN1<=1'b1;
             12'h05c: if (phi2 && !zip_unlocked) AN2<=1'b0;
             12'h05d: if (phi2 && !zip_unlocked) AN2<=1'b1;
-            12'h05e: begin if (!zip_unlocked) begin $display("**CLRAN3"); AN3<=1'b0; end end  // CLRAN3 (annunciator only while ZipGS locked)
-            12'h05f: begin if (!zip_unlocked) begin $display("**SETAN3"); AN3<=1'b1; end end  // SETAN3 (annunciator only while ZipGS locked)
+            12'h05e: if (phi2 && !zip_unlocked) begin $display("**CLRAN3"); AN3<=1'b0; end  // CLRAN3 (annunciator only while ZipGS locked)
+            12'h05f: if (phi2 && !zip_unlocked) begin $display("**SETAN3"); AN3<=1'b1; end  // SETAN3 (annunciator only while ZipGS locked)
 `else
             12'h050: if (phi2) begin TEXTG<=1'b0;end
             12'h051: if (phi2) begin TEXTG<=1'b1;end
@@ -1722,7 +1719,7 @@ module iigs
     //reg [7:0] INTFLAG; // 46 (47 clear)  AJS [mouse now][mouse last][an3][1/4sec][vbl][switch][move][system irq]
     VGCINT[4]<=1'b0; // EXT INT ALWAYS 0 in IIGS
     scanline_irq_d <= scanline_irq;
-    if (scanline_irq && !scanline_irq_d) begin
+    if (!reset && scanline_irq && !scanline_irq_d) begin
       // always set the status bit
       VGCINT[5] <= 1'b1;
 `ifdef DEBUG_VERBOSE
@@ -1736,7 +1733,7 @@ module iigs
           VGCINT[7]<=1'b1;
         end
     end
-    if (onesecond_irq) begin
+    if (!reset && onesecond_irq) begin
       VGCINT[6]<=1'b1;
       if (VGCINT[2])
         VGCINT[7]<=1'b1;
@@ -2335,30 +2332,12 @@ wire ready_out;
   end
 
 
-  always @(posedge CLK_14M)
-    begin
-      if (phi2)
-        begin
-          //$display("ready_out %x bank %x cpu_addr %x  addr_bus %x cpu_din %x dout %x cpu_we_n %x aux %x LCRAM2 %x RDROM %x LC_WE %x cpu_irq %x akd %x cpu_vpb %x RAMRD %x RDROM %x, iwm_strobe %x iwm_dout %x io_dout %x",ready_out,bank,cpu_addr,addr_bus,cpu_din,dout,cpu_we_n,aux,LCRAM2,RDROM,LC_WE,cpu_irq,key_anykeydown,cpu_vpb,RAMRD,RDROM,iwm_strobe,iwm_dout,io_dout);
-          // to debug interrupts: (gated off — fires every phi2 when cpu_irq is
-          // level-high from VGC scanline ints and floods stdout. Re-enable with
-          // DEBUG_IRQ if needed.)
 `ifdef DEBUG_IRQ
-          if (cpu_irq)
-            $display("cpu_irq %x VBL(any=%0d,1s=%0d,sl=%0d,en1s=%0d,ensl=%0d) INTEN=%02h INTFLAG=%02h VGCINT=%02h snd_irq %0d", cpu_irq,
-                     (VGCINT[7]), (VGCINT[6]&VGCINT[2]), (VGCINT[5]&VGCINT[1]), VGCINT[2], VGCINT[1], INTEN, INTFLAG, VGCINT, snd_irq);
-`endif
-        end
-    end
-
-
-`ifdef VERILATOR
-  reg [19:0] dbg_pc_counter;
-  always @(posedge cpu_vpa or posedge cpu_vda or posedge reset)
-    if (reset)
-      dbg_pc_counter <= 20'd0;
-    else if (cpu_vpa & cpu_vda)
-      dbg_pc_counter <= dbg_pc_counter + 20'd1;
+  always @(posedge CLK_14M) begin
+    if (phi2 && cpu_irq)
+      $display("cpu_irq %x VBL(any=%0d,1s=%0d,sl=%0d,en1s=%0d,ensl=%0d) INTEN=%02h INTFLAG=%02h VGCINT=%02h snd_irq %0d", cpu_irq,
+               (VGCINT[7]), (VGCINT[6]&VGCINT[2]), (VGCINT[5]&VGCINT[1]), VGCINT[2], VGCINT[1], INTEN, INTFLAG, VGCINT, snd_irq);
+  end
 `endif
 
   wire adb_capslock;
@@ -3142,7 +3121,7 @@ reg  [7:0]  twgs_last_pbr;
 // cycle, not the phi2-committed snapshot.
 always @(posedge CLK_14M)
   if (cpu_vpa && cpu_vda) twgs_last_pbr <= cpu_addr[23:16];
-`ifndef SYNTHESIS
+`ifdef DEBUG_VERBOSE
 reg [7:0] twgs_lp_d; reg [7:0] twgs_lp_n;
 always @(posedge CLK_14M) begin
   twgs_lp_d <= twgs_last_pbr;
@@ -3220,7 +3199,7 @@ always @(posedge CLK_14M) begin
   end
 end
 wire twgs_nmi_armed = (twgs_nmi_state == 2'd2);
-`ifndef SYNTHESIS
+`ifdef DEBUG_VERBOSE
 reg [1:0] twgs_nmi_state_d;
 always @(posedge CLK_14M) begin
   twgs_nmi_state_d <= twgs_nmi_state;

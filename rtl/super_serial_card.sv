@@ -331,11 +331,11 @@ module super_serial_card (
             8'h08: ssc_rom_byte = 8'hEA; 8'h09: ssc_rom_byte = 8'hEA; 8'h0A: ssc_rom_byte = 8'hEA; 8'h0B: ssc_rom_byte = 8'h01;
             8'h0C: ssc_rom_byte = 8'h31; 8'h0D: ssc_rom_byte = 8'h6E; 8'h0E: ssc_rom_byte = 8'h83; 8'h0F: ssc_rom_byte = 8'h91;
             8'h10: ssc_rom_byte = 8'hA1;
-            // BASIC_ENTRY ($C216): auto-init 6551 + Ctrl-A screen holes via $C984 if DTR=0, hook KSW ($38)/CSW ($36)
+            // BASIC_ENTRY ($C216): release $CFFF (clears INTC8ROM) then auto-init 6551 + Ctrl-A screen holes via $C984 if DTR=0, hook KSW ($38)/CSW ($36)
             8'h16: ssc_rom_byte = 8'h48; 8'h17: ssc_rom_byte = 8'hAD; 8'h18: ssc_rom_byte = 8'hAA; 8'h19: ssc_rom_byte = 8'hC0;
             8'h1A: ssc_rom_byte = 8'h29; 8'h1B: ssc_rom_byte = 8'h01; 8'h1C: ssc_rom_byte = 8'hD0; 8'h1D: ssc_rom_byte = 8'h11;
-            8'h1E: ssc_rom_byte = 8'h20; 8'h1F: ssc_rom_byte = 8'h84; 8'h20: ssc_rom_byte = 8'hC9; 8'h21: ssc_rom_byte = 8'hEA;
-            8'h22: ssc_rom_byte = 8'hEA; 8'h23: ssc_rom_byte = 8'hEA; 8'h24: ssc_rom_byte = 8'hEA; 8'h25: ssc_rom_byte = 8'hEA;
+            8'h1E: ssc_rom_byte = 8'h2C; 8'h1F: ssc_rom_byte = 8'hFF; 8'h20: ssc_rom_byte = 8'hCF; 8'h21: ssc_rom_byte = 8'h20;
+            8'h22: ssc_rom_byte = 8'h84; 8'h23: ssc_rom_byte = 8'hC9; 8'h24: ssc_rom_byte = 8'hEA; 8'h25: ssc_rom_byte = 8'hEA;
             8'h26: ssc_rom_byte = 8'hEA; 8'h27: ssc_rom_byte = 8'hEA; 8'h28: ssc_rom_byte = 8'hEA; 8'h29: ssc_rom_byte = 8'hEA;
             8'h2A: ssc_rom_byte = 8'hEA; 8'h2B: ssc_rom_byte = 8'hEA; 8'h2C: ssc_rom_byte = 8'hEA; 8'h2D: ssc_rom_byte = 8'hEA;
             8'h2E: ssc_rom_byte = 8'hEA; 8'h2F: ssc_rom_byte = 8'hA5; 8'h30: ssc_rom_byte = 8'h39; 8'h31: ssc_rom_byte = 8'hC9;
@@ -347,12 +347,12 @@ module super_serial_card (
             8'h46: ssc_rom_byte = 8'h08; 8'h47: ssc_rom_byte = 8'hA5; 8'h48: ssc_rom_byte = 8'h36; 8'h49: ssc_rom_byte = 8'hD0;
             8'h4A: ssc_rom_byte = 8'h04; 8'h4B: ssc_rom_byte = 8'hA9; 8'h4C: ssc_rom_byte = 8'h50; 8'h4D: ssc_rom_byte = 8'h85;
             8'h4E: ssc_rom_byte = 8'h36; 8'h4F: ssc_rom_byte = 8'h68;
-            // BASIC_OUT ($C250 -> JMP $C800 Ctrl-A processor!) & BASIC_IN ($C261)
-            8'h50: ssc_rom_byte = 8'h4C; 8'h51: ssc_rom_byte = 8'h00; 8'h52: ssc_rom_byte = 8'hC8; 8'h53: ssc_rom_byte = 8'hEA;
-            8'h54: ssc_rom_byte = 8'h29; 8'h55: ssc_rom_byte = 8'h10; 8'h56: ssc_rom_byte = 8'hF0; 8'h57: ssc_rom_byte = 8'hF9;
-            8'h58: ssc_rom_byte = 8'h68; 8'h59: ssc_rom_byte = 8'h48; 8'h5A: ssc_rom_byte = 8'h29; 8'h5B: ssc_rom_byte = 8'h7F;
-            8'h5C: ssc_rom_byte = 8'h8D; 8'h5D: ssc_rom_byte = 8'hA8; 8'h5E: ssc_rom_byte = 8'hC0; 8'h5F: ssc_rom_byte = 8'h68;
-            8'h60: ssc_rom_byte = 8'h60; 8'h61: ssc_rom_byte = 8'hAD; 8'h62: ssc_rom_byte = 8'hA9; 8'h63: ssc_rom_byte = 8'hC0;
+            // BASIC_OUT ($C250 -> BIT $CFFF ; JMP $C800 Ctrl-A processor!) & BASIC_IN ($C261)
+            8'h50: ssc_rom_byte = 8'h2C; 8'h51: ssc_rom_byte = 8'hFF; 8'h52: ssc_rom_byte = 8'hCF; 8'h53: ssc_rom_byte = 8'h4C;
+            8'h54: ssc_rom_byte = 8'h00; 8'h55: ssc_rom_byte = 8'hC8; 8'h56: ssc_rom_byte = 8'hEA; 8'h57: ssc_rom_byte = 8'hEA;
+            8'h58: ssc_rom_byte = 8'hEA; 8'h59: ssc_rom_byte = 8'hEA; 8'h5A: ssc_rom_byte = 8'hEA; 8'h5B: ssc_rom_byte = 8'hEA;
+            8'h5C: ssc_rom_byte = 8'hEA; 8'h5D: ssc_rom_byte = 8'hEA; 8'h5E: ssc_rom_byte = 8'hEA; 8'h5F: ssc_rom_byte = 8'hEA;
+            8'h60: ssc_rom_byte = 8'hEA; 8'h61: ssc_rom_byte = 8'hAD; 8'h62: ssc_rom_byte = 8'hA9; 8'h63: ssc_rom_byte = 8'hC0;
             8'h64: ssc_rom_byte = 8'h29; 8'h65: ssc_rom_byte = 8'h08; 8'h66: ssc_rom_byte = 8'hF0; 8'h67: ssc_rom_byte = 8'hF9;
             8'h68: ssc_rom_byte = 8'hAD; 8'h69: ssc_rom_byte = 8'hA8; 8'h6A: ssc_rom_byte = 8'hC0; 8'h6B: ssc_rom_byte = 8'h09;
             8'h6C: ssc_rom_byte = 8'h80; 8'h6D: ssc_rom_byte = 8'h60;

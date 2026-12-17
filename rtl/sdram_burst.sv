@@ -124,16 +124,20 @@ module sdram_burst #(
         if (rfs_cnt == 10'd850) begin rfs_set <= 1; rfs_cnt <= 0; end
     end
 
-    // init sequence
+    // init sequence (2-FF synchronize async ~locked into clk_mem before edge-detect)
     reg [1:0] mode = MODE_RESET;
     reg [4:0] rst = 5'h1f;
-    reg       init_old = 0;
+    reg       init_s1 = 1'b0, init_s2 = 1'b0, init_old = 1'b0;
     wire [4:0] state_last = (mode != MODE_NORMAL) ? STATE_LAST_WR
                           : is_read ? STATE_LAST_RD : STATE_LAST_WR;
     always @(posedge clk) begin
-        init_old <= init;
-        if (init_old & ~init) rst <= 5'h1f;
-        else if (state == state_last) begin
+        init_s1  <= init;
+        init_s2  <= init_s1;
+        init_old <= init_s2;
+        if (init_old & ~init_s2) begin
+            rst  <= 5'h1f;
+            mode <= MODE_RESET;
+        end else if (state == state_last) begin
             if (rst != 0) begin
                 rst <= rst - 5'd1;
                 if      (rst == 5'd14) mode <= MODE_PRE;

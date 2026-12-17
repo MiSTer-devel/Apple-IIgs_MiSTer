@@ -305,7 +305,7 @@ module twgs_nvram (
 
   wire _unused = &{1'b0, data_we, ctrl_wr_data[6:0], data_wr_data[6:0], cmd[7]};
 
-`ifdef VERILATOR
+`ifdef DEBUG_VERBOSE
   always @(posedge clk) begin
     if (!reset && data_stb && state == S_CMD && bitcnt == 4'd7)
       $display("TWGS-NVRAM: cmd=%02x op=%b addr=%0d",

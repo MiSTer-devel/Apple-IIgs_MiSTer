@@ -100,7 +100,7 @@ module twgs_regs (
   assign cache_enable   = cfg_reg[1];
   assign irq_logic_en   = ~cfg_reg[3];
 
-`ifdef VERILATOR
+`ifdef DEBUG_VERBOSE
   reg accel_prev;
   always @(posedge clk) begin
     if (!reset && accel_en != accel_prev)

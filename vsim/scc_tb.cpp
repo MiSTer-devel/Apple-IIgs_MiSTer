@@ -290,7 +290,41 @@ static void test_handshake_irqs_and_rtxc() {
     CHECK((scc_rd_reg(true,  0) & 0x01) == 0x01 && scc_rd(true,  true) == 0x5C,
           "WR14[3] Auto-Echo failed to echo 0x5C back onto txd_b -> Ch A RX!");
 
-    std::printf("  PASS: 26LS30 HSKo, RTxC 115.2K, Apple MIDI 31,250bps, 64B FIFO, WR14[4] Loopback & WR14[3] Auto-Echo\n");
+    // 7. Mid-character WR5 RTS/DTR toggle safety + explicit control-port WR8/RR8 + WR3[0] Rx Enable gating!
+    scc_wr_reg(false, 14, 0x01); // Disable Ch B Auto-Echo, keep normal BRG
+    for (int i = 0; i < 32; i++) tick();
+    // (a) Toggling WR5[1] RTS & WR5[7] DTR mid-transmission on Ch A MUST NOT abort the in-flight byte (0xA9)!
+    scc_wr(true, true, 0xA9);
+    for (int i = 0; i < 600; i++) tick(); // ~mid-byte at ~350 clocks/bit
+    scc_wr_reg(true, 5, 0x68);            // drop RTS mid-byte
+    for (int i = 0; i < 400; i++) tick();
+    scc_wr_reg(true, 5, 0xEA);            // toggle DTR + RTS mid-byte
+    for (int i = 0; i < 2800; i++) tick();
+    CHECK((scc_rd_reg(false, 0) & 0x01) == 0x01 && scc_rd(false, true) == 0xA9,
+          "Toggling WR5 RTS/DTR mid-byte corrupted/aborted in-flight TX byte!");
+
+    // (b) Explicit WR0=$08 (Point High) -> WR8 control-port transmit & RR8 control-port receive dequeue!
+    scc_wr_reg(true, 8, 0x6D); // Send 0x6D via control port WR8 (NOT data port)!
+    for (int i = 0; i < 3600; i++) tick();
+    CHECK((scc_rd_reg(true, 0) & 0x04) == 0x04, "Control-port WR8 wedged RR0[2] Tx Buffer Empty!");
+    CHECK((scc_rd_reg(false, 0) & 0x01) == 0x01 && scc_rd_reg(false, 8) == 0x6D,
+          "Control-port WR8 -> RR8 transfer failed!");
+    CHECK((scc_rd_reg(false, 0) & 0x01) == 0x00, "Control-port RR8 read failed to pop RX FIFO!");
+
+    // (c) WR3[0]=0 (Rx Disable) & WR9 channel reset must block incoming bytes from entering RX FIFO!
+    scc_wr_reg(false, 3, 0xC0); // Rx Enable = 0
+    scc_wr(true, true, 0x33);
+    for (int i = 0; i < 3600; i++) tick();
+    CHECK((scc_rd_reg(false, 0) & 0x01) == 0x00, "WR3[0]=0 failed to block RX byte!");
+    scc_wr_reg(false, 3, 0xC1); // Re-enable Rx -> WR9 Ch B reset ($40) must clear WR3[0] back to 0!
+    scc_wr_reg(false, 9, 0x40); // Ch B software reset
+    scc_wr_reg(false, 4, 0x44); scc_wr_reg(false, 11, 0x50);
+    scc_wr_reg(false, 12, 0x00); scc_wr_reg(false, 13, 0x00); scc_wr_reg(false, 14, 0x01);
+    scc_wr(true, true, 0x44);
+    for (int i = 0; i < 3600; i++) tick();
+    CHECK((scc_rd_reg(false, 0) & 0x01) == 0x00, "WR9 Ch B reset failed to clear WR3[0] Rx Enable!");
+
+    std::printf("  PASS: 26LS30 HSKo, RTxC 115.2K, Apple MIDI 31,250bps, 64B FIFO, Loopback/Auto-Echo, WR5 mid-TX, WR8/RR8 & WR3[0]\n");
 }
 
 int main(int argc, char **argv) {

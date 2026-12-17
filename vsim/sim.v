@@ -103,7 +103,7 @@ module emu (
         input [2:0] host_speed,
 
         // ROM selection: 0=ROM3, 1=ROM1; Fast RAM populated banks (default 128 = 8MB)
-        input rom_select/*verilator public_flat*/,
+        input rom_select/*verilator public_flat_rd*/,
         input [7:0] ram_banks,
         input [2:0] monitor_type,
         input [2:0] midi_mode,
@@ -174,8 +174,8 @@ wire [1:0] rom_bankaddr;
 wire [7:0] fastram_dout;
 wire [7:0] iigs_dout;
 wire [7:0] iigs_din;
-wire   we/*verilator public_flat*/;
-wire fastram_ce/*verilator public_flat*/;
+wire   we/*verilator public_flat_rd*/;
+wire fastram_ce/*verilator public_flat_rd*/;
 wire rom_ce;
 
 // Unified memory address mux (mirrors IIgs.sv SDRAM address formation)
@@ -480,8 +480,6 @@ iigs  iigs(
         .dbg_hdd_dma(dbg_hdd_dma_w),
         .mem_stall(mem_stall_sim), // SDRAM_SIM: real cache-miss/write-pending stall; else 0 (instant BRAM)
 
-        .FLOPPY_WP(1'b1),
-        
         // Joystick and paddle inputs
         .joystick_0(joystick_0),
         .joystick_1(joystick_1),
@@ -650,7 +648,7 @@ assign iigs_din = sdram_dout;
 reg phi2_d;
 always @(posedge clk_sys) begin
 	phi2_d <= phi2_w;
-	if (phi2_w) begin
+	if (phi2_w & ~mem_stall) begin
 		accel_r <= accel_active_w;
 		if (accel_r != accel_active_w)        accel_switch_guard <= 2'd2;
 		else if (accel_switch_guard != 2'd0)  accel_switch_guard <= accel_switch_guard - 2'd1;
@@ -665,7 +663,7 @@ always @(posedge clk_sys) begin
 	end
 	nat_data <= nat_bsel ? nat_dout[15:8] : nat_dout[7:0];
 
-	if (phi2_w & we & fastram_ce & ~(accel_r & wr_pending)) begin
+	if (phi2_w & we & fastram_ce & ~(use_cache_path & wr_pending)) begin
 		wr_addr <= {2'b00, addr_bus[22:1]};
 		wr_din  <= {iigs_dout, iigs_dout};
 		wr_wrl  <= ~addr_bus[0];
@@ -673,12 +671,13 @@ always @(posedge clk_sys) begin
 		wr_req  <= ~wr_req;
 	end
 
-	snoop_stb <= phi2_w & we & fastram_ce & ~(accel_r & wr_pending);
+	snoop_stb <= phi2_w & we & fastram_ce & ~(use_cache_path & wr_pending);
 end
 
 // ---- ch2: ioctl ROM upload (throttled via ioctl_wait, like the FPGA) ----
 reg         up_req = 0;
 wire        up_ack;
+reg         up_ack_s1 = 0, up_ack_s2 = 0;
 reg  [24:1] up_addr;
 reg         up_wrl, up_wrh;
 reg  [15:0] up_din;
@@ -689,6 +688,8 @@ wire [23:0] ioctl_sdram_addr = rom3_loading ? {6'b111111, ioctl_addr[17:0]}
 // strobe semantics -- see sim_bus.cpp, which deasserts wr while ioctl_wait
 // throttles, exactly like data_io.v on hardware)
 always @(posedge clk_sys) begin
+	up_ack_s1 <= up_ack;
+	up_ack_s2 <= up_ack_s1;
 	if (ioctl_wr & ioctl_download) begin
 		up_addr    <= {1'b0, ioctl_sdram_addr[23:1]};
 		up_din     <= {ioctl_dout, ioctl_dout};
@@ -697,7 +698,7 @@ always @(posedge clk_sys) begin
 		up_req     <= ~up_req;
 		ioctl_wait <= 1;
 	end
-	else if (up_req == up_ack) ioctl_wait <= 0;
+	else if (up_req == up_ack_s2) ioctl_wait <= 0;
 end
 
 sdram_burst sdram

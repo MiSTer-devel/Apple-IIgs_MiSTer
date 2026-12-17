@@ -42,7 +42,7 @@ module passport_midi (
     reg  [2:0] t_fired;           // Single-shot gate (mode[0]==1 -> one IRQ per reload)
     reg  [7:0] msb_buf;           // Write MSB buffer latch
     reg  [7:0] lsb_buf;           // Read LSB buffer latch
-    reg        sr_read_armed;     // SR read seen -> next counter read or latch write clears t_if
+    reg  [2:0] sr_read_armed;     // Per-timer SR read seen -> next counter read or latch write clears t_if[k]
     reg  [2:0] t3_div8;           // Optional CR3[0] ÷8 prescaler on Timer 3
 
     wire       ptm_preset = cr[0][0];
@@ -171,7 +171,7 @@ module passport_midi (
             t_fired        <= 3'b000;
             msb_buf        <= 8'h00;
             lsb_buf        <= 8'h00;
-            sr_read_armed  <= 1'b0;
+            sr_read_armed  <= 3'b000;
             t3_div8        <= 3'd0;
 
             acia_cr        <= 8'h03; // Master reset state
@@ -191,7 +191,7 @@ module passport_midi (
                     cnt[k] <= latch[k];
                 t_if          <= 3'b000;
                 t_fired       <= 3'b000;
-                sr_read_armed <= 1'b0;
+                sr_read_armed <= 3'b000;
                 t3_div8       <= 3'd0;
             end else if (ph0_en) begin
                 t3_div8 <= t3_div8 + 3'd1;
@@ -262,50 +262,53 @@ module passport_midi (
                             3'd3: begin
                                 latch[0]   <= {msb_buf, din};
                                 if (!cr[0][4] || ptm_preset) begin
-                                    cnt[0]     <= {msb_buf, din};
-                                    t_if[0]    <= 1'b0;
-                                    t_fired[0] <= 1'b0;
+                                    cnt[0]           <= {msb_buf, din};
+                                    t_if[0]          <= 1'b0;
+                                    sr_read_armed[0] <= 1'b0;
+                                    t_fired[0]       <= 1'b0;
                                 end
                             end
                             3'd5: begin
                                 latch[1]   <= {msb_buf, din};
                                 if (!cr[1][4] || ptm_preset) begin
-                                    cnt[1]     <= {msb_buf, din};
-                                    t_if[1]    <= 1'b0;
-                                    t_fired[1] <= 1'b0;
+                                    cnt[1]           <= {msb_buf, din};
+                                    t_if[1]          <= 1'b0;
+                                    sr_read_armed[1] <= 1'b0;
+                                    t_fired[1]       <= 1'b0;
                                 end
                             end
                             3'd7: begin
                                 latch[2]   <= {msb_buf, din};
                                 if (!cr[2][4] || ptm_preset) begin
-                                    cnt[2]     <= {msb_buf, din};
-                                    t_if[2]    <= 1'b0;
-                                    t_fired[2] <= 1'b0;
+                                    cnt[2]           <= {msb_buf, din};
+                                    t_if[2]          <= 1'b0;
+                                    sr_read_armed[2] <= 1'b0;
+                                    t_fired[2]       <= 1'b0;
                                 end
                             end
                         endcase
                     end else begin
                         case (addr[2:0])
-                            3'd1: if (|t_if) sr_read_armed <= 1'b1;
+                            3'd1: sr_read_armed <= sr_read_armed | t_if;
                             3'd2: begin
                                 lsb_buf <= cnt[0][7:0];
-                                if (sr_read_armed) begin
-                                    t_if[0] <= 1'b0;
-                                    if ((t_if & 3'b110) == 3'b000) sr_read_armed <= 1'b0;
+                                if (sr_read_armed[0]) begin
+                                    t_if[0]          <= 1'b0;
+                                    sr_read_armed[0] <= 1'b0;
                                 end
                             end
                             3'd4: begin
                                 lsb_buf <= cnt[1][7:0];
-                                if (sr_read_armed) begin
-                                    t_if[1] <= 1'b0;
-                                    if ((t_if & 3'b101) == 3'b000) sr_read_armed <= 1'b0;
+                                if (sr_read_armed[1]) begin
+                                    t_if[1]          <= 1'b0;
+                                    sr_read_armed[1] <= 1'b0;
                                 end
                             end
                             3'd6: begin
                                 lsb_buf <= cnt[2][7:0];
-                                if (sr_read_armed) begin
-                                    t_if[2] <= 1'b0;
-                                    if ((t_if & 3'b011) == 3'b000) sr_read_armed <= 1'b0;
+                                if (sr_read_armed[2]) begin
+                                    t_if[2]          <= 1'b0;
+                                    sr_read_armed[2] <= 1'b0;
                                 end
                             end
                             default: ;

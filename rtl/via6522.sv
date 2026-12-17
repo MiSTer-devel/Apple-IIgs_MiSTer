@@ -68,7 +68,6 @@ module via6522 (
     reg        sr_active;
     reg        sr_cb1;
     reg        sr_cb2;
-    reg        sr_phi2_div;
 
     reg [7:0]  acr;
     reg [7:0]  pcr;
@@ -109,7 +108,6 @@ module via6522 (
         sr_active       = 1'b0;
         sr_cb1          = 1'b1;
         sr_cb2          = 1'b1;
-        sr_phi2_div     = 1'b0;
         acr             = 8'h00;
         pcr             = 8'h00;
         ifr             = 7'h00;
@@ -238,7 +236,6 @@ module via6522 (
             sr_active       <= 1'b0;
             sr_cb1          <= 1'b1;
             sr_cb2          <= 1'b1;
-            sr_phi2_div     <= 1'b0;
             acr             <= 8'h00;
             pcr             <= 8'h00;
             ifr             <= 7'h00;
@@ -270,7 +267,6 @@ module via6522 (
             sr_active       <= 1'b0;
             sr_cb1          <= 1'b1;
             sr_cb2          <= 1'b1;
-            sr_phi2_div     <= 1'b0;
             acr             <= 8'h00;
             pcr             <= 8'h00;
             ifr             <= 7'h00;
@@ -339,10 +335,9 @@ module via6522 (
                     4'hA: begin
                         ifr[2] <= 1'b0;
                         if (sr_en) begin
-                            sr_active   <= 1'b1;
-                            sr_cnt      <= 4'd0;
-                            sr_cb1      <= 1'b1;
-                            sr_phi2_div <= 1'b0;
+                            sr_active <= 1'b1;
+                            sr_cnt    <= 4'd0;
+                            sr_cb1    <= 1'b1;
                         end
                     end
                     default: ;
@@ -397,11 +392,10 @@ module via6522 (
                         sr     <= din;
                         ifr[2] <= 1'b0;
                         if (sr_en) begin
-                            sr_active   <= 1'b1;
-                            sr_cnt      <= 4'd0;
-                            sr_cb1      <= 1'b1;
-                            sr_cb2      <= din[7];
-                            sr_phi2_div <= 1'b0;
+                            sr_active <= 1'b1;
+                            sr_cnt    <= 4'd0;
+                            sr_cb1    <= 1'b1;
+                            sr_cb2    <= din[7];
                         end
                     end
                     4'hB: begin

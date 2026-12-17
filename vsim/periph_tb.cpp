@@ -643,8 +643,53 @@ static void test_adb() {
     CHECK(adb_rd(0x26) == 0x81 && adb_rd(0x26) == 0xFF && adb_rd(0x26) == 0xB8,
           "Releasing final Shift failed to emit $B8 break!");
     adb_wr(0x26, 0x05); adb_wr(0x26, 0x01); tick(); tick(); // Restore kbd autopoll
+    adb_wr(0x26, 0x62); tick(); tick();                     // Flush kbd R0
 
-    std::printf("  PASS: ADB Phase 1 & Wave 3 (9-bit fast mouse + carry, 16-entry SRQ rollover FIFO, GEOS/Wolf3D, ROM03 KeyUC)\n");
+    //  10) Simultaneous single-cycle push + pop collisions on kbd_fifo ($C010) and kbd_r0_fifo (TALK Kbd R0)
+    //      Case 10a: Queue 'a', then on the exact Stage-2 commit tick of 'b', pop $C010 -> 'b' MUST load into K!
+    send_ps2_key(0x01C, true);  // 'a' down -> kbd_fifo_count=1, K='a'|0x80
+    send_ps2_key(0x01C, false); // 'a' up
+    CHECK(adb_rd(0x00) == (0x80 | 'a'), "Pre-collision key 'a' missing: %02X", adb_rd(0x00));
+    ps2_kbd_tgl = !ps2_kbd_tgl;
+    dut->ps2_key = (ps2_kbd_tgl ? (1u << 10) : 0u) | (1u << 9) | 0x032u; // 'b' down
+    tick(); // Stage 0 -> p1_valid=1
+    tick(); // Stage 1 -> p2_valid=1 (commits on next posedge!)
+    // Drive $C010 read on the EXACT same posedge that p2_valid pushes 'b' into kbd_fifo!
+    dut->adb_addr = 0x10; dut->adb_rw = 1; dut->adb_strobe = 1; dut->adb_cen = 1;
+    tick();
+    dut->adb_cen = 0; dut->adb_strobe = 0;
+    tick();
+    CHECK(adb_rd(0x05) == (0x80 | 'b'),
+          "Simultaneous $C010 pop + Stage-2 push dropped 'b' ($C005=%02X, exp E2)!", adb_rd(0x05));
+    adb_rd(0x10);
+    CHECK((adb_rd(0x00) & 0x80) == 0, "Strobe should clear after draining 'b'");
+    send_ps2_key(0x032, false);
+
+    //      Case 10b: Simultaneous TALK Kbd R0 ($C2) pop (count=2) + Stage-2 push ('c' down) -> 'c' MUST NOT be lost!
+    adb_wr(0x26, 0x04); adb_wr(0x26, 0x01); tick(); tick(); // SRQ mode
+    adb_wr(0x26, 0x62); tick(); tick();
+    send_ps2_key(0x01C, true);  // ev0 = $00 ('a' down)
+    send_ps2_key(0x01C, false); // ev1 = $80 ('a' up) -> kbd_r0_cnt == 2
+    ps2_kbd_tgl = !ps2_kbd_tgl;
+    dut->ps2_key = (ps2_kbd_tgl ? (1u << 10) : 0u) | (1u << 9) | 0x021u; // 'c' down ($08)
+    tick(); // p1_valid=1
+    tick(); // p2_valid=1 (commits r0_we_b=1 on next posedge!)
+    // Issue TALK Kbd R0 ($C2) on the EXACT same posedge!
+    dut->adb_addr = 0x26; dut->adb_din = 0xC2; dut->adb_rw = 0; dut->adb_strobe = 1; dut->adb_cen = 1;
+    tick();
+    dut->adb_cen = 0; dut->adb_strobe = 0; dut->adb_rw = 1;
+    tick();
+    CHECK(adb_rd(0x26) == 0x81 && adb_rd(0x26) == 0x80 && adb_rd(0x26) == 0x00,
+          "Simultaneous TALK R0 first poll returned wrong 'a' pair!");
+    // Next TALK Kbd R0 MUST still see 'c' down ($08)!
+    adb_wr(0x26, 0xC2); tick(); tick();
+    CHECK(adb_rd(0x26) == 0x81 && adb_rd(0x26) == 0xFF && adb_rd(0x26) == 0x08,
+          "Simultaneous TALK R0 pop + Stage-2 push dropped 'c' make ($08)!");
+    send_ps2_key(0x021, false);
+    adb_wr(0x26, 0x62); tick(); tick();
+    adb_wr(0x26, 0x05); adb_wr(0x26, 0x01); tick(); tick(); // Restore kbd autopoll
+
+    std::printf("  PASS: ADB Phase 1 & Wave 3 (9-bit fast mouse + carry, 16-entry SRQ rollover FIFO, push/pop collision, ROM03 KeyUC)\n");
 }
 
 // ============================================================================

@@ -154,16 +154,12 @@ module scc
 	reg [7:0] 	wr1_a;
 	reg [7:0] 	wr1_b;
 	reg [7:0] 	wr2;
-	reg [7:0] 	wr3_a;   /* synthesis keep */
+	reg [7:0] 	wr3_a;
 	reg [7:0] 	wr3_b;
 	reg [7:0] 	wr4_a;
 	reg [7:0] 	wr4_b;
 	reg [7:0] 	wr5_a;
 	reg [7:0] 	wr5_b;
-	reg [7:0] 	wr6_a;
-	reg [7:0] 	wr6_b;
-	reg [7:0] 	wr8_a;
-	reg [7:0] 	wr8_b;
 	reg [5:0] 	wr9;
 	reg [7:0] 	wr10_a;
 	reg [7:0] 	wr10_b;
@@ -227,9 +223,7 @@ module scc
 	reg [7:0] tx_data_b;        // 1-byte transmit buffer for channel B
 	reg tx_buffer_full_a;       // Buffer has data waiting for UART
 	reg tx_buffer_full_b;       // Buffer has data waiting for UART
-	reg wr8_wr_a;
-	reg wr8_wr_b;
-		
+
 	/* Register/Data access helpers */
 	assign wreg_a  = cs & we & (~rs[1]) &  rs[0];
 	assign wreg_b  = cs & we & (~rs[1]) & ~rs[0];
@@ -257,10 +251,10 @@ module scc
 	reg rx_first_a=1;
 	reg rx_first_b=1;
 
-	wire deq_rx_a = !reset && !reset_a && cen && cs && !we && rs[1] &&  rs[0] && (rx_count_a != 7'd0);
-	wire deq_rx_b = !reset && !reset_b && cen && cs && !we && rs[1] && !rs[0] && (rx_count_b != 7'd0);
-	wire enq_rx_a = !reset && !reset_a && rx_wr_a;
-	wire enq_rx_b = !reset && !reset_b && rx_wr_b;
+	wire deq_rx_a = !reset && !reset_a && cen && cs && !we &&  rs[0] && (rs[1] || (rindex_latch == 4'd8)) && (rx_count_a != 7'd0);
+	wire deq_rx_b = !reset && !reset_b && cen && cs && !we && !rs[0] && (rs[1] || (rindex_latch == 4'd8)) && (rx_count_b != 7'd0);
+	wire enq_rx_a = !reset && !reset_a && wr3_a[0] && rx_wr_a;
+	wire enq_rx_b = !reset && !reset_b && wr3_b[0] && rx_wr_b;
 	wire [5:0] rx_next_rptr_a = deq_rx_a ? (rx_rptr_a + 6'd2) : (rx_rptr_a + 6'd1);
 	wire [5:0] rx_next_rptr_b = deq_rx_b ? (rx_rptr_b + 6'd2) : (rx_rptr_b + 6'd1);
 	wire [7:0] rx_mem_eff_a   = rx_byp_en_a ? rx_byp_val_a : rx_mem_q_a;
@@ -404,6 +398,11 @@ module scc
 								rx_first_a<=1;
 						end else begin
 							/* State REGISTER: This write is to selected register */
+							if (rindex_a == 4'd8) begin
+								tx_data_a <= wdata;
+								tx_buffer_full_a <= tx_busy_a;
+								wr_data_a <= !tx_busy_a;
+							end
 `ifdef DEBUG_SCC
 							$display("SCC_WR_SELECTED: ch=A rindex=%x wdata=%02x (WR%d)",
 								rindex_a, wdata, rindex_a);
@@ -430,6 +429,11 @@ module scc
 								rx_first_b<=1;
 						end else begin
 							/* State REGISTER: This write is to selected register */
+							if (rindex_b == 4'd8) begin
+								tx_data_b <= wdata;
+								tx_buffer_full_b <= tx_busy_b;
+								wr_data_b <= !tx_busy_b;
+							end
 `ifdef DEBUG_SCC
 							$display("SCC_WR_SELECTED: ch=B rindex=%x wdata=%02x (WR%d)",
 								rindex_b, wdata, rindex_b);
@@ -450,29 +454,33 @@ module scc
 					// WR8: Transmit buffer write
 					if (rs[0]) begin
 						// Channel A: Write to TX buffer and potentially transfer immediately
+`ifdef DEBUG_SCC
 						if (tx_buffer_full_a) begin
 							$display("SCC_WR8_WARNING: ch=A tx buffer full (data=%02x will overwrite)", wdata);
 						end
+`endif
 						tx_data_a <= wdata;
-						// If UART is idle, mark buffer as empty (will transfer this cycle)
-						// If UART is busy, mark buffer as full (will transfer later)
 						tx_buffer_full_a <= tx_busy_a;  // full only if UART busy
 						wr_data_a <= !tx_busy_a;  // Signal immediate transfer if UART idle
+`ifdef DEBUG_SCC
 						$display("SCC_WR8_BUFFER: ch=A data=%02x buffer_full=%b tx_busy=%b immediate_xfer=%b",
 							wdata, tx_buffer_full_a, tx_busy_a, !tx_busy_a);
+`endif
 					end
 					else begin
 						// Channel B: Write to TX buffer and potentially transfer immediately
+`ifdef DEBUG_SCC
 						if (tx_buffer_full_b) begin
 							$display("SCC_WR8_WARNING: ch=B tx buffer full (data=%02x will overwrite)", wdata);
 						end
+`endif
 						tx_data_b <= wdata;
-						// If UART is idle, mark buffer as empty (will transfer this cycle)
-						// If UART is busy, mark buffer as full (will transfer later)
 						tx_buffer_full_b <= tx_busy_b;  // full only if UART busy
 						wr_data_b <= !tx_busy_b;  // Signal immediate transfer if UART idle
+`ifdef DEBUG_SCC
 						$display("SCC_WR8_BUFFER: ch=B data=%02x buffer_full=%b tx_busy=%b immediate_xfer=%b",
 							wdata, tx_buffer_full_b, tx_busy_b, !tx_busy_b);
+`endif
 					end
 					end
 				else begin
@@ -482,20 +490,20 @@ module scc
 			end  // end if (cen && cs)
 
 		// TX Buffer transfer logic: Transfer from buffer to UART when buffer has data and UART is ready
-		// Channel A: Transfer buffer to UART when buffer full and UART not busy
 		if (tx_buffer_full_a && !tx_busy_a) begin
-			uart_tx_data_a <= tx_data_a;
 			uart_tx_wr_a <= 1;
 			tx_buffer_full_a <= 0;  // Buffer now empty
+`ifdef DEBUG_SCC
 			$display("SCC_TX_BUFFER_TRANSFER: ch=A data=%02x buffer->uart", tx_data_a);
+`endif
 		end
 
-		// Channel B: Transfer buffer to UART when buffer full and UART not busy
 		if (tx_buffer_full_b && !tx_busy_b) begin
-			uart_tx_data_b <= tx_data_b;
 			uart_tx_wr_b <= 1;
 			tx_buffer_full_b <= 0;  // Buffer now empty
+`ifdef DEBUG_SCC
 			$display("SCC_TX_BUFFER_TRANSFER: ch=B data=%02x buffer->uart", tx_data_b);
+`endif
 		end
 		end  // end else (not reset)
 	end  // end always@(posedge clk)
@@ -514,6 +522,7 @@ module scc
 	// Reset channel B on: WR9 with bits 7:6 = 01 (channel B reset) OR 11 (hardware reset)
 	assign reset_b = ((wreg_a | wreg_b) & (rindex_latch == 9) & ((wdata[7:6] == 2'b01) | (wdata[7:6] == 2'b11))) | reset;
 
+`ifdef DEBUG_SCC
 	// Debug: Show resets
 	always @(posedge clk) begin
 		if (cen) begin
@@ -522,10 +531,11 @@ module scc
 			if (reset_b) $display("SCC_RESET: Channel B reset triggered");
 		end
 	end
+`endif
 
 	/* WR1
 	 * Reset: bit 5 and 2 unchanged */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr1_a <= 0;
 		else if(cen) begin
@@ -535,7 +545,7 @@ module scc
 			  wr1_a <= wdata;
 		end
 	end
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr1_b <= 0;
 		else if(cen) begin
@@ -549,7 +559,7 @@ module scc
 	/* WR2
 	 * Reset: unchanged 
 	 */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr2 <= 0;
 		else if (cen && (wreg_a || wreg_b) && rindex_latch == 2)
@@ -557,30 +567,38 @@ module scc
 	end
 
 	/* WR3
-	 * Reset: unchanged 
+	 * Reset: bit 0 (Rx Enable) cleared to 0 on channel/software reset per Z85C30 spec
 	 */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr3_a <= 0;
-		else if (cen && wreg_a && rindex_latch == 3)
-		  wr3_a <= wdata;
+		else if (cen) begin
+			if (reset_a)
+			  wr3_a[0] <= 1'b0;
+			else if (wreg_a && rindex_latch == 3)
+			  wr3_a <= wdata;
+		end
 	end
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr3_b <= 0;		
-		else if (cen && wreg_b && rindex_latch == 3)
-		  wr3_b <= wdata;
+		else if (cen) begin
+			if (reset_b)
+			  wr3_b[0] <= 1'b0;
+			else if (wreg_b && rindex_latch == 3)
+			  wr3_b <= wdata;
+		end
 	end
 	/* WR4
 	 * Reset: unchanged 
 	 */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr4_a <= 0;
 		else if (cen && wreg_a && rindex_latch == 4)
 		  wr4_a <= wdata;
 	end
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr4_b <= 0;		
 		else if (cen && wreg_b && rindex_latch == 4)
@@ -590,7 +608,7 @@ module scc
 	/* WR5
 	 * Reset: Bits 7,4,3,2,1 to 0
 	 */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr5_a <= 0;
 		else if(cen) begin
@@ -600,7 +618,7 @@ module scc
 			  wr5_a <= wdata;
 		end
 	end
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr5_b <= 0;
 		else if(cen) begin
@@ -610,44 +628,11 @@ module scc
 			  wr5_b <= wdata;
 		end
 	end
-
-	/* WR8 : write data to serial port -- a or b?
-	 * 
-	 */
-	always@(posedge clk or posedge reset_hw) begin
-		if (reset_hw) begin
-			wr8_a <= 0;
-			wr8_wr_a <= 1'b0;
-		end
-		else if (cen && (rs[1] & we ) && rindex == 8) begin
-			wr8_wr_a <= 1'b1;
-			wr8_a <= wdata;			
-		end
-		else begin
-	          wr8_wr_a <= 1'b0;
-		end
-	end
-
-	always@(posedge clk or posedge reset_hw) begin
-		if (reset_hw) begin
-		  wr8_b <= 0;
-	          wr8_wr_b <= 1'b0;
-		end
-		else if (cen && (wreg_b ) && rindex == 8)
-		begin
-	          wr8_wr_b <= 1'b1;
-		  wr8_b <= wdata;			
-		end
-		else
-		begin
-	          wr8_wr_b <= 1'b0;
-		end
-	end
 	
 	/* WR9. Special: top bits are reset, handled separately, bottom
 	 * bits are only reset by a hw reset
 	 */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr9 <= 0;
 		else if (cen && (wreg_a || wreg_b) && rindex_latch == 9)
@@ -703,13 +688,13 @@ module scc
 	/* WR12
 	 * Reset: Unchanged
 	 */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr12_a <= 0;
 		else if (cen && wreg_a && rindex_latch == 12)
 		  wr12_a <= wdata;
 	end
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr12_b <= 0;		
 		else if (cen && wreg_b && rindex_latch == 12)
@@ -719,13 +704,13 @@ module scc
 	/* WR13
 	 * Reset: Unchanged
 	 */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr13_a <= 0;
 		else if (cen && wreg_a && rindex_latch == 13)
 		  wr13_a <= wdata;
 	end
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr13_b <= 0;		
 		else if (cen && wreg_b && rindex_latch == 13)
@@ -738,7 +723,7 @@ module scc
 	 * spec -- so D4 stays 0 (do NOT power up in local loopback).
 	 * Chan reset also maintains bottom 2 bits.
 	 */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr14_a <= 0;
 		else if(cen) begin
@@ -748,14 +733,16 @@ module scc
 			  wr14_a <= { wr14_a[7:6], 4'b1000, wr14_a[1:0] };
 			else if (wreg_a && rindex_latch == 14) begin
 			  wr14_a <= wdata;
+`ifdef DEBUG_SCC
 			  if (wdata[4])
 			    $display("SCC_LOOPBACK: Local loopback ENABLED (WR14=%02x)", wdata);
 			  else if (wr14_a[4])
 			    $display("SCC_LOOPBACK: Local loopback DISABLED (WR14=%02x)", wdata);
+`endif
 			end
 		end		
 	end
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw)
 		  wr14_b <= 0;
 		else if(cen) begin
@@ -776,11 +763,15 @@ module scc
 		end else if (cen) begin
 		  if(wreg_a && rindex_latch == 15) begin
 		    wr15_a <= wdata;
+`ifdef DEBUG_SCC
 		    $display("SCC_WR15_WRITE: Channel A: wdata=%02x -> wr15_a", wdata);
+`endif
 		  end
 		  if(wreg_b && rindex_latch == 15) begin
 		    wr15_b <= wdata;
+`ifdef DEBUG_SCC
 		    $display("SCC_WR15_WRITE: Channel B: wdata=%02x -> wr15_b", wdata);
+`endif
 		  end
 		end
 	end
@@ -1225,7 +1216,7 @@ end
 	 * clk approximates the SCC PCLK. The ZC interrupt only asserts when
 	 * WR15 D1 (ZC IE) and WR1 D0 (ext/status master IE) are set, so normal
 	 * serial (which never enables ZC IE) is unaffected. */
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw) begin
 			brg_pre_a   <= 2'd0;
 			brg_cnt_a   <= 16'd0;
@@ -1259,7 +1250,7 @@ end
 			end
 		end
 	end
-	always@(posedge clk or posedge reset_hw) begin
+	always@(posedge clk) begin
 		if (reset_hw) begin
 			brg_pre_b   <= 2'd0;
 			brg_cnt_b   <= 16'd0;
@@ -1624,6 +1615,7 @@ wire tx_internal_a;  // Internal TX signal
 // In local loopback mode, RX receives from internal TX instead of external pin
 wire rx_input_a = local_loopback_a ? tx_internal_a : rxd;
 
+`ifdef DEBUG_SCC
 // Debug loopback signals
 reg tx_internal_a_r = 1'b1;
 reg local_loopback_a_r = 1'b0;
@@ -1643,6 +1635,7 @@ always @(posedge clk) begin
                  local_loopback_a_r, local_loopback_a, tx_internal_a, rx_input_a, $time);
     end
 end
+`endif
 
 // Channel B UART setup (duplicate of channel A for serial loopback)
 reg [23:0] baud_divid_speed_b = 24'd1492;
@@ -1660,6 +1653,7 @@ wire tx_internal_b;  // Internal TX signal
 // In local loopback mode, RX receives from internal TX instead of external pin
 wire rx_input_b = local_loopback_b ? tx_internal_b : rxd_b;
 
+`ifdef DEBUG_SCC
 // Debug loopback signals for channel B
 reg tx_internal_b_r = 1'b1;
 reg local_loopback_b_r = 1'b0;
@@ -1679,6 +1673,7 @@ always @(posedge clk) begin
                  local_loopback_b_r, local_loopback_b, $time);
     end
 end
+`endif
 
 `ifdef SCC_TX_DEBUG
 // Log B-side WR11-14, WR5, WR3 writes with decoded flags
@@ -1763,8 +1758,6 @@ end
 // TX Buffer transfer signals (driven by main always block)
 reg uart_tx_wr_a;     // Strobe to write to UART
 reg uart_tx_wr_b;
-reg [7:0] uart_tx_data_a;  // Data to write to UART
-reg [7:0] uart_tx_data_b;
 
 // Connect transfer signals to UART inputs
 // Immediate transfers (from CPU write) OR deferred transfers (from transfer block)
@@ -1773,6 +1766,7 @@ wire auto_echo_tx_wr_a = wr_data_a | uart_tx_wr_a;  // Immediate OR deferred
 wire [7:0] auto_echo_tx_data_b = tx_data_b;  // Always use latest buffer data
 wire auto_echo_tx_wr_b = wr_data_b | uart_tx_wr_b;  // Immediate OR deferred
 
+`ifdef DEBUG_SCC
 // Debug TX write strobe in loopback mode
 reg auto_echo_tx_wr_a_r = 1'b0;
 reg auto_echo_tx_wr_b_r = 1'b0;
@@ -1797,6 +1791,7 @@ always @(posedge clk) begin
         $display("SCC_LOOPBACK_RX: ch=A received data=%02x rx_input=%b time=%0t", data_a, rx_input_a, $time);
     end
 end
+`endif
 
 `ifdef SCC_TX_DEBUG
 // Additional debug: TX busy transitions and key register writes
@@ -1846,21 +1841,30 @@ rxuart rxuart_a (
 	.o_frame_err(frame_err_a),
 	.o_ck_uart()
 	);
-// Delay config-triggered TXUART reset by 2 clocks so wr4/wr5 and baud_divid_speed
-// have updated before txuart samples i_setup on reset release.
-reg [1:0] tx_cfg_rst_a = 2'b00;
+// Only reinitialize txuart when uart_setup_tx actually changes AND txuart is idle,
+// so toggling WR5 RTS/DTR mid-byte never aborts an in-flight character or fires spurious TxIP.
+reg [30:0] prev_setup_tx_a = 31'd0;
+reg        tx_reinit_a     = 1'b0;
 always @(posedge clk) begin
-	if (reset_a | reset_hw)
-		tx_cfg_rst_a <= 2'b00;
-	else
-		tx_cfg_rst_a <= {tx_cfg_rst_a[0], (cen && wreg_a && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))};
+	if (reset_a | reset_hw) begin
+		prev_setup_tx_a <= 31'd0;
+		tx_reinit_a     <= 1'b0;
+	end else begin
+		tx_reinit_a <= 1'b0;
+		if ((uart_setup_tx_a != prev_setup_tx_a) && !tx_busy_a && !auto_echo_tx_wr_a) begin
+			prev_setup_tx_a <= uart_setup_tx_a;
+			tx_reinit_a     <= 1'b1;
+		end
+	end
 end
-wire txuart_reset_a = (reset_a|reset_hw) | tx_cfg_rst_a[1];
+wire txuart_reset_a = (reset_a | reset_hw) | tx_reinit_a;
 
+`ifdef DEBUG_SCC
 always @(posedge clk)
-if (cen && wreg_a && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))
-	$display("SCC_TXUART_RESET: ch=A WR%0d write triggers TX UART reset, uart_setup_tx_a=%h [30]=%d time=%0d",
-		rindex_latch, uart_setup_tx_a, uart_setup_tx_a[30], $time);
+if (tx_reinit_a)
+	$display("SCC_TXUART_RESET: ch=A setup changed -> tx_reinit, uart_setup_tx_a=%h time=%0d",
+		uart_setup_tx_a, $time);
+`endif
 
 txuart txuart_a
 	(
@@ -1896,19 +1900,28 @@ rxuart rxuart_b (
 	.o_ck_uart()
 	);
 
-reg [1:0] tx_cfg_rst_b = 2'b00;
+reg [30:0] prev_setup_tx_b = 31'd0;
+reg        tx_reinit_b     = 1'b0;
 always @(posedge clk) begin
-	if (reset_b | reset_hw)
-		tx_cfg_rst_b <= 2'b00;
-	else
-		tx_cfg_rst_b <= {tx_cfg_rst_b[0], (cen && wreg_b && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))};
+	if (reset_b | reset_hw) begin
+		prev_setup_tx_b <= 31'd0;
+		tx_reinit_b     <= 1'b0;
+	end else begin
+		tx_reinit_b <= 1'b0;
+		if ((uart_setup_tx_b != prev_setup_tx_b) && !tx_busy_b && !auto_echo_tx_wr_b) begin
+			prev_setup_tx_b <= uart_setup_tx_b;
+			tx_reinit_b     <= 1'b1;
+		end
+	end
 end
-wire txuart_reset_b = (reset_b|reset_hw) | tx_cfg_rst_b[1];
+wire txuart_reset_b = (reset_b | reset_hw) | tx_reinit_b;
 
+`ifdef DEBUG_SCC
 always @(posedge clk)
-if (cen && wreg_b && (rindex_latch==4 || rindex_latch==5 || rindex_latch==11 || rindex_latch==12 || rindex_latch==13 || rindex_latch==14))
-	$display("SCC_TXUART_RESET: ch=B WR%0d write triggers TX UART reset, uart_setup_tx_b=%h [30]=%d time=%0d",
-		rindex_latch, uart_setup_tx_b, uart_setup_tx_b[30], $time);
+if (tx_reinit_b)
+	$display("SCC_TXUART_RESET: ch=B setup changed -> tx_reinit, uart_setup_tx_b=%h time=%0d",
+		uart_setup_tx_b, $time);
+`endif
 
 txuart txuart_b
 	(

@@ -320,9 +320,7 @@ wire modem_auto_answer   = (status[39:38] == 2'd1);
 ///////////////////////   CLOCKS   ///////////////////////////////
 
 wire clk_mem,clk_sys,clk_vid,locked,clk_28;
-wire clk_57;
 wire clk_114;
-wire clk_71;
 
 assign clk_mem=clk_114;
 assign clk_vid = clk_28;
@@ -331,8 +329,8 @@ pll pll
 	.refclk(CLK_50M),
 	.rst(0),
 	.outclk_0(clk_114),//114.545456
-	.outclk_1(clk_71),//70
-	.outclk_2(clk_57),//57.272728
+	.outclk_1(),       //70
+	.outclk_2(),       //57.272728
 	.outclk_3(clk_28),//28.636364
 	.outclk_4(clk_sys),//14.318181
 	.locked(locked)
@@ -434,8 +432,7 @@ wire rom_select = ~status[11];  // iigs.sv: 0=ROM3, 1=ROM1 (status=0 default -> 
 // synchronizer fix). Default OSD speed is native 2.8 MHz.
 wire cache_disable;   // ZipGS $C059 bit 7 -> sdram_cache bypass
 
-// Uthernet II (OSD System page). Main reads the same status bits to bring
-// up the network: [28:27] slot, [30:29] host interface.
+// Uthernet II (OSD Network page): [61:59] slot (legacy [28:27] fallback), [30:29] host interface.
 wire  [7:0] uth_ddr_burstcnt;
 wire [28:0] uth_ddr_addr;
 wire [63:0] uth_ddr_din;
@@ -496,9 +493,10 @@ wire osd_irq_delay  = ~status[23];  // 0 = Enabled (visible for all cards: the
                                     // TWGS CDA exposes this one too)
 wire osd_twgs_gfx   = ~status[24];  // 0 = On (TWGS NVRAM config bit2)
 wire osd_twgs_snd   = ~status[25];  // 0 = On (TWGS NVRAM config bit3)
-// Serial port routing selector from OSD menu (status[26]):
-//   0 = Modem (Port 2 / Slot 2, SCC Channel B: $C038/$C03A) routed to MiSTer UART
-//   1 = Printer (Port 1 / Slot 1, SCC Channel A: $C039/$C03B) routed to MiSTer UART
+// Serial port routing selector from OSD menu (status[41:40]):
+//   0 = IIgs Modem (Port 2 / Slot 2, SCC Channel B: $C038/$C03A) routed to MiSTer UART
+//   1 = Super Serial Card in Slot 2 ($C0A8-$C0AB + $C200/$C800 ROM)
+//   2 = IIgs Printer (Port 1 / Slot 1, SCC Channel A: $C039/$C03B) routed to MiSTer UART
 // Reference: Apple IIgs Hardware Reference Chapter 7 (Built-in I/O Ports) and Chapter 8 (Slot Register $C02D).
 // Note: Classic Apple II assigns Slot 1 = Printer, Slot 2 = Modem. Unlike Macintosh (where Ch A=Modem, Ch B=Printer),
 // Apple IIgs uses SCC Channel A for Slot 1 (Printer) and Channel B for Slot 2 (Modem).
@@ -543,11 +541,35 @@ wire [11:0]  mirror_osd = {status[25], status[24],
 reg status_from_hps = 1'b0;
 always @(posedge clk_sys) if (status[0]) status_from_hps <= 1'b1;
 
+// Detect ROM version, Fast RAM size, or Accelerator Card change and trigger cold reset
+wire [7:0] ram_banks = (status[55:53] == 3'd1) ? 8'd64  :
+                       (status[55:53] == 3'd2) ? 8'd20  :
+                       (status[55:53] == 3'd3) ? 8'd16  :
+                       (status[55:53] == 3'd4) ? 8'd4   : 8'd128;
+reg       rom_select_prev;
+reg [7:0] ram_banks_prev = 8'd128;
+reg [1:0] accel_card_prev = 2'd0;
+reg [4:0] cfg_reset_cnt  = 5'd0;
+wire      accel_card_changed = (accel_card != accel_card_prev);
+always @(posedge clk_sys) begin
+	rom_select_prev <= rom_select;
+	ram_banks_prev  <= ram_banks;
+	accel_card_prev <= accel_card;
+	if ((rom_select != rom_select_prev) || (ram_banks != ram_banks_prev) || accel_card_changed)
+		cfg_reset_cnt <= 5'd31;
+	else if (cfg_reset_cnt != 5'd0)
+		cfg_reset_cnt <= cfg_reset_cnt - 5'd1;
+end
+wire rom_switch_reset = (rom_select != rom_select_prev) ||
+                        (ram_banks  != ram_banks_prev)  ||
+                        accel_card_changed              ||
+                        (cfg_reset_cnt != 5'd0);
+
 always @(posedge clk_sys) begin
 	status_mirror_set <= 1'b0;
-	if (reset || !status_from_hps) begin
+	if (reset || !status_from_hps || accel_card_changed) begin
 		mirror_hold <= 8'd255;
-		mirror_last <= mirror_osd;   // adopt the OSD state at reset: no push
+		mirror_last <= mirror_osd;   // adopt the OSD state at reset/card-switch: no push
 	end else if (mirror_hold != 8'd0) begin
 		// Keep adopting for a moment after reset deasserts: the card cores
 		// re-apply the OSD speed on their first CLK_14M cycles (host_prev
@@ -566,26 +588,6 @@ always @(posedge clk_sys) begin
 		end
 	end
 end
-
-// Detect ROM version or Fast RAM size change and trigger cold reset
-wire [7:0] ram_banks = (status[55:53] == 3'd1) ? 8'd64  :
-                       (status[55:53] == 3'd2) ? 8'd20  :
-                       (status[55:53] == 3'd3) ? 8'd16  :
-                       (status[55:53] == 3'd4) ? 8'd4   : 8'd128;
-reg       rom_select_prev;
-reg [7:0] ram_banks_prev = 8'd128;
-reg [4:0] cfg_reset_cnt  = 5'd0;
-always @(posedge clk_sys) begin
-	rom_select_prev <= rom_select;
-	ram_banks_prev  <= ram_banks;
-	if ((rom_select != rom_select_prev) || (ram_banks != ram_banks_prev))
-		cfg_reset_cnt <= 5'd31;
-	else if (cfg_reset_cnt != 5'd0)
-		cfg_reset_cnt <= cfg_reset_cnt - 5'd1;
-end
-wire rom_switch_reset = (rom_select != rom_select_prev) ||
-                        (ram_banks  != ram_banks_prev)  ||
-                        (cfg_reset_cnt != 5'd0);
 
 wire phi2;
 wire phi0;
@@ -826,8 +828,6 @@ iigs iigs (
 	.nv_dirty_stb(nv_dirty_stb),
 	.mem_stall(mem_stall),
 
-	.FLOPPY_WP(1'b1),
-
 	// Joystick and paddle inputs
 	.joystick_0(eff_joystick_0),
 	.joystick_1(eff_joystick_1),
@@ -996,7 +996,7 @@ wire [7:0]  sdram_dout  = use_cache_path ? (cpu_sdram_addr[0] ? cache_data_now[1
 reg phi2_d;
 always @(posedge clk_sys) begin
 	phi2_d <= phi2;
-	if (phi2) begin
+	if (phi2 & ~mem_stall) begin
 		accel_r <= accel_active;
 		if (accel_r != accel_active)          accel_switch_guard <= 2'd2;
 		else if (accel_switch_guard != 2'd0)  accel_switch_guard <= accel_switch_guard - 2'd1;
@@ -1011,12 +1011,10 @@ always @(posedge clk_sys) begin
 	end
 	nat_data <= nat_bsel ? nat_dout[15:8] : nat_dout[7:0];
 
-	// Post gate mirrors the write-stall: while accelerated and a prior write
-	// is pending, RDY is held low so this cycle has NOT committed -- do not
-	// post (or snoop) it yet. When wr_pending clears, the next phi2 commits
-	// the held cycle and posts it exactly once. At native (accel_r=0) the
-	// condition is identical to the original unconditional post.
-	if (phi2 & we & fastram_ce & ~(accel_r & wr_pending)) begin
+	// Post gate mirrors the write-stall (use_cache_path & wr_pending): while a
+	// prior write is pending on the cache path (incl. accel_switch_guard), RDY is
+	// held low so this cycle has NOT committed -- do not post (or snoop) it yet.
+	if (phi2 & we & fastram_ce & ~(use_cache_path & wr_pending)) begin
 		wr_addr <= {2'b00, addr_bus[22:1]};
 		wr_din  <= {iigs_dout, iigs_dout};
 		wr_wrl  <= ~addr_bus[0];
@@ -1025,12 +1023,13 @@ always @(posedge clk_sys) begin
 	end
 
 	// snoop ch0 writes one cycle late, when wr_addr/wr_din hold the committed write
-	snoop_stb <= phi2 & we & fastram_ce & ~(accel_r & wr_pending);
+	snoop_stb <= phi2 & we & fastram_ce & ~(use_cache_path & wr_pending);
 end
 
 // SDRAM upload channel (ch2): HPS ROM upload, throttled via ioctl_wait
 reg         up_req = 0;
 wire        up_ack;
+reg         up_ack_s1 = 0, up_ack_s2 = 0;
 reg  [24:1] up_addr;
 reg         up_wrl, up_wrh;
 reg  [15:0] up_din;
@@ -1038,6 +1037,8 @@ reg  [15:0] up_din;
 wire [23:0] ioctl_sdram_addr = rom3_loading ? {6'b111111, ioctl_addr[17:0]}
                                             : {7'b1111100, ioctl_addr[16:0]};
 always @(posedge clk_sys) begin
+	up_ack_s1 <= up_ack;
+	up_ack_s2 <= up_ack_s1;
 	if (ioctl_wr & ioctl_download) begin
 		up_addr    <= {1'b0, ioctl_sdram_addr[23:1]};
 		up_din     <= {ioctl_dout, ioctl_dout};
@@ -1046,7 +1047,7 @@ always @(posedge clk_sys) begin
 		up_req     <= ~up_req;
 		ioctl_wait <= 1;
 	end
-	else if (up_req == up_ack) ioctl_wait <= 0;
+	else if (up_req == up_ack_s2) ioctl_wait <= 0;
 end
 // ---- accelerator: burst-8 controller + line buffer (see vsim/sdram_accel/) ----
 sdram_burst sdram
@@ -1357,8 +1358,9 @@ wire [31:0] hdd_sector;
 assign sd_lba[0] = hdd_sector;  // Unit 0 (S0)
 assign sd_lba[1] = hdd_sector;  // Unit 1 (S1)
 assign sd_lba[2] = woz_sd_lba;
+reg        bk_lba      = 1'b0;
 assign sd_lba[3] = woz_sd_525_lba;
-assign sd_lba[4] = {31'd0, rom_select};  // rom_select: 0=ROM3, 1=ROM1
+assign sd_lba[4] = {31'd0, bk_lba};  // latched rom_select: 0=ROM3, 1=ROM1
 assign sd_lba[5] = woz_sd_2_lba;
 assign sd_lba[6] = woz_sd_525_2_lba;
 assign sd_lba[7] = hdd_sector;  // Unit 2 (S7)
@@ -1378,26 +1380,25 @@ wire [8:0] nv_addr = sd_buff_addr[8:0];
 wire [7:0] nv_din  = sd_buff_dout;
 wire [7:0] nv_dout;
 wire       nv_dirty_stb;
-reg        bk_sd_rd, bk_sd_wr;
-reg        bk_state, bk_loading;
-reg        bk_mounted;      // slot-4 file currently mounted (nonzero size)
-reg [63:0] bk_img_size;     // mounted slot-4 file byte length
+reg        bk_sd_rd = 1'b0, bk_sd_wr = 1'b0;
+reg        bk_state = 1'b0, bk_loading = 1'b0;
+reg        bk_mounted = 1'b0; // slot-4 file currently mounted (nonzero size)
+reg [63:0] bk_img_size = 64'd0; // mounted slot-4 file byte length
 wire       bk_valid_mount = bk_mounted && (bk_img_size >= (rom_select ? 64'd1024 : 64'd512));
-reg        nv_dirty;        // 1 = PRAM or TWGS X2444 written since last load/save
-reg [23:0] nv_idle_cnt;     // ~1.0s write-idle countdown before auto-save
-reg        nv_osd_prev;
-reg [15:0] nv_reset_cnt;    // stretched (~1ms) warm reset after a load
+reg        nv_dirty = 1'b0;   // 1 = PRAM or TWGS X2444 written since last load/save
+reg [23:0] nv_idle_cnt = 24'd0; // ~1.0s write-idle countdown before auto-save
+reg        nv_osd_prev = 1'b0;
+reg [15:0] nv_reset_cnt = 16'd0; // stretched (~1ms) warm reset after a load
 wire       nv_load_reset = (nv_reset_cnt != 16'd0);
 wire       nv_wr = bk_state & bk_loading & sd_buff_wr & sd_ack[4];
 assign     sd_buff_din[4] = nv_dout;
 
-reg bk_old_load, bk_old_save, bk_old_ack, bk_old_mounted, bk_old_rom;
+reg bk_old_load = 1'b0, bk_old_save = 1'b0, bk_old_ack = 1'b0, bk_old_mounted = 1'b0, bk_old_rom = 1'b0;
 always @(posedge clk_sys) begin
 	bk_old_load    <= bk_load_cmd;
 	bk_old_save    <= bk_save_cmd;
 	bk_old_ack     <= sd_ack[4];
 	bk_old_mounted <= img_mounted[4];
-	bk_old_rom     <= rom_select;
 	nv_osd_prev    <= osd_status_sync[1];
 	if (nv_reset_cnt != 16'd0) nv_reset_cnt <= nv_reset_cnt - 16'd1;
 
@@ -1417,9 +1418,11 @@ always @(posedge clk_sys) begin
 	if (~bk_old_ack & sd_ack[4]) {bk_sd_rd, bk_sd_wr} <= 2'b00;
 
 	if (!bk_state) begin
+		bk_old_rom <= rom_select;
 		if ((bk_valid_mount && ~bk_old_load & bk_load_cmd) ||
 		    (~bk_old_mounted & img_mounted[4] && img_size >= (rom_select ? 64'd1024 : 64'd512)) ||
 		    (bk_mounted && (rom_select != bk_old_rom) && bk_img_size >= (rom_select ? 64'd1024 : 64'd512))) begin
+			bk_lba      <= rom_select;
 			bk_state    <= 1'b1;
 			bk_loading  <= 1'b1;
 			bk_sd_rd    <= 1'b1;
@@ -1428,6 +1431,7 @@ always @(posedge clk_sys) begin
 		end else if (bk_valid_mount &&
 		             ((~bk_old_save & bk_save_cmd) ||
 		              (nv_dirty && ((nv_idle_cnt == 24'd1) || (osd_status_sync[1] && ~nv_osd_prev))))) begin
+			bk_lba      <= rom_select;
 			bk_state    <= 1'b1;
 			bk_loading  <= 1'b0;
 			bk_sd_wr    <= 1'b1;
@@ -1461,9 +1465,6 @@ always @(*) begin
        sd_rd[6] = woz_sd_525_2_rd;
        sd_wr[6] = woz_sd_525_2_wr;
 end
-
-wire fd_disk_1;
-wire fd_disk_2;
 
 // WOZ bit interfaces for flux-based IWM
 // 3.5" drive 1 WOZ bit interface

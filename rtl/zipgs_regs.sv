@@ -254,9 +254,7 @@ module zipgs_regs (
     endcase
   end
 
-`ifdef VERILATOR
-  // One line per state change — cheap, invaluable for validating the
-  // software unlock path end-to-end in simulation.
+`ifdef DEBUG_VERBOSE
   reg [2:0] dbg_code;
   reg       dbg_unlocked;
   always @(posedge clk) begin

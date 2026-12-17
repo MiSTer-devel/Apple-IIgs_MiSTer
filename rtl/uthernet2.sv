@@ -121,7 +121,6 @@ localparam S_IDLE = 2'd0, S_REQ = 2'd1, S_WAIT = 2'd2;
 reg  [1:0]  st;
 reg  [2:0]  cur;       // 0 wbyte 1 ring 2 wptr 3 fill 4 ack 5 init
 wire        writes_pending = op_wbyte | op_ring | op_wptr | (op_init != 2'd0);
-wire        busy = (st != S_IDLE) | writes_pending | op_fill | op_ack;
 
 // ACK polling while a soft reset is outstanding
 reg  [9:0]  ack_timer;
