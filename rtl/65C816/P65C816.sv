@@ -25,48 +25,48 @@ import P65C816_pkg::*;
 
 module P65C816
   (
-   input         CLK/*verilator public_flat*/,
+   input         CLK/*verilator public_flat_rd*/,
    input         RST_N,
    input         CE,
 
    input         RDY_IN,
    input         NMI_N,
-   input         IRQ_N/*verilator public_flat*/,
+   input         IRQ_N/*verilator public_flat_rd*/,
    input         ABORT_N,
-   input [7:0]   D_IN/*verilator public_flat*/,
-   output [7:0]  D_OUT/*verilator public_flat*/,
-   output [23:0] A_OUT/*verilator public_flat*/,
-   output logic  WE/*verilator public_flat*/,
+   input [7:0]   D_IN/*verilator public_flat_rd*/,
+   output [7:0]  D_OUT/*verilator public_flat_rd*/,
+   output [23:0] A_OUT/*verilator public_flat_rd*/,
+   output logic  WE/*verilator public_flat_rd*/,
    output logic  RDY_OUT,
-   output logic  VPA/*verilator public_flat*/,
-   output logic  VDA/*verilator public_flat*/,
-   output logic  MLB/*verilator public_flat*/,
-   output logic  VPB/*verilator public_flat*/,
+   output logic  VPA/*verilator public_flat_rd*/,
+   output logic  VDA/*verilator public_flat_rd*/,
+   output logic  MLB/*verilator public_flat_rd*/,
+   output logic  VPB/*verilator public_flat_rd*/,
    output logic  I_FLAG, // P[2] (interrupt disable) — accelerator IRQ-delay tap
    input         COLD_RST
    );
 
-  logic [15:0]   A/*verilator public_flat*/ = 16'h0000;
-  logic [15:0]   X/*verilator public_flat*/ = 16'h0000;
-  logic [15:0]   Y/*verilator public_flat*/ = 16'h0000;
-  logic [15:0]   D/*verilator public_flat*/ = 16'h0000;
-  logic [15:0]   SP/*verilator public_flat*/ = 16'h0100;
-  logic [15:0]   T/*verilator public_flat*/ = 16'h0000;
-  logic [7:0]    PBR/*verilator public_flat*/ = 8'h00;
-  logic [7:0]    DBR/*verilator public_flat*/ = 8'h00;
-  logic [8:0]    P/*verilator public_flat*/ = 9'b100110100;
-  logic [15:0]   PC/*verilator public_flat*/;
+  logic [15:0]   A/*verilator public_flat_rd*/ = 16'h0000;
+  logic [15:0]   X/*verilator public_flat_rd*/ = 16'h0000;
+  logic [15:0]   Y/*verilator public_flat_rd*/ = 16'h0000;
+  logic [15:0]   D/*verilator public_flat_rd*/ = 16'h0000;
+  logic [15:0]   SP/*verilator public_flat_rd*/ = 16'h0100;
+  logic [15:0]   T/*verilator public_flat_rd*/ = 16'h0000;
+  logic [7:0]    PBR/*verilator public_flat_rd*/ = 8'h00;
+  logic [7:0]    DBR/*verilator public_flat_rd*/ = 8'h00;
+  logic [8:0]    P/*verilator public_flat_rd*/ = 9'b100110100;
+  logic [15:0]   PC/*verilator public_flat_rd*/;
 
   logic [7:0]    DR;
-  logic          EF/*verilator public_flat*/;
-  logic          XF/*verilator public_flat*/;
-  logic          MF/*verilator public_flat*/;
+  logic          EF/*verilator public_flat_rd*/;
+  logic          XF/*verilator public_flat_rd*/;
+  logic          MF/*verilator public_flat_rd*/;
   logic          oldXF;
   logic [15:0]   SB;
   logic [15:0]   DB;
-  logic          EN/*verilator public_flat*/;
+  logic          EN/*verilator public_flat_rd*/;
   MCode_r          MC;
-  logic [7:0]    IR/*verilator public_flat*/;
+  logic [7:0]    IR/*verilator public_flat_rd*/;
   logic [7:0]    NextIR;
   logic [3:0]    STATE;
   logic [3:0]    NextState;

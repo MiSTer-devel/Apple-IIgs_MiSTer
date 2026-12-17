@@ -83,7 +83,7 @@ module clock_divider (
     // Clock states for debugging/interfacing
     output reg         ph0_state,      // Current PH0 level
     output reg         slow,             // Slow mode indicator
-    output reg         slowMem/*verilator public_flat*/             // Slow mode indicator
+    output reg         slowMem/*verilator public_flat_rd*/             // Slow mode indicator
 );
 
 // Clock divider counters

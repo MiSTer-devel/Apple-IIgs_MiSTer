@@ -499,6 +499,7 @@ void resetSim() {
 bool stop_on_log_mismatch = 1;
 bool debug_6502 = 1;
 bool quiet_mode = false;  // Suppress CPU trace to stdout
+bool debug_watchpoints = false;  // --debug-watch: enable ad-hoc forensic watchpoints
 int trace_after_frame = -1;  // --trace-after: leave quiet mode at this frame
 int cpu_sync;
 long cpu_instruction_count;
@@ -1401,7 +1402,11 @@ int verilate() {
 				tfp->dump(main_time);
 #endif
 
-			// Log 6502 instructions
+			// Log 6502 instructions / traces / breakpoints only when an active consumer exists
+			const bool need_cpu_monitor = !headless || !quiet_mode || debug_6502 ||
+			                              g_csv_trace_enabled || (beam_trace_start >= 0) ||
+			                              debug_watchpoints;
+			if (need_cpu_monitor) {
 			cpu_clock = VERTOPINTERN->emu__DOT__iigs__DOT__cpu__DOT__CLK;
 			bool cpu_reset = top->reset;
 			// Only log on rising edge of CPU clock to avoid duplicates
@@ -1473,7 +1478,7 @@ int verilate() {
                     // PARM BLOCK ACCESS WATCHPOINT: Trace ALL accesses (read/write) to
                     // address range $E160-$E180 during P16 dispatch to see which bank
                     // the dispatcher uses for parm block reads
-                    {
+                    if (debug_watchpoints) {
                         static bool parm_access_armed = false;
                         static int parm_access_count = 0;
                         static int parm_access_cycles = 0;
@@ -1527,6 +1532,7 @@ int verilate() {
                     }
 
                     // Track memory accesses
+                    if (g_csv_trace_enabled || debug_watchpoints) {
                     if (vda && we) {
                         // Stack-window recorder: log every write in bank 00 to
                         // the $0100..$1FFF range while enabled
@@ -1803,6 +1809,7 @@ int verilate() {
                                            csv_bank_read, addr16, din,
                                            actual_phys_bank, actual_is_rom, actual_is_slow, is_io2);
                         }
+                    }
 
 #ifdef DEBUG_MVN
                         // MVN tracing: generic detection independent of hardcoded PC values
@@ -1910,6 +1917,7 @@ int verilate() {
                         }
 #endif
 
+                        if (debug_watchpoints) {
                         // WOZ denibble debug: trap at FF:4C84 (STA $0F30,Y - after denibble lookup)
                         // This shows what value A has after the LDA $FF3C00,X
                         {
@@ -3965,6 +3973,7 @@ int verilate() {
 						last_bank = bank;
 						last_din = din;
 					}
+                        } // end if (debug_watchpoints)
 					
 					// Track CPU state
 					unsigned short pc = VERTOPINTERN->emu__DOT__iigs__DOT__cpu__DOT__PC;
@@ -3979,8 +3988,10 @@ int verilate() {
 					old_vpb = vpb;
 
 					if (vpa && nextstate == 1) {
-						const long break_addr = strtol(pc_breakpoint, NULL, 16);
-						break_pending |= pc_break_enabled && break_addr == ins_pc[0];
+						if (pc_break_enabled) {
+							const long break_addr = strtol(pc_breakpoint, NULL, 16);
+							break_pending |= (break_addr == ins_pc[0]);
+						}
 						break_pending |= run_state == RunState::StepIn;
 						//console.AddLog(fmt::format("LOG? ins_index ={0:x} ins_pc[0]={1:06x} ", ins_index, ins_pc[0]).c_str());
 													// JSR/JSL
@@ -4027,6 +4038,7 @@ int verilate() {
                             }
                         }
 
+                        if (debug_watchpoints) {
                         // Record ifetch ring on start-of-instruction fetch
                         if (vpa && nextstate == 1) {
                             unsigned short pc_now = VERTOPINTERN->emu__DOT__iigs__DOT__cpu__DOT__PC;
@@ -4147,12 +4159,14 @@ int verilate() {
                                 hdd_ring_record(pbr_now, pc_now, bank, addr16, is_write, data);
                             }
                         }
+                        } // end if (debug_watchpoints)
 				}
 
 			}
 
 			// Update cpu_clock_last to properly track clock edge transitions
 			cpu_clock_last = cpu_clock;
+			} // end if (need_cpu_monitor)
 
 			if (CLK_14M.clk) { bus.AfterEval(); blockdevice.AfterEval(); }
 		}
@@ -5009,6 +5023,8 @@ int main(int argc, char** argv, char** env) {
     // Detect headless from env
     const char* env_headless = getenv("HEADLESS");
     if (env_headless && env_headless[0] && env_headless[0] != '0') headless = true;
+    const char* env_dbg_watch = getenv("VSIM_DEBUG_WATCH");
+    if (env_dbg_watch && env_dbg_watch[0] && env_dbg_watch[0] != '0') debug_watchpoints = true;
 
 	// Parse command line arguments
 	for (int i = 1; i < argc; i++) {
@@ -5212,6 +5228,9 @@ int main(int argc, char** argv, char** env) {
 		} else if (strcmp(argv[i], "--quiet") == 0) {
 			quiet_mode = true;
 			printf("Quiet mode enabled - CPU instruction trace suppressed\n");
+		} else if (strcmp(argv[i], "--debug-watch") == 0) {
+			debug_watchpoints = true;
+			printf("Forensic debug watchpoints enabled\n");
 		} else if (strcmp(argv[i], "--speed-after") == 0 && i + 1 < argc) {
 			// <frame>:<code> -- switch host_speed mid-run, modeling the real
 			// MiSTer where the OSD status word lands after the core is running.

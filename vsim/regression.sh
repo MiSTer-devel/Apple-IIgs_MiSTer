@@ -1,9 +1,39 @@
-#!/bin/bash
-# This will run the vsim and snapshot known working hard disks and compare the images
+#!/usr/bin/env bash
+# Run Verilator system integration tests against golden reference PNGs.
+#
+# Usage:
+#   ./regression.sh                     # Run all 11 tests headless in parallel
+#   ./regression.sh --quick             # Skip 2430-frame twgs_cda soak test (runs 10 fast tests)
+#   ./regression.sh totalreplay gsos    # Run specific named test(s)
+#   JOBS=4 ./regression.sh              # Cap parallel worker count (default: nproc)
+#   HEADLESS=0 JOBS=1 ./regression.sh   # Windowed serial execution (requires X11 DISPLAY)
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR" || exit 1
+
+QUICK="${QUICK:-0}"
+HEADLESS="${HEADLESS:-1}"
+DEFAULT_JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+JOBS="${JOBS:-$DEFAULT_JOBS}"
+
+FILTERS=()
+for arg in "$@"; do
+    case "$arg" in
+        --quick|-q) QUICK=1 ;;
+        --windowed) HEADLESS=0; JOBS=1 ;;
+        -j*)        JOBS="${arg#-j}" ;;
+        -h|--help)
+            sed -n '2,10s/^# \{0,1\}//p' "$0"
+            exit 0
+            ;;
+        *)          FILTERS+=("$arg") ;;
+    esac
+done
 
 # Required disk images -- SINGLE SOURCE OF TRUTH. Every disk any test below
-# mounts must be listed here (keep in sync when adding a test). The existence
-# check and the error message both derive from this list, so they can't drift.
+# mounts must be listed here (keep in sync when adding a test).
 REQUIRED_DISKS=(
     totalreplay.hdv
     Pitch-Dark-20210331.hdv
@@ -32,184 +62,214 @@ if [ $MISSING_DISKS -eq 1 ]; then
     exit 1
 fi
 
-# Check for Vemu binary
 if [ ! -f "./obj_dir/Vemu" ]; then
     echo "ERROR: Vemu binary not found. Run 'make' first."
     exit 1
 fi
 
-# Run regression tests
+VEMU_BIN="$SCRIPT_DIR/obj_dir/Vemu"
+REF_DIR="$SCRIPT_DIR/regression_images"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/vsim_reg_XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT INT TERM
+
+matches_filter() {
+    local id="$1"
+    if [ ${#FILTERS[@]} -eq 0 ]; then
+        return 0
+    fi
+    for f in "${FILTERS[@]}"; do
+        if [[ "$id" == *"$f"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Run one test case in an isolated scratch directory so parallel workers never
+# collide on screenshot_frame_NNNN.png or scratch disk copies.
+#   $1 = short id
+#   $2 = human label
+#   $3 = log filename
+#   $4 = scratch disk to copy into worker dir as tmp_rw.hdv ("" if read-only/direct)
+#   $5 = space-separated gen:ref screenshot pairs
+#   $6.. = Vemu arguments
+run_case() {
+    local id="$1" label="$2" logfile="$3" copy_src="$4" pairs="$5"
+    shift 5
+    local work="$TMP_ROOT/$id"
+    local status_file="$TMP_ROOT/${id}.status"
+    mkdir -p "$work"
+
+    for entry in "$SCRIPT_DIR"/*; do
+        local base
+        base="$(basename "$entry")"
+        case "$base" in
+            screenshot_frame_*.png|failed_*.png|*.txt) continue ;;
+        esac
+        ln -s "$entry" "$work/$base"
+    done
+
+    local cmd=("$VEMU_BIN")
+    if [ "$HEADLESS" != "0" ]; then
+        cmd+=(--headless --quiet --no-cpu-log)
+    fi
+    if [ -n "$copy_src" ]; then
+        cp "$SCRIPT_DIR/$copy_src" "$work/tmp_rw.hdv"
+        cmd+=(--disk "$work/tmp_rw.hdv")
+    fi
+    cmd+=("$@")
+
+    local t0 t1 elapsed
+    t0=$(date +%s)
+    ( cd "$work" && exec "${cmd[@]}" ) > "$work/$logfile" 2>&1
+    local rc=$?
+    t1=$(date +%s)
+    elapsed=$((t1 - t0))
+
+    cp "$work/$logfile" "$SCRIPT_DIR/$logfile" 2>/dev/null || true
+
+    if [ $rc -ne 0 ]; then
+        echo "FAIL|$label (${elapsed}s) - Vemu exited with status $rc (see $logfile)" > "$status_file"
+        echo "  FAIL: $label (${elapsed}s) - Vemu exit $rc"
+        return 1
+    fi
+
+    local pair gen ref
+    for pair in $pairs; do
+        gen="${pair%%:*}"
+        ref="${pair#*:}"
+        if [ ! -f "$REF_DIR/$ref" ]; then
+            echo "SKIP|$label - missing reference image $ref" > "$status_file"
+            echo "  SKIP: $label - missing reference image $ref"
+            return 0
+        fi
+        if [ ! -f "$work/$gen" ] || ! diff -q "$work/$gen" "$REF_DIR/$ref" > /dev/null 2>&1; then
+            [ -f "$work/$gen" ] && cp "$work/$gen" "$SCRIPT_DIR/failed_${ref}"
+            echo "FAIL|$label (${elapsed}s) - $ref differs (saved failed_${ref})" > "$status_file"
+            echo "  FAIL: $label (${elapsed}s) - screenshot differs ($ref)"
+            return 1
+        fi
+    done
+
+    echo "PASS|$label (${elapsed}s)" > "$status_file"
+    echo "  PASS: $label (${elapsed}s)"
+    return 0
+}
+
+ACTIVE_PIDS=()
+TEST_IDS=()
+
+ wait_slot() {
+    while [ "${#ACTIVE_PIDS[@]}" -ge "$JOBS" ]; do
+        local next_pids=()
+        for pid in "${ACTIVE_PIDS[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                next_pids+=("$pid")
+            else
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+        ACTIVE_PIDS=("${next_pids[@]}")
+        [ "${#ACTIVE_PIDS[@]}" -ge "$JOBS" ] && sleep 0.2
+    done
+}
+
+enqueue_case() {
+    local id="$1"
+    if ! matches_filter "$id"; then
+        return 0
+    fi
+    TEST_IDS+=("$id")
+    if [ "$JOBS" -le 1 ]; then
+        run_case "$@"
+    else
+        wait_slot
+        run_case "$@" &
+        ACTIVE_PIDS+=("$!")
+    fi
+}
+
+START_TS=$(date +%s)
+echo "Running Apple IIgs regression suite (headless=$HEADLESS, jobs=$JOBS, quick=$QUICK)..."
+
+# Schedule longest tests first (LPT order) to minimize parallel wall-clock time.
+if [ "$QUICK" = "0" ] || [ ${#FILTERS[@]} -gt 0 ]; then
+    enqueue_case "twgs_cda" "TransWarp GS CDA" "twgs_cda.txt" "gsos.hdv" \
+        "screenshot_frame_2430.png:twgs_cda_screenshot_frame_2430.png" \
+        --fixed-time --twgs --send-keys '2400:\b\m\e\M\c' --stop-at-frame 2430 --screenshot 2430
+fi
+
+enqueue_case "woz35" "WOZ 3.5\" Arkanoid IIgs" "woz35_arkanoid.txt" "" \
+    "screenshot_frame_0525.png:woz35_screenshot_frame_0525.png" \
+    --woz "$SCRIPT_DIR/Arkanoid IIgs.woz" --fixed-time --stop-at-frame 525 --screenshot 525
+
+enqueue_case "arkanoid" "Arkanoid" "arkanoid.txt" "" \
+    "screenshot_frame_0485.png:arkanoid_screenshot_frame_0485.png" \
+    --disk "$SCRIPT_DIR/arkanoid.hdv" --stop-at-frame 485 --screenshot 485
+
+enqueue_case "a2desktop_mouse" "A2Desktop mouse (cursor moves on ADB inject)" "a2desktop_mouse.txt" "" \
+    "screenshot_frame_0480.png:a2desktop_mouse_screenshot_frame_0480.png" \
+    --disk "$SCRIPT_DIR/A2DeskTop-1.2-alpha42-en_800k.hdv" --fixed-time \
+    --send-mouse 455:70,50 --send-mouse 460:70,50 --send-mouse 465:70,50 --send-mouse 470:70,50 \
+    --stop-at-frame 480 --screenshot 480
+
+enqueue_case "a2desktop" "A2Desktop (DHR desktop)" "a2desktop.txt" "" \
+    "screenshot_frame_0450.png:a2desktop_screenshot_frame_0450.png" \
+    --disk "$SCRIPT_DIR/A2DeskTop-1.2-alpha42-en_800k.hdv" --fixed-time --stop-at-frame 450 --screenshot 450
+
+enqueue_case "gsos" "GS/OS" "gsos.txt" "" \
+    "screenshot_frame_0320.png:gsos_screenshot_frame_0320.png" \
+    --disk "$SCRIPT_DIR/gsos.hdv" --fixed-time --stop-at-frame 320 --screenshot 320
+
+enqueue_case "totalreplay" "Total Replay (menu + PoP DHR preview)" "totalreplay.txt" "" \
+    "screenshot_frame_0130.png:totalreplay_screenshot_frame_0130.png screenshot_frame_0300.png:totalreplay_screenshot_frame_0300.png" \
+    --disk "$SCRIPT_DIR/totalreplay.hdv" --send-keys 130:P --send-keys 150:R --stop-at-frame 300 --screenshot 130,300
+
+enqueue_case "basic_boot" "BASIC boot" "basic_boot.txt" "" \
+    "screenshot_frame_0295.png:basic_boot_screenshot_frame_0295.png" \
+    --reset-at-frame 240 --stop-at-frame 295 --screenshot 295
+
+enqueue_case "pitchdark" "Pitch Dark" "pitchdark.txt" "" \
+    "screenshot_frame_0159.png:pitchdark_screenshot_frame_0159.png" \
+    --disk "$SCRIPT_DIR/Pitch-Dark-20210331.hdv" --stop-at-frame 159 --screenshot 159
+
+enqueue_case "totalreplay2" "Total Replay II" "totalreplay2.txt" "" \
+    "screenshot_frame_0156.png:totalreplay2_screenshot_frame_0156.png" \
+    --disk "$SCRIPT_DIR/Total Replay II v1.0-alpha.4.hdv" --stop-at-frame 156 --screenshot 156
+
+enqueue_case "mmutest" "MMU test" "mmutest.txt" "" \
+    "screenshot_frame_0130.png:mmutest_screenshot_frame_0130.png" \
+    --disk "$SCRIPT_DIR/../customtests/mmu_test.2mg" --stop-at-frame 130 --screenshot 130
+
+for pid in "${ACTIVE_PIDS[@]}"; do
+    wait "$pid" 2>/dev/null || true
+done
+
+END_TS=$(date +%s)
+WALL=$((END_TS - START_TS))
+
 FAILED=0
-
-echo "Running Total Replay test..."
-# Frame 130: game browser menu (boot guard). Keys P,R type-ahead to Prince of
-# Persia; frame 300: its color double-hires title preview.
-./obj_dir/Vemu --disk totalreplay.hdv --send-keys 130:P --send-keys 150:R --stop-at-frame 300 --screenshot 130,300 &> totalreplay.txt
-if [ -f "regression_images/totalreplay_screenshot_frame_0130.png" ] && [ -f "regression_images/totalreplay_screenshot_frame_0300.png" ]; then
-    if diff screenshot_frame_0130.png regression_images/totalreplay_screenshot_frame_0130.png > /dev/null 2>&1 && \
-       diff screenshot_frame_0300.png regression_images/totalreplay_screenshot_frame_0300.png > /dev/null 2>&1; then
-        echo "  PASS: Total Replay (menu + PoP DHR preview)"
-    else
-        echo "  FAIL: Total Replay - screenshot differs"
-        FAILED=1
+PASSED=0
+for id in "${TEST_IDS[@]}"; do
+    sf="$TMP_ROOT/${id}.status"
+    if [ ! -f "$sf" ]; then
+        FAILED=$((FAILED + 1))
+        continue
     fi
-else
-    echo "  SKIP: Total Replay - missing reference image"
-fi
-
-echo "Running A2Desktop mouse test..."
-# Mouse regression guard: inject mouse movement on the A2Desktop desktop (which
-# reads the ADB mouse via the direct $C024 register path) and confirm the
-# cursor actually moves. Guards the ADB mouse-delivery path against regressions.
-# (Note: GEOS uses a different ADB autopoll path that is not yet supported.)
-./obj_dir/Vemu --disk A2DeskTop-1.2-alpha42-en_800k.hdv --fixed-time --send-mouse 455:70,50 --send-mouse 460:70,50 --send-mouse 465:70,50 --send-mouse 470:70,50 --stop-at-frame 480 --screenshot 480 &> a2desktop_mouse.txt
-if [ -f "regression_images/a2desktop_mouse_screenshot_frame_0480.png" ]; then
-    if diff screenshot_frame_0480.png regression_images/a2desktop_mouse_screenshot_frame_0480.png > /dev/null 2>&1; then
-        echo "  PASS: A2Desktop mouse (cursor moves on ADB inject)"
+    line="$(cat "$sf")"
+    kind="${line%%|*}"
+    if [ "$kind" = "FAIL" ]; then
+        FAILED=$((FAILED + 1))
     else
-        echo "  FAIL: A2Desktop mouse - screenshot differs"
-        FAILED=1
+        PASSED=$((PASSED + 1))
     fi
-else
-    echo "  SKIP: A2Desktop mouse - missing reference image"
-fi
-
-echo "Running A2Desktop test..."
-# DHR (double hi-res) rendering guard, mono/UI flavor -- companion to the
-# Total Replay PoP color-DHR guard: these two must BOTH pass whenever the
-# DHR pipeline changes (the A2Desktop raw-render fix silently traded away
-# PoP's color because only a menu frame was guarded at the time).
-./obj_dir/Vemu --disk A2DeskTop-1.2-alpha42-en_800k.hdv --fixed-time --stop-at-frame 450 --screenshot 450 &> a2desktop.txt
-if [ -f "regression_images/a2desktop_screenshot_frame_0450.png" ]; then
-    if diff screenshot_frame_0450.png regression_images/a2desktop_screenshot_frame_0450.png > /dev/null 2>&1; then
-        echo "  PASS: A2Desktop (DHR desktop)"
-    else
-        echo "  FAIL: A2Desktop - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: A2Desktop - missing reference image"
-fi
-
-echo "Running Pitch Dark test..."
-./obj_dir/Vemu --disk Pitch-Dark-20210331.hdv --stop-at-frame 159 --screenshot 159 &> pitchdark.txt
-if [ -f "regression_images/pitchdark_screenshot_frame_0159.png" ]; then
-    if diff screenshot_frame_0159.png regression_images/pitchdark_screenshot_frame_0159.png > /dev/null 2>&1; then
-        echo "  PASS: Pitch Dark"
-    else
-        echo "  FAIL: Pitch Dark - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: Pitch Dark - missing reference image"
-fi
-
-echo "Running GS/OS test..."
-# --fixed-time: GS/OS boot progress depends on the RTC; without it the progress
-# bar at frame 320 jitters by one tick run-to-run and the pixel diff is flaky.
-./obj_dir/Vemu --disk gsos.hdv --fixed-time --stop-at-frame 320 --screenshot 320 &> gsos.txt
-if [ -f "regression_images/gsos_screenshot_frame_0320.png" ]; then
-    if diff screenshot_frame_0320.png regression_images/gsos_screenshot_frame_0320.png > /dev/null 2>&1; then
-        echo "  PASS: GS/OS"
-    else
-        echo "  FAIL: GS/OS - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: GS/OS - missing reference image"
-fi
-
-# TransWarp GS: boot GS/OS with the TWGS card (--twgs), wait for the Finder,
-# open the CDA menu with Ctrl-OA-Esc and check that the card's ROM installed
-# its "TransWarp GS" CDA (and GameHacker). Runs on a throwaway copy of
-# gsos.hdv so the original is never written. ~2400 frames: the card's startup
-# animation plus a slower Finder load.
-echo "Running TransWarp GS CDA test..."
-cp gsos.hdv twgs_tmp.hdv
-./obj_dir/Vemu --headless --no-cpu-log --disk twgs_tmp.hdv --fixed-time --twgs \
-    --send-keys '2400:\b\m\e\M\c' --stop-at-frame 2430 --screenshot 2430 2>&1 | tail -200 > twgs_cda.txt
-rm -f twgs_tmp.hdv
-if [ -f "regression_images/twgs_cda_screenshot_frame_2430.png" ]; then
-    if diff screenshot_frame_2430.png regression_images/twgs_cda_screenshot_frame_2430.png > /dev/null 2>&1; then
-        echo "  PASS: TransWarp GS CDA"
-    else
-        echo "  FAIL: TransWarp GS CDA - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: TransWarp GS CDA - missing reference image"
-fi
-
-echo "Running Arkanoid test..."
-./obj_dir/Vemu --disk arkanoid.hdv --stop-at-frame 485 --screenshot 485 &> arkanoid.txt
-if [ -f "regression_images/arkanoid_screenshot_frame_0485.png" ]; then
-    if diff screenshot_frame_0485.png regression_images/arkanoid_screenshot_frame_0485.png > /dev/null 2>&1; then
-        echo "  PASS: Arkanoid"
-    else
-        echo "  FAIL: Arkanoid - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: Arkanoid - missing reference image"
-fi
-
-echo "Running Total Replay II test..."
-./obj_dir/Vemu --disk "Total Replay II v1.0-alpha.4.hdv" --stop-at-frame 156 --screenshot 156 &> totalreplay2.txt
-if [ -f "regression_images/totalreplay2_screenshot_frame_0156.png" ]; then
-    if diff screenshot_frame_0156.png regression_images/totalreplay2_screenshot_frame_0156.png > /dev/null 2>&1; then
-        echo "  PASS: Total Replay II"
-    else
-        echo "  FAIL: Total Replay II - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: Total Replay II - missing reference image"
-fi
-
-echo "Running BASIC boot (reset) test..."
-./obj_dir/Vemu --reset-at-frame 240 --stop-at-frame 295 --screenshot 295 &> basic_boot.txt
-if [ -f "regression_images/basic_boot_screenshot_frame_0295.png" ]; then
-    if diff screenshot_frame_0295.png regression_images/basic_boot_screenshot_frame_0295.png > /dev/null 2>&1; then
-        echo "  PASS: BASIC boot"
-    else
-        echo "  FAIL: BASIC boot - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: BASIC boot - missing reference image"
-fi
-
-echo "Running MMU test..."
-./obj_dir/Vemu --disk ../customtests/mmu_test.2mg --stop-at-frame 130 --screenshot 130 &> mmutest.txt
-if [ -f "regression_images/mmutest_screenshot_frame_0130.png" ]; then
-    if diff screenshot_frame_0130.png regression_images/mmutest_screenshot_frame_0130.png > /dev/null 2>&1; then
-        echo "  PASS: MMU test"
-    else
-        echo "  FAIL: MMU test - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: MMU test - missing reference image"
-fi
-
-echo "Running WOZ 3.5\" Arkanoid IIgs test..."
-./obj_dir/Vemu --woz "Arkanoid IIgs.woz" --fixed-time --stop-at-frame 525 --screenshot 525 &> woz35_arkanoid.txt
-if [ -f "regression_images/woz35_screenshot_frame_0525.png" ]; then
-    if diff screenshot_frame_0525.png regression_images/woz35_screenshot_frame_0525.png > /dev/null 2>&1; then
-        echo "  PASS: WOZ 3.5\" Arkanoid IIgs"
-    else
-        echo "  FAIL: WOZ 3.5\" Arkanoid IIgs - screenshot differs"
-        FAILED=1
-    fi
-else
-    echo "  SKIP: WOZ 3.5\" Arkanoid IIgs - missing reference image"
-fi
+done
 
 echo ""
 if [ $FAILED -eq 0 ]; then
-    echo "All regression tests passed!"
+    echo "All $PASSED regression tests passed in ${WALL}s!"
     exit 0
 else
-    echo "Some regression tests failed."
+    echo "Some regression tests failed ($FAILED failed, $PASSED passed in ${WALL}s)."
     exit 1
 fi
