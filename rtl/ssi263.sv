@@ -1,89 +1,27 @@
 // =============================================================================
 // Silicon Systems SSI-263P / SSI-263AP Phoneme Speech Synthesizer
 //
-// Zero-M10K FPGA implementation for Apple IIgs MiSTer (Cyclone V):
+// Single-clock (CLK_14M) FPGA implementation for Apple IIgs MiSTer (Cyclone V):
 // - Host register interface (R0..R4, R4..R7 mirroring), CTL standby/wake
 //   transitions, 16-phase response & duration counters, DR=00 interrupt-disable
-//   mode retention, D7 status bit vs A/!R request pin, and warm-reset survival.
-// - 512-byte calibrated SSI-263A/AP phoneme parameter ROM in pure LUT logic.
+//   mode retention, D7 status bit vs A/!R request pin, SSI-263AP !PD/!RST
+//   warm-reset power-down vs SSI-263P warm-reset survival, and optional Votrax
+//   SC-01A phoneme translation + one-shot VIA1.CB1 A/!R handshaking.
+// - Shared True Dual-Port 512-byte calibrated SSI-263A/AP phoneme parameter
+//   ROM (ssi263_rom: 1 M10K shared across dual speech sockets).
 // - 8-slot Control DDA + pitch/inflection glide + 18-stage CD4006 noise LFSR
-//   and glottal pulse Source + MLAB-backed sequential SC-02 switched-capacitor
-//   5-formant vocal-tract synthesizer with 28-entry exact reciprocal LUT.
-// - Quartus Prime 17.0.2 SystemVerilog-2005 compliant (0 M10K blocks).
+//   and glottal pulse Source + 4x 8x24-bit M10K sequential SC-02 switched-
+//   capacitor 5-formant vocal-tract synthesizer with 28-entry reciprocal LUT.
+// - Quartus Prime 17.0.2 SystemVerilog-2005 compliant.
 // =============================================================================
 
-module ssi263 #(
-    parameter signed [7:0] OUTPUT_GAIN = 8'sd3
-) (
-    input  wire               clk,
-    input  wire               reset,       // System warm /RESET
-    input  wire               cold_reset,  // Power-on / cold reset
-    input  wire               ph0_en,      // 1.022727 MHz PHI0 enable
-    input  wire               bus_ce,      // CPU bus commit enable
-    input  wire               wr_sel,      // Write chip select ($Cn40+, addr[6]=1)
-    input  wire        [2:0]  reg_addr,    // Register select addr[2:0]
-    input  wire        [7:0]  din,         // CPU write data
-    output reg                d7,          // Status bit 7 (!A/!R, unmasked by DR=00)
-    output wire               ar_n,        // Physical A/!R pin (active-low IRQ request)
-    output wire signed [15:0] audio_out    // Centered mono 16-bit signed PCM
+module ssi263_rom (
+    input  wire       clk,
+    input  wire [8:0] addr_a,
+    output reg  [7:0] data_a,
+    input  wire [8:0] addr_b,
+    output reg  [7:0] data_b
 );
-
-    // -------------------------------------------------------------------------
-    // 3-valued cold latch encoding: 2'b00 = ZERO, 2'b01 = ONE, 2'b10 = UNKNOWN
-    // -------------------------------------------------------------------------
-    localparam [1:0] L_ZERO = 2'b00;
-    localparam [1:0] L_ONE  = 2'b01;
-    localparam [1:0] L_UNK  = 2'b10;
-
-    function [1:0] l_and(input [1:0] a, input [1:0] b);
-        begin
-            if (a == L_ZERO || b == L_ZERO)
-                l_and = L_ZERO;
-            else if (a == L_UNK || b == L_UNK)
-                l_and = L_UNK;
-            else
-                l_and = L_ONE;
-        end
-    endfunction
-
-    function [1:0] l_or(input [1:0] a, input [1:0] b);
-        begin
-            if (a == L_ONE || b == L_ONE)
-                l_or = L_ONE;
-            else if (a == L_UNK || b == L_UNK)
-                l_or = L_UNK;
-            else
-                l_or = L_ZERO;
-        end
-    endfunction
-
-    function [1:0] l_not(input [1:0] a);
-        begin
-            if (a == L_ZERO)
-                l_not = L_ONE;
-            else if (a == L_ONE)
-                l_not = L_ZERO;
-            else
-                l_not = L_UNK;
-        end
-    endfunction
-
-    function [1:0] l_load(input [1:0] old_v, input [1:0] en_v, input val_bit);
-        reg [1:0] new_v;
-        begin
-            new_v = val_bit ? L_ONE : L_ZERO;
-            if (en_v == L_ONE)
-                l_load = new_v;
-            else if (en_v == L_ZERO || old_v == new_v)
-                l_load = old_v;
-            else
-                l_load = L_UNK;
-        end
-    endfunction
-
-    // -------------------------------------------------------------------------
-    // 512-Byte (64 x 8) SSI-263A/AP Calibrated Phoneme Parameter ROM (1 M10K)
-    // -------------------------------------------------------------------------
     function [7:0] phoneme_rom(input [8:0] a);
         begin
             case (a)
@@ -412,6 +350,167 @@ module ssi263 #(
         end
     endfunction
 
+    (* ramstyle = "M10K" *) reg [7:0] phoneme_mem [0:511];
+    integer rom_init_i;
+    initial begin
+        for (rom_init_i = 0; rom_init_i < 512; rom_init_i = rom_init_i + 1)
+            phoneme_mem[rom_init_i] = phoneme_rom(rom_init_i[8:0]);
+    end
+
+    always @(posedge clk) begin
+        data_a <= phoneme_mem[addr_a];
+        data_b <= phoneme_mem[addr_b];
+    end
+
+endmodule
+
+module ssi263 #(
+    parameter signed [7:0] OUTPUT_GAIN = 8'sd3,
+    parameter [0:0]        SSI263_AP   = 1'b1,
+    parameter [0:0]        ENABLE_SC01 = 1'b0
+) (
+    input  wire               clk,
+    input  wire               reset,       // System warm /RESET
+    input  wire               cold_reset,  // Power-on / cold reset
+    input  wire               ph0_en,      // 1.022727 MHz PHI0 enable
+    input  wire               bus_ce,      // CPU bus commit enable
+    input  wire               wr_sel,      // Write chip select ($Cn40/$Cn20)
+    input  wire        [2:0]  reg_addr,    // Register select addr[2:0]
+    input  wire        [7:0]  din,         // CPU write data
+    input  wire               sc01_wr_sel, // Votrax SC-01A VIA1 ORB (PCR=$B0) strobe
+    input  wire        [7:0]  sc01_din,    // DDRB-pulled-up VIA1 Port B byte
+    output wire        [8:0]  rom_addr,    // Synchronous phoneme ROM address
+    input  wire        [7:0]  rom_data,    // Synchronous phoneme ROM readback
+    output reg                d7,          // Status bit 7 (!A/!R, unmasked by DR=00)
+    output wire               ar_n,        // Physical A/!R pin (active-low IRQ request)
+    output reg                sc01_ar,     // Votrax SC-01A A/!R pin (idle 1, 0->1 on done)
+    output reg                native_used, // Sticky flag: audible native SSI speech played
+    output wire signed [15:0] audio_out    // Mono 16-bit signed PCM
+);
+
+    // -------------------------------------------------------------------------
+    // 3-valued cold latch encoding: 2'b00 = ZERO, 2'b01 = ONE, 2'b10 = UNKNOWN
+    // -------------------------------------------------------------------------
+    localparam [1:0] L_ZERO = 2'b00;
+    localparam [1:0] L_ONE  = 2'b01;
+    localparam [1:0] L_UNK  = 2'b10;
+
+    function [1:0] l_and(input [1:0] a, input [1:0] b);
+        begin
+            if (a == L_ZERO || b == L_ZERO)
+                l_and = L_ZERO;
+            else if (a == L_UNK || b == L_UNK)
+                l_and = L_UNK;
+            else
+                l_and = L_ONE;
+        end
+    endfunction
+
+    function [1:0] l_or(input [1:0] a, input [1:0] b);
+        begin
+            if (a == L_ONE || b == L_ONE)
+                l_or = L_ONE;
+            else if (a == L_UNK || b == L_UNK)
+                l_or = L_UNK;
+            else
+                l_or = L_ZERO;
+        end
+    endfunction
+
+    function [1:0] l_not(input [1:0] a);
+        begin
+            if (a == L_ZERO)
+                l_not = L_ONE;
+            else if (a == L_ONE)
+                l_not = L_ZERO;
+            else
+                l_not = L_UNK;
+        end
+    endfunction
+
+    function [1:0] l_load(input [1:0] old_v, input [1:0] en_v, input val_bit);
+        reg [1:0] new_v;
+        begin
+            new_v = val_bit ? L_ONE : L_ZERO;
+            if (en_v == L_ONE)
+                l_load = new_v;
+            else if (en_v == L_ZERO || old_v == new_v)
+                l_load = old_v;
+            else
+                l_load = L_UNK;
+        end
+    endfunction
+
+    function [5:0] votrax_to_ssi263(input [5:0] p);
+        begin
+            case (p)
+                6'h00: votrax_to_ssi263 = 6'h02;
+                6'h01: votrax_to_ssi263 = 6'h0A;
+                6'h02: votrax_to_ssi263 = 6'h0B;
+                6'h03: votrax_to_ssi263 = 6'h00;
+                6'h04: votrax_to_ssi263 = 6'h28;
+                6'h05: votrax_to_ssi263 = 6'h08;
+                6'h06: votrax_to_ssi263 = 6'h08;
+                6'h07: votrax_to_ssi263 = 6'h2F;
+                6'h08: votrax_to_ssi263 = 6'h0E;
+                6'h09: votrax_to_ssi263 = 6'h07;
+                6'h0A: votrax_to_ssi263 = 6'h07;
+                6'h0B: votrax_to_ssi263 = 6'h07;
+                6'h0C: votrax_to_ssi263 = 6'h37;
+                6'h0D: votrax_to_ssi263 = 6'h38;
+                6'h0E: votrax_to_ssi263 = 6'h24;
+                6'h0F: votrax_to_ssi263 = 6'h33;
+                6'h10: votrax_to_ssi263 = 6'h32;
+                6'h11: votrax_to_ssi263 = 6'h32;
+                6'h12: votrax_to_ssi263 = 6'h2F;
+                6'h13: votrax_to_ssi263 = 6'h10;
+                6'h14: votrax_to_ssi263 = 6'h39;
+                6'h15: votrax_to_ssi263 = 6'h0F;
+                6'h16: votrax_to_ssi263 = 6'h13;
+                6'h17: votrax_to_ssi263 = 6'h13;
+                6'h18: votrax_to_ssi263 = 6'h20;
+                6'h19: votrax_to_ssi263 = 6'h29;
+                6'h1A: votrax_to_ssi263 = 6'h25;
+                6'h1B: votrax_to_ssi263 = 6'h2C;
+                6'h1C: votrax_to_ssi263 = 6'h26;
+                6'h1D: votrax_to_ssi263 = 6'h34;
+                6'h1E: votrax_to_ssi263 = 6'h25;
+                6'h1F: votrax_to_ssi263 = 6'h30;
+                6'h20: votrax_to_ssi263 = 6'h08;
+                6'h21: votrax_to_ssi263 = 6'h09;
+                6'h22: votrax_to_ssi263 = 6'h03;
+                6'h23: votrax_to_ssi263 = 6'h1B;
+                6'h24: votrax_to_ssi263 = 6'h0E;
+                6'h25: votrax_to_ssi263 = 6'h27;
+                6'h26: votrax_to_ssi263 = 6'h11;
+                6'h27: votrax_to_ssi263 = 6'h07;
+                6'h28: votrax_to_ssi263 = 6'h16;
+                6'h29: votrax_to_ssi263 = 6'h05;
+                6'h2A: votrax_to_ssi263 = 6'h28;
+                6'h2B: votrax_to_ssi263 = 6'h1D;
+                6'h2C: votrax_to_ssi263 = 6'h01;
+                6'h2D: votrax_to_ssi263 = 6'h23;
+                6'h2E: votrax_to_ssi263 = 6'h0C;
+                6'h2F: votrax_to_ssi263 = 6'h0D;
+                6'h30: votrax_to_ssi263 = 6'h10;
+                6'h31: votrax_to_ssi263 = 6'h1A;
+                6'h32: votrax_to_ssi263 = 6'h19;
+                6'h33: votrax_to_ssi263 = 6'h18;
+                6'h34: votrax_to_ssi263 = 6'h11;
+                6'h35: votrax_to_ssi263 = 6'h11;
+                6'h36: votrax_to_ssi263 = 6'h14;
+                6'h37: votrax_to_ssi263 = 6'h14;
+                6'h38: votrax_to_ssi263 = 6'h35;
+                6'h39: votrax_to_ssi263 = 6'h36;
+                6'h3A: votrax_to_ssi263 = 6'h1C;
+                6'h3B: votrax_to_ssi263 = 6'h0A;
+                6'h3C: votrax_to_ssi263 = 6'h01;
+                6'h3D: votrax_to_ssi263 = 6'h10;
+                default: votrax_to_ssi263 = 6'h00;
+            endcase
+        end
+    endfunction
+
     // -------------------------------------------------------------------------
     // Host Registers & Response/Duration Interrupt Timing State
     // -------------------------------------------------------------------------
@@ -429,6 +528,7 @@ module ssi263 #(
     reg [14:0] resp_rem;
     reg [14:0] dur_rem;
     reg        prev_warm_reset;
+    reg        sc01_active;
 
     assign ar_n = ~((!r3[7]) && enable_ints && d7);
 
@@ -559,25 +659,17 @@ module ssi263 #(
 
     wire src_amp_zero = (src_amplitude[3:1] == 3'b000);
     wire bus_wr       = bus_ce && wr_sel;
+    wire sc01_wr      = ENABLE_SC01 && bus_ce && sc01_wr_sel && !wr_sel;
+    wire [5:0] sc01_mapped_phon = votrax_to_ssi263(sc01_din[5:0]);
 
     // Next-state combinational wires for Control::Tick
     wire [3:0] next_scan_phase = ctrl_scan_phase + 4'd1;
     wire [2:0] next_selector   = (next_scan_phase == 4'd0) ? (ctrl_selector + 3'd1) : ctrl_selector;
     wire       promote_windows = (next_scan_phase == 4'd0) && (ctrl_selector == 3'd3);
 
-    (* ramstyle = "M10K" *) reg [7:0] phoneme_mem [0:511];
-    integer rom_init_i;
-    initial begin
-        for (rom_init_i = 0; rom_init_i < 512; rom_init_i = rom_init_i + 1)
-            phoneme_mem[rom_init_i] = phoneme_rom(rom_init_i[8:0]);
-    end
-
-    reg [7:0] rom_byte_cur;
-    always @(posedge clk) begin
-        rom_byte_cur <= phoneme_mem[{r0[5:0], next_selector}];
-    end
-    wire [3:0] rom_nib_hi   = rom_byte_cur[7:4];
-    wire [3:0] rom_flags    = rom_byte_cur[3:0];
+    assign rom_addr = {r0[5:0], next_selector};
+    wire [3:0] rom_nib_hi   = rom_data[7:4];
+    wire [3:0] rom_flags    = rom_data[3:0];
 
     wire [11:0] active_inflection = (ctrl_function == 2'd3) ? {r2[3], glide, r2[2:0]}
                                                             : {r2[3], r1,    r2[2:0]};
@@ -718,6 +810,9 @@ module ssi263 #(
             resp_rem          <= 15'd4096;
             dur_rem           <= 15'd4096;
             prev_warm_reset   <= 1'b0;
+            sc01_active       <= 1'b0;
+            sc01_ar           <= 1'b1;
+            native_used       <= 1'b0;
 
             for (ri = 0; ri < 7; ri = ri + 1) begin
                 ramp_val[ri]    <= 4'd0;
@@ -801,12 +896,28 @@ module ssi263 #(
             ev_filter_amp     <= 4'd0;
             ev_voice_drive    <= 24'sd0;
             ev_fric_drive     <= 24'sd0;
+        end else if (SSI263_AP && reset) begin
+            // SSI-263AP !PD/!RST wired to Apple /RESET: powers down speech
+            // (CTL=1) and releases D7, A/!R, and SC-01 A/!R while preserving
+            // DURPHON (r0), INFLECT (r1), RATEINF (r2), FILFREQ (r4), and
+            // pitch-glide state so software can resume by lowering CTL.
+            r3[7]           <= 1'b1;
+            d7              <= 1'b0;
+            enable_ints     <= 1'b0;
+            resp_active     <= 1'b0;
+            ctrl_active     <= 1'b0;
+            src_pd          <= 1'b1;
+            ev_voice_drive  <= 24'sd0;
+            ev_fric_drive   <= 24'sd0;
+            sc01_active     <= 1'b0;
+            sc01_ar         <= 1'b1;
+            prev_warm_reset <= 1'b1;
         end else begin
-            // SSI-263P warm-reset survival: system /RESET is not wired to !PD/!RST;
+            // SSI-263P warm-reset survival (only active when SSI263_AP == 0):
             // active phoneme continues playing uninterrupted, and if CTL==0,
             // device mode & interrupt enable relatch from R0[7:6].
             prev_warm_reset <= reset;
-            if (reset && !prev_warm_reset && !r3[7]) begin
+            if (!SSI263_AP && reset && !prev_warm_reset && !r3[7]) begin
                 if (r0[7:6] != 2'b00) begin
                     func_mode     <= r0[7:6];
                     ctrl_function <= r0[7:6];
@@ -836,9 +947,11 @@ module ssi263 #(
                 reg [1:0]  route_en_l;
 
                 src_go <= 1'b1;
+                if (!sc01_active && !r3[7] && (r3[3:0] != 4'd0) && (r0[5:0] != 6'h00))
+                    native_used <= 1'b1;
 
                 // 1. Response & Duration IRQ timing
-                eff_rate_reload = (bus_wr && reg_addr == 3'd2) ? din[7:4] : r2[7:4];
+                eff_rate_reload = sc01_wr ? 4'hA : ((bus_wr && reg_addr == 3'd2) ? din[7:4] : r2[7:4]);
                 resp_wrapped    = 1'b0;
                 dur_wrapped     = 1'b0;
 
@@ -862,8 +975,17 @@ module ssi263 #(
                     end
 
                     if ((resp_wrapped || dur_wrapped) && !r3[7]) begin
-                        if (!(bus_wr && ((reg_addr <= 3'd2) || (reg_addr == 3'd3 && din[7]))))
+                        if (ENABLE_SC01 && sc01_active) begin
+                            if (dur_wrapped && !sc01_wr && !bus_wr) begin
+                                sc01_ar     <= 1'b1;
+                                sc01_active <= 1'b0;
+                                r3[7]       <= 1'b1;
+                                resp_active <= 1'b0;
+                                ctrl_active <= 1'b0;
+                            end
+                        end else if (!(bus_wr && ((reg_addr <= 3'd2) || (reg_addr == 3'd3 && din[7])))) begin
                             d7 <= 1'b1;
+                        end
                     end
                 end
 
@@ -1027,6 +1149,8 @@ module ssi263 #(
             // Host CPU Register Writes (R0..R4, with R4..R7 mirrored to R4)
             // -----------------------------------------------------------------
             if (bus_wr) begin
+                sc01_active <= 1'b0;
+                sc01_ar     <= 1'b1;
                 if (reg_addr <= 3'd2)
                     d7 <= 1'b0;
 
@@ -1045,6 +1169,8 @@ module ssi263 #(
                             pend_dur         <= 1'b0;
                             win_dur          <= 1'b0;
                             if (!r3[7]) begin
+                                if ((r3[3:0] != 4'd0) && (din[5:0] != 6'h00))
+                                    native_used <= 1'b1;
                                 resp_active <= 1'b1;
                                 resp_phase  <= 4'd0;
                                 dur_phase   <= 4'd0;
@@ -1066,6 +1192,8 @@ module ssi263 #(
                             r3               <= din;
                             pend_ctrl_setup  <= 1'b1;
                             ctrl_active      <= ~din[7];
+                            if (!din[7] && (din[3:0] != 4'd0) && (r0[5:0] != 6'h00))
+                                native_used  <= 1'b1;
                             if (r3[7] && !din[7]) begin
                                 // CTL 1 -> 0: Wake from standby/power-down
                                 if (r0[7:6] != 2'b00) begin
@@ -1102,6 +1230,43 @@ module ssi263 #(
                         end
                     endcase
                 end
+            end else if (sc01_wr) begin
+                // Votrax SC-01A phoneme write via VIA1 ORB ($Cn00, PCR=$B0):
+                // Translates 6-bit Votrax phoneme into one-shot SSI-263 speech
+                // (98,304 PH0 ticks @ DR=00/RATE=10) and drops A/!R (sc01_ar)
+                // low until completion raises sc01_ar 0->1 on VIA1.CB1.
+                sc01_active      <= 1'b1;
+                sc01_ar          <= 1'b0;
+                d7               <= 1'b0;
+                enable_ints      <= 1'b0;
+                r0               <= {2'b00, sc01_mapped_phon};
+                r1               <= 8'h51;
+                r2               <= 8'hA8;
+                r3               <= (sc01_mapped_phon == 6'h00) ? 8'h50 : 8'h5C;
+                r4               <= 8'hE7;
+                func_mode        <= 2'd2;
+                ctrl_function    <= 2'd2;
+                ctrl_phone_valid <= 1'b1;
+                ctrl_active      <= 1'b1;
+                resp_active      <= 1'b1;
+                resp_phase       <= 4'd0;
+                dur_phase        <= 4'd0;
+                resp_rem         <= calc_resp_period(4'hA);
+                dur_rem          <= calc_dur_period(2'b00, 4'hA);
+                ctrl_dur_phase   <= 4'd0;
+                ctrl_dur_left    <= calc_dur_period(2'b00, 4'hA);
+                ctrl_art_left    <= calc_art_period(3'd5);
+                ctrl_amp_left    <= calc_amp_period(1'b0, 4'hA);
+                ctrl_pw0         <= L_ZERO;
+                ctrl_pw1         <= L_ZERO;
+                pend_phone_setup <= 1'b1;
+                pend_ctrl_setup  <= 1'b1;
+                pend_dur         <= 1'b0;
+                pend_art         <= 1'b0;
+                pend_amp         <= 1'b0;
+                win_dur          <= 1'b0;
+                win_art          <= 1'b0;
+                win_amp          <= 1'b0;
             end
 
             // -----------------------------------------------------------------
@@ -1260,6 +1425,9 @@ module ssi263 #(
 
     initial begin
         d7               = 1'b0;
+        sc01_active      = 1'b0;
+        sc01_ar          = 1'b1;
+        native_used      = 1'b0;
         r0               = 8'hC0;
         r1               = 8'h00;
         r2               = 8'h00;
@@ -1772,7 +1940,7 @@ module ssi263 #(
                       (ev_fric_drive  != app_fric_drive);
 
     always @(posedge clk) begin
-        if (cold_reset) begin
+        if (cold_reset || (SSI263_AP && reset)) begin
             t_state          <= ST_INIT;
             init_idx         <= 3'd0;
             has_excitation   <= 1'b0;

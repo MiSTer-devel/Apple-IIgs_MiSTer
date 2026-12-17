@@ -4,11 +4,14 @@
 // Architecture:
 // - 2x Rockwell R6522 VIAs (VIA1 / Subunit A, VIA2 / Subunit B)
 // - 4x General Instrument AY-3-8913 PSGs (AY1 & AY2 on VIA1; AY3 & AY4 on VIA2)
+// - 2x Silicon Systems SSI-263AP Speech Synthesizers ($Cn40 Primary / VIA2.CA1,
+//   $Cn20 Secondary / VIA1.CA1, $Cn60 Dual-Write) sharing 1 dual-port M10K ROM,
+//   plus Votrax SC-01A phoneme translation on VIA1 ORB (PCR=$B0 -> VIA1.CB1)
 // - PH1 & PH2 PAL/GAL mode register, bus decode, clock mux (1.023 / 2.045 MHz),
 //   and GH#1192-verified Phasor Native secondary chip-select latch
-// - Stereo / Echo+ dual-mono + centered speech mixer, ~10.2 kHz RC anti-alias
-//   LPF, ~20 Hz AC-coupling DC blocker, and 100%/75%/50%/25% volume scaler
-// - Quartus Prime 17.0.2 SystemVerilog-2005 compliant (0 M10K)
+// - Stereo / Echo+ dual-mono + smart centered-mono -> stereo speech mixer,
+//   ~10.2 kHz RC anti-alias LPF, ~20 Hz AC-coupling DC blocker, & volume scaler
+// - Quartus Prime 17.0.2 SystemVerilog-2005 compliant (single-clock CLK_14M)
 // =============================================================================
 
 module phasor (
@@ -91,32 +94,97 @@ module phasor (
     end
 
     // -------------------------------------------------------------------------
-    // Primary SSI-263P Speech Synthesizer Socket ($Cn40, centered L+R speech)
+    // Dual SSI-263AP Speech Sockets ($Cn40 Primary, $Cn20 Secondary, $Cn60 Both)
+    // + Votrax SC-01A Compatibility on VIA1 ORB ($Cn00, PCR=$B0 -> VIA1.CB1)
     // -------------------------------------------------------------------------
-    wire               ssi_wr_sel     = card_en && io_sel && we && !addr[7] && addr[6] &&
-                                        ((eff_mode == MODE_MB) || ((eff_mode == MODE_PHASOR) && !addr[4]));
-    wire               ssi_rd_sel     = card_en && io_sel && !we &&
-                                        (eff_mode == MODE_PHASOR) &&
-                                        !addr[7] && !addr[4] && addr[6];
-    wire               ssi_d7;
-    wire               ssi_ar_n;
-    wire               ssi_irq        = ~ssi_ar_n;
-    wire signed [15:0] ssi_audio;
-    wire               via2_ca1       = (eff_mode == MODE_MB) ? ssi_ar_n : 1'b1;
-    wire               ssi_direct_irq = (eff_mode == MODE_PHASOR) && ssi_irq;
+    wire [7:0]         via1_ddrb;
+    wire [7:0]         via1_pcr;
 
-    ssi263 ssi263_inst (
-        .clk        (clk),
-        .reset      (reset),
-        .cold_reset (cold_reset | ~card_en),
-        .ph0_en     (ph0_en),
-        .bus_ce     (bus_ce),
-        .wr_sel     (ssi_wr_sel),
-        .reg_addr   (addr[2:0]),
-        .din        (din),
-        .d7         (ssi_d7),
-        .ar_n       (ssi_ar_n),
-        .audio_out  (ssi_audio)
+    wire               ssi1_wr_sel = card_en && io_sel && we && (eff_mode != MODE_ECHO) && addr[6];
+    wire               ssi2_wr_sel = card_en && io_sel && we && (eff_mode != MODE_ECHO) && addr[5];
+    wire               ssi_rd_sel  = card_en && io_sel && !we &&
+                                     (eff_mode == MODE_PHASOR) &&
+                                     !addr[7] && !addr[4] && (addr[6] || addr[5]);
+
+    wire               sc01_wr_sel = card_en && io_sel && we &&
+                                     (eff_mode == MODE_MB) &&
+                                     !addr[7] && !addr[6] && !addr[5] && (addr[3:0] == 4'h0) &&
+                                     (via1_pcr == 8'hB0);
+    wire [7:0]         sc01_din    = (din & via1_ddrb) | (~via1_ddrb);
+
+    wire [8:0]         ssi1_rom_addr;
+    wire [7:0]         ssi1_rom_data;
+    wire [8:0]         ssi2_rom_addr;
+    wire [7:0]         ssi2_rom_data;
+
+    wire               ssi1_d7;
+    wire               ssi2_d7;
+    wire               ssi_rd_d7   = (addr[6] & ssi1_d7) | (addr[5] & ssi2_d7);
+    wire               ssi1_ar_n;
+    wire               ssi2_ar_n;
+    wire               sc01_ar;
+    wire               ssi1_native_used;
+    wire               ssi2_native_used;
+    wire signed [15:0] ssi1_audio;
+    wire signed [15:0] ssi2_audio;
+
+    wire               via1_ca1       = (eff_mode == MODE_MB) ? ssi2_ar_n : 1'b1;
+    wire               via1_cb1       = (eff_mode == MODE_MB) ? sc01_ar   : 1'b1;
+    wire               via2_ca1       = (eff_mode == MODE_MB) ? ssi1_ar_n : 1'b1;
+    wire               ssi_direct_irq = (eff_mode == MODE_PHASOR) && ((~ssi1_ar_n) | (~ssi2_ar_n));
+
+    ssi263_rom ssi_rom_inst (
+        .clk    (clk),
+        .addr_a (ssi1_rom_addr),
+        .data_a (ssi1_rom_data),
+        .addr_b (ssi2_rom_addr),
+        .data_b (ssi2_rom_data)
+    );
+
+    ssi263 #(
+        .SSI263_AP   (1'b1),
+        .ENABLE_SC01 (1'b0)
+    ) ssi263_1 (
+        .clk         (clk),
+        .reset       (reset),
+        .cold_reset  (cold_reset | ~card_en),
+        .ph0_en      (ph0_en),
+        .bus_ce      (bus_ce),
+        .wr_sel      (ssi1_wr_sel),
+        .reg_addr    (addr[2:0]),
+        .din         (din),
+        .sc01_wr_sel (1'b0),
+        .sc01_din    (8'h00),
+        .rom_addr    (ssi1_rom_addr),
+        .rom_data    (ssi1_rom_data),
+        .d7          (ssi1_d7),
+        .ar_n        (ssi1_ar_n),
+        .sc01_ar     (),
+        .native_used (ssi1_native_used),
+        .audio_out   (ssi1_audio)
+    );
+
+    ssi263 #(
+        .SSI263_AP   (1'b1),
+        .ENABLE_SC01 (1'b1)
+    ) ssi263_2 (
+        .clk         (clk),
+        .reset       (reset),
+        .cold_reset  (cold_reset | ~card_en),
+        .ph0_en      (ph0_en),
+        .bus_ce      (bus_ce),
+        .wr_sel      (ssi2_wr_sel),
+        .reg_addr    (addr[2:0]),
+        .din         (din),
+        .sc01_wr_sel (sc01_wr_sel),
+        .sc01_din    (sc01_din),
+        .rom_addr    (ssi2_rom_addr),
+        .rom_data    (ssi2_rom_data),
+        .d7          (ssi2_d7),
+        .ar_n        (ssi2_ar_n),
+        .sc01_ar     (sc01_ar),
+        .native_used (ssi2_native_used),
+        .audio_out   (ssi2_audio)
     );
 
     // -------------------------------------------------------------------------
@@ -152,17 +220,18 @@ module phasor (
         .ddra       (),
         .pb_in      (8'hFF),
         .pb_out     (via1_pb_out),
-        .ddrb       (),
-        .ca1_in     (1'b1),
+        .ddrb       (via1_ddrb),
+        .ca1_in     (via1_ca1),
         .ca2_in     (1'b1),
         .ca2_out    (),
         .ca2_oe     (),
-        .cb1_in     (1'b1),
+        .cb1_in     (via1_cb1),
         .cb1_out    (),
         .cb1_oe     (),
         .cb2_in     (1'b1),
         .cb2_out    (),
-        .cb2_oe     ()
+        .cb2_oe     (),
+        .pcr_out    (via1_pcr)
     );
 
     via6522 via2 (
@@ -192,7 +261,8 @@ module phasor (
         .cb1_oe     (),
         .cb2_in     (1'b1),
         .cb2_out    (),
-        .cb2_oe     ()
+        .cb2_oe     (),
+        .pcr_out    ()
     );
 
     assign irq = card_en & (via1_irq | via2_irq | ssi_direct_irq);
@@ -214,7 +284,7 @@ module phasor (
                 dout    = via2_dout;
                 dout_oe = 1'b1;
             end else if (ssi_rd_sel) begin
-                dout    = {ssi_d7, float_bus[6:0]};
+                dout    = {ssi_rd_d7, float_bus[6:0]};
                 dout_oe = 1'b1;
             end
         end
@@ -416,8 +486,18 @@ module phasor (
     wire signed [17:0] ac_psg_r  = {ac_diff_r[24], ac_diff_r[24:8]};
     wire signed [17:0] ac_psg_l  = (eff_mode == MODE_ECHO) ? ac_psg_r : ac_raw_l;
 
-    wire signed [18:0] sum_l = $signed({ac_psg_l[17], ac_psg_l}) + $signed({{3{ssi_audio[15]}}, ssi_audio});
-    wire signed [18:0] sum_r = $signed({ac_psg_r[17], ac_psg_r}) + $signed({{3{ssi_audio[15]}}, ssi_audio});
+    wire               dual_ssi_stereo = ssi1_native_used & ssi2_native_used;
+    wire signed [16:0] ssi_mono_sum    = $signed({ssi1_audio[15], ssi1_audio}) +
+                                         $signed({ssi2_audio[15], ssi2_audio});
+    wire signed [16:0] speech_l        = (eff_mode == MODE_ECHO) ? 17'sd0 :
+                                         dual_ssi_stereo         ? $signed({ssi2_audio[15], ssi2_audio}) :
+                                                                   ssi_mono_sum;
+    wire signed [16:0] speech_r        = (eff_mode == MODE_ECHO) ? 17'sd0 :
+                                         dual_ssi_stereo         ? $signed({ssi1_audio[15], ssi1_audio}) :
+                                                                   ssi_mono_sum;
+
+    wire signed [18:0] sum_l = $signed({ac_psg_l[17], ac_psg_l}) + $signed({{2{speech_l[16]}}, speech_l});
+    wire signed [18:0] sum_r = $signed({ac_psg_r[17], ac_psg_r}) + $signed({{2{speech_r[16]}}, speech_r});
 
     reg signed [18:0] scaled_l;
     reg signed [18:0] scaled_r;

@@ -40,7 +40,8 @@ module via6522 (
     output wire       cb1_oe,
     input  wire       cb2_in,
     output wire       cb2_out,
-    output wire       cb2_oe
+    output wire       cb2_oe,
+    output wire [7:0] pcr_out
 );
 
     reg [7:0]  ora;
@@ -137,7 +138,8 @@ module via6522 (
     wire [7:0] irb_read_val = acr[7] ? {t1_pb7, irb_mix[6:0]} : irb_mix;
 
     wire ifr_irq = |(ifr & ier);
-    assign irq = ifr_irq;
+    assign irq     = ifr_irq;
+    assign pcr_out = pcr;
 
     // Control output pin drivers
     assign ca2_oe  = pcr[3];

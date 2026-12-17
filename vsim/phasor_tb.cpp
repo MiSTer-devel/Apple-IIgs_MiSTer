@@ -812,14 +812,16 @@ static void test_ssi263_timing_irq_and_handoff(PhasorHarness& h) {
     // Switch to Phasor Native mode ($C0nD)
     h.dev_read(0x0D);
 
-    // Verify cold reset state: D7=0, /IRQ=0, $Cn40 reads {0, float[6:0]} (dout_oe=1), $Cn20 floats (dout_oe=0)
+    // Verify cold reset state: D7=0, /IRQ=0, $Cn40/$Cn20/$Cn65 read {0, float[6:0]} (dout_oe=1), $Cn00 floats (dout_oe=0)
     bool oe = false;
     uint8_t d40 = h.io_read(0x40, &oe, 0x55);
     CHECK(oe && d40 == 0x55, "Phasor $Cn40 idle read must return {D7=0, float[6:0]=0x55} (got %02X, oe=%d)", d40, oe);
+    uint8_t d20 = h.io_read(0x20, &oe, 0x7F);
+    CHECK(oe && d20 == 0x7F, "Phasor $Cn20 (2nd speech socket) idle read must return {D7=0, float[6:0]=0x7F} (got %02X, oe=%d)", d20, oe);
     uint8_t d65 = h.io_read(0x65, &oe, 0x2A);
     CHECK(oe && d65 == 0x2A, "Phasor $Cn65 idle read must return {D7=0, float[6:0]=0x2A} (got %02X, oe=%d)", d65, oe);
-    h.io_read(0x20, &oe, 0x7F);
-    CHECK(!oe, "Phasor $Cn20 (empty 2nd speech socket) must leave dout_oe=0");
+    h.io_read(0x00, &oe, 0x7F);
+    CHECK(!oe, "Phasor $Cn00 (unmapped page) must leave dout_oe=0");
     CHECK(h.dut->irq == 0, "SSI-263 cold reset must not assert IRQ");
 
     // 1. Exact phoneme duration at RATE=15 (responsePeriod = 256 PH0):
@@ -926,29 +928,49 @@ static void test_ssi263_timing_irq_and_handoff(PhasorHarness& h) {
     h.dev_read(0x0D);
     CHECK(h.dut->irq == 1, "Switching MB->Phasor while D7==1 must assert direct /IRQ immediately");
 
-    // Warm /RESET while D7==1 in Phasor mode:
+    // Warm /RESET while D7==1 in Phasor mode (SSI-263AP !PD/!RST wired to /RESET):
     //   - Reverts GAL to Mockingboard mode -> deasserts direct /IRQ!
     //   - Resets VIA2 (IFR=0, IER=0) -> IRQ=0!
-    //   - SSI-263P is NOT reset -> switching back to Phasor mode ($C0nD) sees D7==1 & /IRQ==1!
+    //   - Powers down SSI-263AP (CTL=1, D7=0, A/!R=1, audio=0) so switching back
+    //     to Phasor mode ($C0nD) sees D7==0 & /IRQ==0 (mb-audit Reset2 @ssi263a_ap),
+    //     while preserving R0..R2 & R4 so lowering CTL resumes without reprogramming!
     h.warm_reset_card();
     CHECK(h.dut->irq == 0, "Warm /RESET must revert GAL to MB mode and deassert /IRQ");
     h.dev_read(0x0D);
-    CHECK((h.io_read(0x40, nullptr, 0x00) & 0x80) != 0 && h.dut->irq == 1,
-          "SSI-263P phoneme/IRQ state must survive warm /RESET when re-entering Phasor mode");
+    CHECK((h.io_read(0x40, nullptr, 0x00) & 0x80) == 0 && h.dut->irq == 0,
+          "SSI-263AP !PD/!RST must power down and clear D7/IRQ across warm /RESET");
+    CHECK((int16_t)h.dut->audio_l == 0 && (int16_t)h.dut->audio_r == 0,
+          "SSI-263AP warm /RESET must discharge vocal tract output to 0");
+    // Resume solely by lowering CTL (R3 = $0F); R0=$C1 and R2=$F0 must have persisted!
+    h.io_write(0x43, 0x0F);
+    int ticks_resume = 0;
+    while ((h.io_read(0x40, nullptr, 0x00) & 0x80) == 0) {
+        ++ticks_resume;
+        CHECK(ticks_resume <= 5000, "Timeout waiting for SSI-263AP post-warm-reset resume");
+    }
+    CHECK(ticks_resume >= 4095 && ticks_resume <= 4097 && h.dut->irq == 1,
+          "SSI-263AP must preserve R0/R2 across warm /RESET (expected ~4096 ticks, got %d)", ticks_resume);
 
+    // Hardware-verified $Csnn I/O write mapping (mb-audit T263_9):
+    // VIA pages without A6/A5 ($Cn0x, $Cn1x, $Cn8x, $Cn9x) must NOT select SSI-263,
+    // while A6 ($Cn4x..$Cn7x, $CnCx..$CnFx) selects Socket 1 and A5 selects Socket 2.
     h.cold_reset_card();
     h.dev_read(0x0D);
-    h.io_write(0x50, 0xC1);
-    h.io_write(0x53, 0x0F);
-    h.io_write(0x70, 0xC1);
-    h.io_write(0x73, 0x0F);
-    h.io_write(0xC0, 0xC1);
-    h.io_write(0xC3, 0x0F);
-    for (int i = 0; i < 4500; ++i) h.step_ph0_idle();
-    CHECK((h.io_read(0x40, nullptr, 0x00) & 0x80) == 0 && h.dut->irq == 0,
-          "Phasor mode VIA1 ($Cn5x/$Cn7x) & VIA2 ($CnCx) writes must NOT select SSI-263!");
+    h.io_write(0x42, 0xF0);
+    for (int page = 0; page < 16; ++page) {
+        uint8_t base = (uint8_t)(page << 4);
+        h.io_write(0x43, 0x80); // power down Socket 1
+        h.io_write(0x40, 0x00); // DR=00 (no IRQ)
+        h.io_write(base + 3, 0x00); // attempt CTL 1->0 at $CsX3
+        h.io_write(0x40, 0xC0); // DR=3
+        for (int i = 0; i < 4110; ++i) h.step_ph0_idle();
+        bool got_d7 = (h.io_read(0x40, nullptr, 0x00) & 0x80) != 0;
+        bool exp_d7 = (base & 0x40) != 0;
+        CHECK(got_d7 == exp_d7, "T263_9 Socket 1 mapping mismatch at $Cn%02X (got %d, exp %d)",
+              base + 3, got_d7, exp_d7);
+    }
 
-    printf("  PASS: SSI-263 DR1:0 timing, D7/R0-R7 clear semantics, MB/Phasor/Echo+ IRQ handoff & warm reset\n");
+    printf("  PASS: SSI-263AP DR1:0 timing, D7/R0-R7 clear, MB/Phasor/Echo+ IRQ handoff, T263_9 map & warm reset\n");
 }
 
 // =============================================================================
@@ -1002,8 +1024,197 @@ static void test_ssi263_vocal_tract_synthesis(PhasorHarness& h) {
     CHECK(pk_nasal > 1000 && zc_nasal >= 8,
           "Nasal phoneme ($37) synthesis failed (peak=%d, zc=%d)", pk_nasal, zc_nasal);
 
-    printf("  PASS: SSI-263 0-M10K SC-02 5-formant synthesis (voiced=%d/zc=%d, 'S'=%d/zc=%d, 'F'=%d/zc=%d, nasal=%d/zc=%d)\n",
+    printf("  PASS: SSI-263 SC-02 5-formant synthesis (voiced=%d/zc=%d, 'S'=%d/zc=%d, 'F'=%d/zc=%d, nasal=%d/zc=%d)\n",
            pk_voiced, zc_voiced, pk_fric_s, zc_fric_s, pk_fric_f, zc_fric_f, pk_nasal, zc_nasal);
+}
+
+// =============================================================================
+// Test 8: Dual SSI-263AP ($Cn20 + $Cn40 + $Cn60 Broadcast) & Smart Stereo Panning
+// =============================================================================
+static void test_dual_ssi263_and_smart_stereo(PhasorHarness& h) {
+    h.dut->card_mode = 1;
+    h.dut->vol_sel   = 0;
+    h.cold_reset_card();
+
+    // 1. Mockingboard mode: Socket 2 ($Cn20) A/!R routes to VIA1.CA1 ($Cn0D bit 1)
+    h.io_write(0x0C, 0x0C); // VIA1 PCR = $0C (CA1 negative-edge active)
+    h.io_write(0x0E, 0x82); // VIA1 IER = enable CA1
+    h.io_write(0x0D, 0x7F); // Clear VIA1 IFR
+    h.io_write(0x22, 0xF0); // Socket 2 RATE = 15
+    h.io_write(0x20, 0xC1); // Socket 2 DR = 3, PHON = 1
+    h.io_write(0x23, 0x00); // Socket 2 CTL 1->0 (silent probe AMP=0!)
+    for (int i = 0; i < 4110; ++i) h.step_ph0_idle();
+    CHECK((h.io_read(0x0D) & 0x02) == 0x02 && h.dut->irq == 1,
+          "Mockingboard mode Socket 2 ($Cn20) completion must latch VIA1.CA1 (IFR[1]) & assert /IRQ");
+    CHECK((h.io_read(0x8D) & 0x02) == 0x00,
+          "Socket 2 ($Cn20) completion must not touch VIA2.IFR[1]");
+
+    // Because Socket 2 only ran a silent probe (AMP=0), audible speech on Socket 1 ($Cn40)
+    // MUST remain centered (L == R)!
+    h.io_write(0x23, 0x80); // Power down Socket 2
+    h.io_write(0x0D, 0x7F); // Clear VIA1 IFR
+    int zc_s1 = 0;
+    int32_t pk_s1 = measure_phoneme_speech(h, 0x01, 0x58, &zc_s1); // checks L == R every cycle!
+    CHECK(pk_s1 > 1000 && zc_s1 >= 8, "Socket 1 centered speech after silent Socket 2 probe failed");
+
+    // 2. Audible speech on Socket 2 ($Cn20) ALONE after cold reset must ALSO be centered (L == R)!
+    h.cold_reset_card();
+    h.dev_read(0x0D); // Phasor Native mode
+    h.io_write(0x23, 0x8F);
+    h.io_write(0x21, 0x58);
+    h.io_write(0x22, 0xA8);
+    h.io_write(0x24, 0xE7);
+    h.io_write(0x20, 0xC1);
+    h.io_write(0x23, 0x2F); // Audible speech on Socket 2 only
+    int32_t pk_s2_mono = 0;
+    for (int i = 0; i < 24000; ++i) {
+        h.step_ph0_idle();
+        int16_t al = (int16_t)h.dut->audio_l;
+        int16_t ar = (int16_t)h.dut->audio_r;
+        CHECK(al == ar, "Single-socket Socket 2 ($Cn20) speech must stay centered L==R (got %d vs %d)", al, ar);
+        pk_s2_mono = std::max<int32_t>(pk_s2_mono, std::abs((int32_t)al));
+    }
+    CHECK(pk_s2_mono > 1000, "Socket 2 centered speech output silent (peak=%d)", pk_s2_mono);
+
+    // 3. Now wake Socket 1 ($Cn40) with audible speech too -> automatic true stereo panning engages!
+    //    Socket 2 ($Cn20) -> Left channel, Socket 1 ($Cn40) -> Right channel!
+    h.io_write(0x43, 0x8F);
+    h.io_write(0x41, 0x48);
+    h.io_write(0x42, 0xA8);
+    h.io_write(0x44, 0xE7);
+    h.io_write(0x40, 0xF0); // DR=3, PHON=$30 ('S' fricative on Right)
+    h.io_write(0x43, 0x2F); // Wake Socket 1 audibly -> dual_ssi_stereo = 1!
+
+    bool saw_stereo_diff = false;
+    for (int i = 0; i < 24000; ++i) {
+        h.step_ph0_idle();
+        if ((int16_t)h.dut->audio_l != (int16_t)h.dut->audio_r)
+            saw_stereo_diff = true;
+    }
+    CHECK(saw_stereo_diff, "Dual-SSI audible speech must pan independently across Left ($Cn20) and Right ($Cn40)");
+
+    // Silence Socket 1 via warm reset (clears vocal tract to 0), wake ONLY Socket 2 -> pure Left (audio_r == 0)!
+    h.warm_reset_card();
+    h.dev_read(0x0D);
+    h.io_write(0x23, 0x2F); // Resume Socket 2 only (dual_ssi_stereo remains 1 until cold reset)
+    int32_t pk_left_only = 0;
+    for (int i = 0; i < 20000; ++i) {
+        h.step_ph0_idle();
+        CHECK((int16_t)h.dut->audio_r == 0, "Dual-SSI mode with Socket 1 powered down must keep Right==0 (got %d)",
+              (int16_t)h.dut->audio_r);
+        pk_left_only = std::max<int32_t>(pk_left_only, std::abs((int16_t)h.dut->audio_l));
+    }
+    CHECK(pk_left_only > 1000, "Dual-SSI mode Socket 2 Left channel silent (peak=%d)", pk_left_only);
+
+    // 4. $Cn60 Dual-Socket Broadcast Write & A5-Priority D7 Readback
+    h.warm_reset_card();
+    h.dev_read(0x0D);
+    h.io_write(0x62, 0xF0); // Broadcast RATE=15 to BOTH sockets
+    h.io_write(0x60, 0xC1); // Broadcast DR=3, PHON=1 to BOTH sockets
+    h.io_write(0x63, 0x00); // Broadcast CTL 1->0 to BOTH sockets
+    for (int i = 0; i < 4110; ++i) h.step_ph0_idle();
+    CHECK((h.io_read(0x40, nullptr, 0x00) & 0x80) != 0, "$Cn60 broadcast must wake Socket 1 ($Cn40)");
+    CHECK((h.io_read(0x20, nullptr, 0x00) & 0x80) != 0, "$Cn60 broadcast must wake Socket 2 ($Cn20)");
+    CHECK((h.io_read(0x60, nullptr, 0x00) & 0x80) != 0 && h.dut->irq == 1,
+          "$Cn60 read must report D7=1 and assert direct /IRQ");
+
+    // Clear ONLY Socket 2 ($Cn21): Socket 1 D7 is still 1, so /IRQ stays 1,
+    // $Cn20 reads D7=0, $Cn40 reads D7=1, and $Cn60 (both selected) OR-reads D7=1!
+    h.io_write(0x21, 0x00);
+    CHECK((h.io_read(0x20, nullptr, 0x00) & 0x80) == 0, "Socket 2 R1 write must clear Socket 2 D7");
+    CHECK((h.io_read(0x40, nullptr, 0x00) & 0x80) != 0, "Socket 2 R1 write must leave Socket 1 D7=1");
+    CHECK((h.io_read(0x60, nullptr, 0x00) & 0x80) != 0, "$Cn60 dual-select read must OR D7 (1 | 0 = 1)");
+    CHECK(h.dut->irq == 1, "Direct /IRQ must remain asserted while Socket 1 A/!R is still active");
+    h.io_write(0x41, 0x00);
+    CHECK((h.io_read(0x60, nullptr, 0x00) & 0x80) == 0 && h.dut->irq == 0,
+          "Clearing Socket 1 R1 as well must clear $Cn60 D7 and release direct /IRQ");
+
+    printf("  PASS: Dual SSI-263AP ($Cn20/$Cn40/$Cn60), dual-select D7 OR-read & smart centered->stereo panning\n");
+}
+
+// =============================================================================
+// Test 9: Votrax SC-01A Compatibility on VIA1 ORB ($Cn00, PCR=$B0 -> VIA1.CB1)
+// =============================================================================
+static void test_votrax_sc01_compat(PhasorHarness& h) {
+    h.dut->card_mode = 1; // Phasor card in default Mockingboard mode after reset
+    h.dut->vol_sel   = 0;
+    h.cold_reset_card();
+
+    // 1. mb-audit DetectSC01 / KickSC01 sequence (PCR=$B0, DDRB=$FF, ORB=$3F STOP):
+    //    Must remain silent (STOP -> PA), leave CA1 untouched, and set VIA1.IFR[4] ($10)
+    //    at ~98,304 PH0 cycles (< 166,018 DetectSC01 timeout) as a one-shot!
+    h.io_write(0x0E, 0x10); // Disable CB1 IRQ
+    h.io_write(0x0C, 0xB0); // PCR = $B0 (CB2 write-pulse + CB1 positive-edge)
+    h.io_write(0x0D, 0x10); // Clear CB1 IFR
+    h.io_write(0x02, 0xFF); // DDRB = $FF
+    h.io_write(0x00, 0x3F); // ORB = $3F (SC-01 STOP)
+
+    int sc01_ticks = 0;
+    while ((h.io_read(0x0D) & 0x10) == 0) {
+        CHECK((int16_t)h.dut->audio_l == 0 && (int16_t)h.dut->audio_r == 0,
+              "SC-01 STOP ($3F) must produce exact silence (tick=%d, L=%d)", sc01_ticks, (int16_t)h.dut->audio_l);
+        ++sc01_ticks;
+        CHECK(sc01_ticks <= 120000, "Timeout waiting for SC-01 STOP completion on VIA1.CB1");
+    }
+    CHECK(sc01_ticks >= 98290 && sc01_ticks <= 98320,
+          "SC-01 phoneme duration expected ~98304 PH0 ticks, got %d", sc01_ticks);
+    CHECK((h.io_read(0x0D) & 0x02) == 0, "SC-01 completion must NOT set VIA1.CA1 (IFR[1])");
+
+    // One-shot verification: clearing VIA1.IFR[4] must NOT re-trigger without a new ORB write!
+    h.io_write(0x0D, 0x10);
+    for (int i = 0; i < 105000; ++i) h.step_ph0_idle();
+    CHECK((h.io_read(0x0D) & 0x10) == 0, "SC-01 phoneme must be one-shot (must not repeat after completion)");
+
+    // 2. Ape Escape (AppleWin GH#952): DDRB = $BF (bit 6 input -> pulled high to 1) + ORB = $3F
+    h.io_write(0x02, 0xBF);
+    h.io_write(0x00, 0x3F); // Effective Port B = ($3F & $BF) | $40 = $7F -> phoneme $3F (STOP)
+    int ape_ticks = 0;
+    while ((h.io_read(0x0D) & 0x10) == 0) {
+        ++ape_ticks;
+        CHECK(ape_ticks <= 120000, "Ape Escape (DDRB=$BF) hung waiting for VIA1.IFR[4]!");
+    }
+    CHECK(ape_ticks >= 98290 && ape_ticks <= 98320, "Ape Escape SC-01 duration mismatch (%d)", ape_ticks);
+
+    // 3. Crime Wave / Spy Strikes Back IRQ-driven audible SC-01 speech (IER=$90, centered L==R)
+    h.io_write(0x02, 0xFF);
+    h.io_write(0x0D, 0x7F);
+    h.io_write(0x0E, 0x90); // Enable CB1 IRQ
+    h.io_write(0x00, 0x2C); // SC-01 $2C ('E' vowel -> SSI-263 $01)
+    CHECK(h.dut->irq == 0, "SC-01 write must acknowledge/clear CB1 IRQ until phoneme completes");
+
+    int32_t pk_sc01 = 0;
+    int sc01_irq_ticks = 0;
+    while (h.dut->irq == 0) {
+        h.step_ph0_idle();
+        int16_t al = (int16_t)h.dut->audio_l;
+        int16_t ar = (int16_t)h.dut->audio_r;
+        CHECK(al == ar, "SC-01 speech must output centered L==R (%d vs %d)", al, ar);
+        pk_sc01 = std::max<int32_t>(pk_sc01, std::abs((int32_t)al));
+        ++sc01_irq_ticks;
+        CHECK(sc01_irq_ticks <= 120000, "Timeout waiting for SC-01 CB1 /IRQ");
+    }
+    CHECK(pk_sc01 > 1000, "Audible SC-01 vowel ($2C) synthesis failed (peak=%d)", pk_sc01);
+    // Writing next SC-01 phoneme to ORB ($Cn00) must clear VIA1.IFR[4] & /IRQ immediately!
+    h.io_write(0x00, 0x3F);
+    CHECK(h.dut->irq == 0 && (h.io_read(0x0D) & 0x10) == 0,
+          "Next SC-01 ORB write must clear VIA1.IFR[4] and deassert /IRQ");
+
+    // DisableSC01 (PCR = $00): ORB writes for AY1 PSG control must NOT trigger SC-01!
+    h.io_write(0x0C, 0x00);
+    h.io_write(0x0E, 0x10);
+    for (int i = 0; i < 105000; ++i) h.step_ph0_idle();
+    h.io_write(0x0D, 0x7F);
+    h.io_write(0x00, 0x2C); // Normal AY ORB write with PCR=$00
+    for (int i = 0; i < 105000; ++i) h.step_ph0_idle();
+    CHECK((h.io_read(0x0D) & 0x10) == 0, "VIA1 ORB write with PCR=$00 must NOT trigger SC-01");
+
+    // And SC-01 activity on Socket 2 must NOT have set ssi2_native_used, so single-chip
+    // Socket 1 ($Cn40) speech still plays centered (L == R)!
+    int zc_after_sc01 = 0;
+    int32_t pk_after = measure_phoneme_speech(h, 0x01, 0x58, &zc_after_sc01);
+    CHECK(pk_after > 1000, "Post-SC01 Socket 1 centered speech failed");
+
+    printf("  PASS: Votrax SC-01A VIA1 ORB/CB1 handshake, Ape Escape DDRB=$BF & centered speech (peak=%d)\n", pk_sc01);
 }
 
 int main(int argc, char** argv) {
@@ -1018,7 +1229,9 @@ int main(int argc, char** argv) {
     test_audio_freq_stereo_and_vol(h);
     test_ssi263_timing_irq_and_handoff(h);
     test_ssi263_vocal_tract_synthesis(h);
+    test_dual_ssi263_and_smart_stereo(h);
+    test_votrax_sc01_compat(h);
 
-    printf("=== ALL PHASOR + SSI-263 TESTS PASSED (%d assertions) ===\n", g_checks);
+    printf("=== ALL PHASOR + DUAL SSI-263AP + SC-01A TESTS PASSED (%d assertions) ===\n", g_checks);
     return 0;
 }
