@@ -517,8 +517,12 @@ always@(posedge clk_sys) begin : uio_block
 				'h1c: begin
 							if (VD >= 7 && io_din[15:8] != 8'd0)
 								img_mounted <= {io_din[15:8], 7'd0};
+							else if (io_din[6:0] != 7'd0)
+								img_mounted <= io_din[6:0];
+							else if (VD >= 7 && io_din[7])
+								img_mounted <= 8'h80;
 							else
-								img_mounted <= io_din[6:0] ? io_din[6:0] : 1'b1;
+								img_mounted <= (VD >= 8) ? 9'h100 : 1'b1;
 							img_readonly <= io_din[7];
 						end
 
