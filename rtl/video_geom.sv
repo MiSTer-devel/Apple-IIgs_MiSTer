@@ -30,11 +30,14 @@
 // every line, so every SHR pixel is the same width. That leaves the
 // scandoubler (pixsz = 7) and gamma (needs 4 clocks a pixel) working in SHR.
 //
-// Buffer timing: SHR pixel p is written at x = 52+p and read at about
-// 92 + L + 7p/8 (machine pixels), so L must be > 41 for p = 639. L = 48.
+// Buffer timing: SHR pixel p is written at x = 52+p (or H_split+5+k on a
+// mid-scanline IIe->SHR split) and read at about 92 + L + 7p/8 (machine
+// pixels); L = 88 ensures write precedes read by >= 9..88 pixels across all
+// full-line and mid-scanline hybrid split positions while finishing visible
+// readout at wx = 735 + 88 = 823 < 912 (inside HBlank).
 
 module video_geom #(
-	parameter [9:0] L = 10'd48
+	parameter [9:0] L = 10'd88
 ) (
 	input             clk,
 	input             ce_in,
@@ -44,6 +47,7 @@ module video_geom #(
 	input             hb_in,
 	input             vb_in,
 	input             shr_in,       // NEWVIDEO[7], synchronised to clk
+	input             pix_shr_in,   // 1 when rgb_in is an active SHR pixel
 	input             stretch_en,
 
 	output reg        ce_out,
@@ -69,16 +73,42 @@ reg  [9:0] wx;
 reg        hb_in_d;
 reg        line_shr_w;
 reg        shr_seen;
+reg        mid_shr_en;
+reg        mid_shr_end_en;
+reg  [9:0] mid_shr_wx;
+reg  [9:0] mid_shr_end_wx;
+reg        mid_iie_en;
+reg  [9:0] mid_iie_wx;
 wire [9:0] wx_now = (hb_in_d & ~hb_in) ? 10'd0 : wx + 10'd1;
 
 always @(posedge clk) if (ce_in) begin
 	hb_in_d <= hb_in;
 	wx      <= wx_now;
 	lbuf[wx_now] <= rgb_in;
+	if (wx_now == 10'd0) begin
+		mid_shr_en     <= 1'b0;
+		mid_shr_end_en <= 1'b0;
+		mid_iie_en     <= 1'b0;
+	end
 	// Sample NEWVIDEO[7] up through wx=44 (before SHR_X0=52 and before delayed
-	// rx_start at L=48) so HBL / early-left-border raster splits take effect
+	// rx_start at L=88) so HBL / early-left-border raster splits take effect
 	// on the very scanline where NEWVIDEO[7] is toggled.
-	if (wx_now <= 10'd44) line_shr_w <= shr_in;
+	if (wx_now <= 10'd44) begin
+		line_shr_w <= shr_in;
+	end else if (!line_shr_w) begin
+		if (!mid_shr_en && pix_shr_in) begin
+			mid_shr_en <= 1'b1;
+			mid_shr_wx <= wx_now;
+		end else if (mid_shr_en && !mid_shr_end_en && !pix_shr_in) begin
+			mid_shr_end_en <= 1'b1;
+			mid_shr_end_wx <= wx_now;
+		end
+	end else begin
+		if (!mid_iie_en && (wx_now >= SHR_X0) && (wx_now < SHR_END) && !pix_shr_in) begin
+			mid_iie_en <= 1'b1;
+			mid_iie_wx <= wx_now;
+		end
+	end
 end
 
 // ---------------- sync / blank delay, L machine pixels ----------------
@@ -118,16 +148,28 @@ reg  [2:0] cc;               // clocks since ce_in
 wire       pre_rst  = (rx == WIN_L - 10'd1) && (cc >= 3'd3);
 wire       shr_rst  = ce_in && (rx_now == WIN_L);
 wire       shr_tick = shr_rst || (t7 == 3'd6 && !pre_rst);
-wire [9:0] n_emit   = shr_rst ? 10'd0 : n;
-
-// SHR address for output pixel n_emit: the picture is read 1:1, the border is
-// resampled by time, and an Apple II line in an SHR frame is resampled by time.
-wire [12:0] n7    = {3'd0, n_emit} * 13'd7;
-wire  [9:0] t_x   = WIN_L + n7[12:3];            // VGC x at the same moment
-wire  [9:0] shr_a = (n_emit < SHR_PL) ? ((t_x < SHR_X0) ? t_x : SHR_X0 - 10'd1) :
-                    (n_emit < SHR_PR) ? (n_emit - (SHR_PL - SHR_X0)) :
-                                        ((t_x >= SHR_END) ? t_x : SHR_END);
-wire  [9:0] line_a = line_shr_r ? shr_a : t_x;
+// Pre-compute SHR / hybrid read address from registered `n` and `mid_shr_cnt`
+// across the 6 idle clk cycles (t7 = 0..5) between shr_tick pulses; on shr_rst
+// (n_emit == 0), output pixel 0 always addresses WIN_L (x = 8) with blank = 0.
+reg  [9:0] mid_shr_cnt;
+wire [12:0] n7_n       = {3'd0, n} * 13'd7;
+wire  [9:0] t_x_n      = WIN_L + n7_n[12:3];
+wire  [9:0] shr_a_n    = (n < SHR_PL) ? ((t_x_n < SHR_X0) ? t_x_n : SHR_X0 - 10'd1) :
+                         (n < SHR_PR) ? (n - (SHR_PL - SHR_X0)) :
+                                        ((t_x_n >= SHR_END) ? t_x_n : SHR_END);
+wire        in_mid_n   = !line_shr_r && mid_shr_en && (t_x_n >= mid_shr_wx);
+wire  [9:0] mid_shr_pn = mid_shr_wx + mid_shr_cnt;
+wire  [9:0] mid_shr_an = ((n < SHR_PR) && (!mid_shr_end_en || (mid_shr_pn < mid_shr_end_wx)))
+                       ? mid_shr_pn
+                       : (mid_shr_end_en ? mid_shr_end_wx : t_x_n);
+wire  [9:0] mid_iie_an = (t_x_n < mid_iie_wx)
+                       ? ((shr_a_n < mid_iie_wx) ? shr_a_n : (mid_iie_wx - 10'd1))
+                       : t_x_n;
+wire  [9:0] line_a_n   = line_shr_r ? (mid_iie_en ? mid_iie_an : shr_a_n)
+                                    : (in_mid_n ? mid_shr_an : t_x_n);
+reg   [9:0] pre_line_a;
+reg         pre_in_mid_shr;
+reg         pre_n_blank;
 
 // Transitional 1-frame SHR-in-Apple-II-frame mapping (before vsync promotes
 // shr_frame to 1 when an Apple-II-top / SHR-bottom split screen begins):
@@ -139,8 +181,11 @@ wire  [9:0] shr_in_iie_a = (rx_now < 10'd92)  ? ((rx_now < SHR_X0) ? rx_now : SH
                                                 ((rx_now >= SHR_END) ? rx_now : SHR_END);
 
 always @(posedge clk) begin
-	s1_fire <= 1'b0;
-	cc <= ce_in ? 3'd0 : cc + 3'd1;
+	s1_fire        <= 1'b0;
+	cc             <= ce_in ? 3'd0 : cc + 3'd1;
+	pre_line_a     <= line_a_n;
+	pre_in_mid_shr <= in_mid_n;
+	pre_n_blank    <= (n >= SHR_W);
 
 	if (ce_in) begin
 		d_hb_prev <= d_hb;
@@ -151,14 +196,14 @@ always @(posedge clk) begin
 		else if (rx_now < 10'd652)
 			iie_shr_acc <= iie_shr_acc + 19'd585; // 585/512 ~= 8/7 (559 -> 638)
 		if (rx_now == 10'd0) line_shr_r <= line_shr_w;
-		shr_req   <= stretch_en & (shr_in | shr_seen);
+		shr_req   <= stretch_en & (shr_in | pix_shr_in | shr_seen);
 		if (d_vs & ~d_vs_prev) begin
 			// Promote frame to 16.36 MHz (832 px) whenever ANY visible scanline
 			// in the frame uses SHR, so Apple-II-top / SHR-bottom split screens
 			// (where NEWVIDEO[7]==0 during VBL/vsync) get 1:1 SHR pixels too.
 			shr_frame <= shr_req;
-			shr_seen  <= ~vb_in & shr_in;
-		end else if (~vb_in & shr_in) begin
+			shr_seen  <= ~vb_in & (shr_in | pix_shr_in);
+		end else if (~vb_in & (shr_in | pix_shr_in)) begin
 			shr_seen  <= 1'b1;
 		end
 	end
@@ -177,10 +222,17 @@ always @(posedge clk) begin
 		t7 <= (shr_rst || t7 == 3'd6) ? 3'd0 : t7 + 3'd1;
 		if (shr_tick) begin
 			s1_fire  <= 1'b1;
-			s1_addr  <= line_a;
+			s1_addr  <= shr_rst ? WIN_L : pre_line_a;
 			s1_sync  <= {d_hs, d_vs, d_hb, d_vb};
-			s1_blank <= (n_emit >= SHR_W);
-			if (n_emit != 10'd1023) n <= n_emit + 10'd1;
+			s1_blank <= shr_rst ? 1'b0  : pre_n_blank;
+			if (shr_rst)
+				n <= 10'd1;
+			else if (n != 10'd1023)
+				n <= n + 10'd1;
+			if (shr_rst)
+				mid_shr_cnt <= 10'd0;
+			else if (pre_in_mid_shr && (mid_shr_cnt != 10'd1023))
+				mid_shr_cnt <= mid_shr_cnt + 10'd1;
 		end
 	end
 end

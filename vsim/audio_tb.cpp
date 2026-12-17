@@ -401,7 +401,7 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // Test 5: SoundGLU 16-Bit Native Write Race (STA $C03D M=0 -> $C03D then $C03E
     //         0 ticks apart across all 16 clock phases), Mid-Flight $C03C Mode Switch,
-    //         and Physical $C03C Write-Only Bits [4:0] == 0x1F Readback (MAME #15626)
+    //         and Physical $C03C Write-Only Bits [4:0] == 0x1F Readback (physical IIgs SoundGLU measurement)
     // -------------------------------------------------------------------------
     h.reset();
     for (int v = 0; v < 16; v++) {

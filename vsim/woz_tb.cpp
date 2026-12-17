@@ -19,6 +19,7 @@
 #include <vector>
 #include "Vwoz_top.h"
 #include "verilated.h"
+#include "sim/iigs_fmt.h"
 
 static Vwoz_top* dut = nullptr;
 static int failures = 0;
@@ -483,6 +484,101 @@ static void test_woz_controller() {
     std::printf("  PASS: WOZ1 256B-offset save, quarter-track 0-SD cache hit, FLUX write guard & 35KB ping-pong\n");
 }
 
+static void test_woz_sync_phase_and_400k_35() {
+    // 1) Verify INFO[3] (synchronized == 1 vs 0) parsing in woz_floppy_controller
+    dut->woz_img_mounted = 0;
+    step_with_sd(); step_with_sd();
+    build_woz1_image();
+    sd_disk[20 + 3] = 1; // INFO chunk starts at offset 20 (12 + 8): byte 3 = synchronized
+    dut->woz_img_size = sd_disk.size();
+    dut->woz_track_id = 0;
+    dut->woz_img_mounted = 1;
+    dut->woz_active = 1;
+    int guard = 0;
+    while (!dut->woz_ready && guard < 200000) { step_with_sd(); guard++; }
+    CHECK(dut->woz_ready == 1 && dut->woz_sync == 1,
+          "INFO[3]==1 failed to assert disk_synchronized (ready=%d sync=%d)", dut->woz_ready, dut->woz_sync);
+
+    dut->woz_img_mounted = 0;
+    step_with_sd(); step_with_sd();
+    sd_disk[20 + 3] = 0;
+    dut->woz_img_mounted = 1;
+    guard = 0;
+    while (!dut->woz_ready && guard < 200000) { step_with_sd(); guard++; }
+    CHECK(dut->woz_ready == 1 && dut->woz_sync == 0,
+          "INFO[3]==0 failed to clear disk_synchronized (sync=%d)", dut->woz_sync);
+
+    // 2) Verify flux_drive 0-DSP proportional cross-track angular phase scaling + unmapped half-track persistence
+    dut->reset = 1;
+    dut->fd_motor_on = 0; dut->fd_sync_en = 1;
+    dut->fd_track_loaded = 1; dut->fd_load_complete = 0; dut->fd_bit_count = 50200;
+    for (int i = 0; i < 8; i++) tick();
+    dut->reset = 0;
+    dut->fd_motor_on = 1;
+    // Spin up 5.25" drive until fd_drive_ready rises (resets bit_position to 0)
+    guard = 0;
+    while (!dut->fd_drive_ready && guard < 4000000) { tick(); guard++; }
+    CHECK(dut->fd_drive_ready == 1, "flux_drive failed to reach drive_ready");
+    // Advance spindle to ~75% of Track A (37,650 / 50,200 bits; 56 clocks/bit)
+    guard = 0;
+    while (dut->fd_bit_pos < 37650 && guard < 3000000) { tick(); guard++; }
+    CHECK(dut->fd_bit_pos == 37650, "Expected fd_bit_pos=37650, got %u", dut->fd_bit_pos);
+
+    // Simulate stepping across an unmapped half-track (TRACK_BIT_COUNT=0, TRACK_LOADED=0) for 10 bit cells (560 clks)
+    dut->fd_track_loaded = 0;
+    dut->fd_bit_count = 0;
+    for (int i = 0; i < 560; i++) tick();
+    uint32_t pos_mid_seek = dut->fd_bit_pos;
+    CHECK(pos_mid_seek >= 37659 && pos_mid_seek <= 37661,
+          "Spindle froze during !TRACK_LOADED unmapped seek: pos=%u (exp ~37660)", pos_mid_seek);
+
+    // Arrive on synchronized Track B with different bit count (51,400 bits/rev)
+    dut->fd_bit_count = 51400;
+    dut->fd_track_loaded = 1;
+    dut->fd_load_complete = 1;
+    tick();
+    dut->fd_load_complete = 0;
+    // Allow 36 clocks (< 1 bit cell) for the 34-clock 0-DSP proportional divider to finish
+    for (int i = 0; i < 36; i++) tick();
+    uint32_t exp_scaled = (uint32_t)(((uint64_t)pos_mid_seek * 51400ULL) / 50200ULL);
+    int32_t diff = (int32_t)dut->fd_bit_pos - (int32_t)exp_scaled;
+    CHECK(diff >= 0 && diff <= 2,
+          "INFO[3] proportional cross-track phase mismatch: got %u exp %u (unscaled would be %u)",
+          dut->fd_bit_pos, exp_scaled, pos_mid_seek);
+
+    // 3) Verify 400K single-sided 3.5" (409,600 B, INFO[37]=1, GCR fmt=0x02, Side 1 TMAP=0xFF) encode/decode/classify
+    std::vector<uint8_t> po400(A2_35_SS_IMAGE_SIZE);
+    for (size_t b = 0; b < 800; b++)
+        for (size_t j = 0; j < 512; j++)
+            po400[b * 512 + j] = (uint8_t)((b * 37 + j * 13 + 0x5A) & 0xFF);
+
+    CHECK(iigs_classify(po400.data(), po400.size(), po400.size(), "dsk") == DC_FLOPPY_35,
+          "Raw 400K image did not classify as DC_FLOPPY_35");
+    std::vector<uint8_t> dc400(84 + A2_35_SS_IMAGE_SIZE);
+    size_t dc_len = dc42_build(dc400.data(), dc400.size(), po400.data(), A2_35_SS_IMAGE_SIZE, 0x02, "SS400K");
+    CHECK(dc_len == 84 + A2_35_SS_IMAGE_SIZE &&
+          iigs_classify(dc400.data(), 128, dc_len, "dc42") == DC_FLOPPY_35,
+          "400K DC42 image failed build/classify");
+
+    std::vector<uint8_t> woz400(1536 * 1024);
+    size_t w400_sz = a2_po_to_woz35_sized(woz400.data(), woz400.size(), po400.data(), po400.size());
+    CHECK(w400_sz > 1536, "a2_po_to_woz35_sized failed on 400K image");
+    // INFO[37] (offset 20 + 37 = 57) == 1 (single-sided); TMAP (offset 88) even=0..79, odd=0xFF
+    CHECK(woz400[20 + 37] == 1, "400K WOZ2 INFO[37] disk_sides=%u (exp 1)", woz400[20 + 37]);
+    bool tmap_ok = true;
+    for (int t = 0; t < 80; t++) {
+        if (woz400[88 + 2 * t] != (uint8_t)t || woz400[88 + 2 * t + 1] != 0xFF) tmap_ok = false;
+    }
+    CHECK(tmap_ok, "400K WOZ2 TMAP did not leave Side 1 (odd tracks) unmapped (0xFF)");
+
+    std::vector<uint8_t> roundtrip400(A2_35_SS_IMAGE_SIZE, 0);
+    CHECK(a2_woz35_to_po(roundtrip400.data(), woz400.data(), w400_sz) == 1 &&
+          memcmp(roundtrip400.data(), po400.data(), A2_35_SS_IMAGE_SIZE) == 0,
+          "400K single-sided WOZ2 -> ProDOS round-trip mismatch!");
+
+    std::printf("  PASS: WOZ INFO[3] synchronized cross-track phase scaling & 400K single-sided 3.5\" GCR ($02) round-trip\n");
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     dut = new Vwoz_top;
@@ -494,10 +590,13 @@ int main(int argc, char** argv) {
     dut->woz_img_mounted = 0; dut->woz_img_readonly = 0; dut->woz_img_size = 0;
     dut->woz_track_id = 0; dut->woz_active = 0; dut->woz_bit_addr = 0;
     dut->woz_bit_data_in = 0; dut->woz_bit_we = 0; dut->woz_bit_wr_addr = 0;
+    dut->fd_motor_on = 0; dut->fd_sync_en = 0; dut->fd_track_loaded = 0;
+    dut->fd_load_complete = 0; dut->fd_bit_count = 0;
 
     std::printf("Running standalone TWGS 0-BRAM & WOZ 16KB/ping-pong unit tests...\n");
     test_twgs_zero_bram_windows();
     test_woz_controller();
+    test_woz_sync_phase_and_400k_35();
 
     delete dut;
     std::printf("woz_tb: TOTAL %llu checks, %d failures -> %s\n",

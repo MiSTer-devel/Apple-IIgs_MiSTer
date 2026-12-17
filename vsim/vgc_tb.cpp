@@ -1036,6 +1036,138 @@ static void test_phase4_dhgr_composite_shr640_and_pal() {
     std::printf("  PASS: Wave 3 unified VGC RGB/NTSC palette, 40/80-col NTSC text stems, 4-tap SHR640 dither, 0-hole split & late-HBL SHR prefetch\n");
 }
 
+// 12. Mid-scanline hybrid IIe <-> SHR beam-racing through video_geom (114.55 MHz) & mid-cell switch latching
+static void test_mid_scanline_hybrid_beam_race() {
+    init_defaults();
+    dut->BORDERCOLOR = 0x1; // Deep Red border (DD0033)
+    dut->TEXTG = 0; dut->HIRES_MODE = 0; dut->EIGHTYCOL = 0; dut->AN3 = 1;
+    // Fill Apple II Lo-Res page 1 with Light Green (0xCC -> 11DD00) and page 2 with Aqua (0xEE -> 44FF99)
+    for (int a = 0x0400; a < 0x0800; a++) write_slow(false, a, 0xCC);
+    for (int a = 0x0800; a < 0x0C00; a++) write_slow(false, a, 0xEE);
+    // Fill Hi-Res page 1 with White (0x7F -> FFFFFF)
+    for (int a = 0x2000; a < 0x4000; a++) write_slow(false, a, 0x7F);
+
+    // Initialize SHR Aux RAM: palette 0 color 0 = Purple (0xD2D -> DD22DD), color 1 = Orange (0xF60 -> FF6600)
+    // Bytes 0..39 on each SHR line = 0x00 (Purple), bytes 40..159 = 0x11 (Orange)!
+    // Thus a quarter-screen IIe->SHR split at Mega II col 10 (H=224 -> SHR px 160 -> byte 40) MUST show Orange (not Purple byte 0)!
+    dut->NEWVIDEO = 0x41;
+    write_slow(true, 0x9E00, 0x2D); write_slow(true, 0x9E01, 0x0D); // Color 0 = DD22DD
+    write_slow(true, 0x9E02, 0x60); write_slow(true, 0x9E03, 0x0F); // Color 1 = FF6600
+    for (int y = 0; y < 200; y++) {
+        write_slow(true, 0x9D00 + y, 0x00); // 320 mode, palette 0
+        for (int b = 0; b < 160; b++)
+            write_slow(true, 0x2000 + y * 160 + b, (b < 40) ? 0x00 : 0x11);
+    }
+    dut->NEWVIDEO = 0x01;
+
+    auto step_pix_with_geom = [&](auto&& on_geo_pix) {
+        step_pix();
+        for (int k = 0; k < 8; k++) {
+            dut->geo_ce_in = (k == 0) ? 1 : 0;
+            dut->clk_114 = 0; dut->eval();
+            dut->clk_114 = 1; dut->eval();
+            if (dut->geo_ce_out)
+                on_geo_pix(dut->geo_rgb_out, dut->geo_hb_out != 0, dut->geo_vb_out != 0);
+        }
+        dut->geo_ce_in = 0;
+    };
+
+    // Run 3 frames:
+    // - Lines 0..99:   start in IIe Lo-Res (NEWVIDEO[7]=0), flip NEWVIDEO[7] 0->1 mid-line at H=224 (col 10), back to 0 at H=730!
+    // - Lines 100..199: start in SHR (NEWVIDEO[7]=1 at H=745 of prev line), flip NEWVIDEO[7] 1->0 mid-line at H=364 (col 20)!
+    seek_hv(480, 0);
+    std::vector<uint32_t> iie_to_shr_line, shr_to_iie_line;
+    bool prev_hb = true;
+    std::vector<uint32_t> cur_de;
+
+    for (int frame = 0; frame < 3; frame++) {
+        for (int line = 0; line < 262; line++) {
+            int cur_v = dut->V;
+            for (int h = 0; h < 912; h++) {
+                if (cur_v >= 256 && cur_v < 356) {
+                    if (dut->H == 224) dut->NEWVIDEO = 0xC1; // Mid-line IIe -> SHR at quarter-screen col 10
+                    if (dut->H == 730) dut->NEWVIDEO = 0x01;
+                } else if (cur_v >= 356 && cur_v < 456) {
+                    if (dut->H == 364) dut->NEWVIDEO = 0x01; // Mid-line SHR -> IIe at midpoint col 20
+                }
+                if (dut->H == 745) {
+                    if (dut->V >= (255 + 100) && dut->V < (255 + 200))
+                        dut->NEWVIDEO = 0xC1;
+                    else
+                        dut->NEWVIDEO = 0x01;
+                }
+                step_pix_with_geom([&](uint32_t rgb, bool hb, bool vb) {
+                    if (!hb && !vb) {
+                        cur_de.push_back(rgb);
+                    } else if (hb && !prev_hb && !cur_de.empty()) {
+                        if (frame == 2 && cur_v == (256 + 40))  iie_to_shr_line = cur_de;
+                        if (frame == 2 && cur_v == (256 + 140)) shr_to_iie_line = cur_de;
+                        cur_de.clear();
+                    }
+                    prev_hb = hb;
+                });
+            }
+        }
+    }
+
+    CHECK(dut->geo_shr_frame == 1 && iie_to_shr_line.size() == 832 && shr_to_iie_line.size() == 832,
+          "Mid-line hybrid DE line sizes got IIe->SHR=%zu SHR->IIe=%zu shr_frame=%u (exp 832, 832, 1)",
+          iie_to_shr_line.size(), shr_to_iie_line.size(), dut->geo_shr_frame);
+    if (iie_to_shr_line.size() == 832 && shr_to_iie_line.size() == 832) {
+        // 1) IIe -> SHR at col 10: 96px red border, ~160px Green (11DD00), ~480px Orange (FF6600, byte >= 40 -> 0 Purple!), 96px red border, 0 active red holes!
+        int g1 = 0, o1 = 0, p1 = 0, holes1 = 0;
+        for (int x = 96; x < 736; x++) {
+            uint32_t c = iie_to_shr_line[x];
+            if (c == 0x11DD00) g1++;
+            else if (c == 0xFF6600) o1++;
+            else if (c == 0xDD22DD) p1++;
+            else if (c == 0xDD0033) holes1++;
+        }
+        CHECK(iie_to_shr_line[95] == 0xDD0033 && iie_to_shr_line[96] == 0x11DD00 &&
+              iie_to_shr_line[735] == 0xFF6600 && iie_to_shr_line[736] == 0xDD0033 &&
+              holes1 == 0 && p1 == 4 && g1 >= 155 && g1 <= 160 && o1 >= 478 && o1 <= 482,
+              "Mid-line IIe->SHR geometry mismatch: [95]=%06X [96]=%06X [735]=%06X [736]=%06X g=%d o=%d p=%d holes=%d",
+              iie_to_shr_line[95], iie_to_shr_line[96], iie_to_shr_line[735], iie_to_shr_line[736], g1, o1, p1, holes1);
+
+        // 2) SHR -> IIe at col 20: 96px red border, first 160px Purple (DD22DD), next ~160px Orange (FF6600), right ~320px Green (11DD00), 96px red border, 0 holes!
+        int p2 = 0, o2 = 0, g2 = 0, holes2 = 0;
+        for (int x = 96; x < 736; x++) {
+            uint32_t c = shr_to_iie_line[x];
+            if (c == 0xDD22DD) p2++;
+            else if (c == 0xFF6600) o2++;
+            else if (c == 0x11DD00) g2++;
+            else if (c == 0xDD0033) holes2++;
+        }
+        CHECK(shr_to_iie_line[95] == 0xDD0033 && shr_to_iie_line[96] == 0xDD22DD &&
+              shr_to_iie_line[735] == 0x11DD00 && shr_to_iie_line[736] == 0xDD0033 &&
+              holes2 == 0 && p2 == 160 && o2 >= 155 && o2 <= 170 && g2 >= 310 && g2 <= 325,
+              "Mid-line SHR->IIe geometry mismatch: [95]=%06X [96]=%06X [735]=%06X [736]=%06X p=%d o=%d g=%d holes=%d",
+              shr_to_iie_line[95], shr_to_iie_line[96], shr_to_iie_line[735], shr_to_iie_line[736], p2, o2, g2, holes2);
+    }
+
+    // 3) Mid-character (m2_sub == 5, H = 84 + 10*14 + 5 = 229) PAGE2 & HIRES_MODE switch latching:
+    // Flipping PAGE2 (0->1) at H=229 must complete all 14 dots of col 10 in Green (11DD00) before switching cleanly
+    // to Aqua (44FF99) on the exact character boundary (col 11 -> output H = 92 + 11*14 = 246), with 0 border holes!
+    dut->NEWVIDEO = 0x01;
+    dut->PAGE2 = 0; dut->HIRES_MODE = 0; dut->TEXTG = 0; dut->STORE80 = 0;
+    seek_hv(256, 0);
+    std::vector<uint32_t> mid_cell(912, 0);
+    for (int h = 0; h < 912; h++) {
+        if (dut->H == 229) dut->PAGE2 = 1; // m2_sub == 5 inside col 10!
+        mid_cell[dut->H] = rgb24();
+        step_pix();
+    }
+    int cell10_green = 0, cell11_aqua = 0, cell_holes = 0;
+    for (int h = 92 + 10 * 14; h < 92 + 11 * 14; h++) if (mid_cell[h] == 0x11DD00) cell10_green++;
+    for (int h = 92 + 11 * 14; h < 92 + 12 * 14; h++) if (mid_cell[h] == 0x44FF99) cell11_aqua++;
+    for (int h = 92; h < 652; h++) if (mid_cell[h] == 0xDD0033) cell_holes++;
+    CHECK(cell10_green == 14 && cell11_aqua == 14 && cell_holes == 0,
+          "Mid-character PAGE2 switch tore character cell: col10_green=%d (exp 14) col11_aqua=%d (exp 14) holes=%d",
+          cell10_green, cell11_aqua, cell_holes);
+
+    std::printf("  PASS: Mid-scanline hybrid IIe<->SHR beam-racing (video_geom 832px) & Mega II character-boundary switch latching\n");
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     dut = new Vvgc_top;
@@ -1054,6 +1186,7 @@ int main(int argc, char** argv) {
     test_video_geom_split_screen();
     test_mega2_vbl_irq_phase();
     test_phase4_dhgr_composite_shr640_and_pal();
+    test_mid_scanline_hybrid_beam_race();
 
     delete dut;
     if (failures == 0) {

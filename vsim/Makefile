@@ -246,7 +246,7 @@ ssctest:
 # Standalone TransWarp GS 0-BRAM diagnostic windows + WOZ 16KB/ping-pong unit test.
 woztest:
 	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl --top-module woz_top --Mdir ./obj_dir_woz -CFLAGS "-O2" \
-		rtl/woz_top.sv ../rtl/bram.sv ../rtl/twgs_regs.sv ../rtl/twgs_nvram.sv ../rtl/twgs_rom.sv ../rtl/twgs_card.sv ../rtl/woz_floppy_controller.sv woz_tb.cpp -o Vwoz_tb
+		rtl/woz_top.sv ../rtl/bram.sv ../rtl/twgs_regs.sv ../rtl/twgs_nvram.sv ../rtl/twgs_rom.sv ../rtl/twgs_card.sv ../rtl/flux_drive.v ../rtl/woz_floppy_controller.sv sim/iigs_fmt.cpp woz_tb.cpp -o Vwoz_tb
 	(cd obj_dir_woz; make -f Vwoz_top.mk)
 	./obj_dir_woz/Vwoz_tb
 
@@ -255,6 +255,10 @@ phasortest:
 	$V -cc --exe --top-module phasor --Mdir ./obj_dir_phasor -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" ../rtl/via6522.sv ../rtl/ay8913.sv ../rtl/ssi263.sv ../rtl/phasor.sv phasor_tb.cpp -o Vphasor_tb
 	(cd obj_dir_phasor; make -f Vphasor.mk)
 	./obj_dir_phasor/Vphasor_tb
+
+# Automated Apple IIgs ROM 01 & ROM 03 built-in diagnostic self-test + Mega II $C041/$C046/$C048 gate.
+selftest: $(EXE)
+	bash ./selftest.sh
 
 clean:
 	rm -f obj_dir/*

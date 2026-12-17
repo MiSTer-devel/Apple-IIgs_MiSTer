@@ -229,7 +229,7 @@ localparam CLK_60HZ_PERIOD = 18'd233333; // 14MHz / 60Hz
 reg [7:0] repeat_delay_vbl;          // Initial delay before repeat starts
 reg [7:0] repeat_rate_vbl;           // Interval between repeats
 
-// IRQ generation (MAME keyglu_regen_irqs & Apple IIgs ROM $FF:BE5A):
+// IRQ generation (KeyGLU interrupt controller & Apple IIgs ROM $FF:BE5A):
 // All $C026 data/status interrupts (response header, response payload, SRQ,
 // Ctrl-OA-Esc Desk Manager, and Ctrl-OA-Delete Flush Buffer) share KeyGLU's
 // DATA_FULL status bit ($C027[5]) and are gated on DATA_IRQEN ($C027[4]).

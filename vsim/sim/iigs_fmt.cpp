@@ -950,16 +950,16 @@ static const uint32_t zone_bits_35[5] = { 76928, 70592, 64192, 57856, 51456 };
 #define GAP1_LEAD_SYNC_35 128
 #define GAP3_SYNC_35      ((53 * 8) / 10)
 
-static void encode_track_35(BitW *w, int nt, const uint8_t *po)
+static void encode_track_35(BitW *w, int nt, const uint8_t *po, int sides)
 {
 	int region = region_of_track(nt);
 	int count = sectors_per_region_35[region];
 	uint32_t target_bits = zone_bits_35[region];
 	int ltrack = nt / 2;
 	int side = nt % 2;
-	int base = base_block_of_track(nt);
+	int base = (sides == 1) ? (base_block_of_track(nt & ~1) / 2) : base_block_of_track(nt);
 	uint8_t side_track64 = (uint8_t)((side << 5) | (ltrack >> 6));
-	uint8_t fmt = (uint8_t)(0x20 | 0x2);   // double-sided, interleave 2
+	uint8_t fmt = (uint8_t)(((sides == 2) ? 0x20 : 0x00) | 0x2);   // 0x22=800K 2-sided, 0x02=400K 1-sided, interleave 2
 
 	bw_byte(w, 0xff);
 	bw_sync(w, GAP1_LEAD_SYNC_35);
@@ -1000,8 +1000,10 @@ static void encode_track_35(BitW *w, int nt, const uint8_t *po)
 		bw_bits(w, 0x3ff, (int)(target_bits - w->bit));
 }
 
-size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
+size_t a2_po_to_woz35_sized(uint8_t *woz, size_t woz_cap, const uint8_t *po, size_t po_len)
 {
+	if (po_len != A2_35_IMAGE_SIZE && po_len != A2_35_SS_IMAGE_SIZE) return 0;
+	const int sides = (po_len == A2_35_SS_IMAGE_SIZE) ? 1 : 2;
 	const size_t bits_start = 1536;          // block 3
 	if (woz_cap < bits_start) return 0;
 	memset(woz, 0, bits_start);
@@ -1017,14 +1019,19 @@ size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
 	info[0] = 2; info[1] = 2;               // version, disk type 3.5"
 	memset(info + 5, ' ', 32);
 	memcpy(info + 5, "MiSTer IIgs easy-WOZ 3.5", 24);
-	info[37] = 2;                            // sides
+	info[37] = (uint8_t)sides;               // 1 = 400K single-sided, 2 = 800K double-sided
 	info[38] = 0;
 	info[39] = 16;                           // bit timing (2us)
 	p += WOZ_INFO_LEN;
 
-	// TMAP chunk (1:1 for 160 tracks)
+	// TMAP chunk (800K: 1:1 for 160 tracks; 400K: Side 0 -> 0..79, Side 1 -> 0xFF unmapped)
 	woz_put_chunk_hdr(p, "TMAP", WOZ_TMAP_LEN); p += 8;
-	for (int i = 0; i < WOZ_TMAP_LEN; i++) p[i] = (uint8_t)i;
+	for (int i = 0; i < WOZ_TMAP_LEN; i++) {
+		if (sides == 1)
+			p[i] = (i & 1) ? 0xFF : (uint8_t)(i / 2);
+		else
+			p[i] = (uint8_t)i;
+	}
 	p += WOZ_TMAP_LEN;
 
 	// TRKS chunk header (size filled after we know total BITS)
@@ -1035,10 +1042,12 @@ size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
 	static uint8_t tmp[16 * 1024];
 	int block = WOZ525_FIRST_BLOCK;
 	int largest = 0;
+	int trk_idx = 0;
 	for (int nt = 0; nt < NT35; nt++) {
+		if (sides == 1 && (nt & 1)) continue;
 		memset(tmp, 0, sizeof(tmp));
 		BitW w = { tmp, sizeof(tmp), 0 };
-		encode_track_35(&w, nt, po);
+		encode_track_35(&w, nt, po, sides);
 		uint32_t bits = w.bit;
 		uint32_t bytes = (bits + 7) / 8;
 		uint16_t blocks = (uint16_t)((bytes + A2_BLOCK_SIZE - 1) / A2_BLOCK_SIZE);
@@ -1047,7 +1056,8 @@ size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
 		memset(woz + off, 0, (size_t)blocks * A2_BLOCK_SIZE);
 		memcpy(woz + off, tmp, bytes);
 
-		uint8_t *e = trk_dir + nt * 8;
+		uint8_t *e = trk_dir + trk_idx * 8;
+		trk_idx++;
 		wr_le16(e + 0, (uint16_t)block);
 		wr_le16(e + 2, blocks);
 		wr_le32(e + 4, bits);
@@ -1065,12 +1075,25 @@ size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
 	return total;
 }
 
+size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
+{
+	return a2_po_to_woz35_sized(woz, woz_cap, po, A2_35_IMAGE_SIZE);
+}
+
 int a2_woz35_decode_track_masked(const uint8_t *woz, size_t woz_size, int nt, uint8_t *track_out,
                                  int *base_block, int *block_count, uint16_t *valid_mask)
 {
 	if (valid_mask) *valid_mask = 0;
 	init_from_gcr6();
 	if (nt < 0 || nt >= NT35) return 0;
+	uint32_t info_len = 0;
+	const uint8_t *info = woz_find_chunk(woz, woz_size, "INFO", &info_len);
+	int sides = (info && info_len >= 38 && info[37] == 1) ? 1 : 2;
+	if (sides == 1 && (nt & 1)) {
+		if (base_block)  *base_block = 0;
+		if (block_count) *block_count = 0;
+		return 0;
+	}
 	const uint8_t *tmap = woz_find_chunk(woz, woz_size, "TMAP", NULL);
 	const uint8_t *trks = woz_find_chunk(woz, woz_size, "TRKS", NULL);
 	if (!trks) return 0;
@@ -1089,7 +1112,7 @@ int a2_woz35_decode_track_masked(const uint8_t *woz, size_t woz_size, int nt, ui
 
 	uint8_t bytes[20 * 1024];
 	int n = frame_track(woz + off, bit_count, bytes, (int)sizeof(bytes));
-	int base = base_block_of_track(nt);
+	int base = (sides == 1) ? (base_block_of_track(nt & ~1) / 2) : base_block_of_track(nt);
 	int want = sectors_per_region_35[region_of_track(nt)];
 	int exp_trk  = nt / 2;
 	int exp_side = nt & 1;
@@ -1166,7 +1189,15 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *
                           int *base_block, int *block_count)
 {
 	if (nt < 0 || nt >= NT35) return 0;
-	int base = base_block_of_track(nt);
+	uint32_t info_len = 0;
+	const uint8_t *info = woz_find_chunk(woz, woz_size, "INFO", &info_len);
+	int sides = (info && info_len >= 38 && info[37] == 1) ? 1 : 2;
+	if (sides == 1 && (nt & 1)) {
+		if (base_block)  *base_block = 0;
+		if (block_count) *block_count = 0;
+		return 0;
+	}
+	int base = (sides == 1) ? (base_block_of_track(nt & ~1) / 2) : base_block_of_track(nt);
 	return a2_woz35_decode_track_masked(woz, woz_size, nt, po + (size_t)base * 512,
 	                                    base_block, block_count, NULL);
 }
@@ -1174,10 +1205,14 @@ int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *
 int a2_woz35_to_po(uint8_t *po, const uint8_t *woz, size_t woz_size)
 {
 	if (woz_disk_type(woz, woz_size) != 2) return 0;
+	uint32_t info_len = 0;
+	const uint8_t *info = woz_find_chunk(woz, woz_size, "INFO", &info_len);
+	int sides = (info && info_len >= 38 && info[37] == 1) ? 1 : 2;
+	int want_blocks = (sides == 1) ? (A2_35_SS_IMAGE_SIZE / 512) : (A2_35_IMAGE_SIZE / 512);
 	int placed = 0;
 	for (int nt = 0; nt < NT35; nt++)
 		placed += a2_woz35_decode_track(woz, woz_size, nt, po, NULL, NULL);
-	return placed == (A2_35_IMAGE_SIZE / 512) ? 1 : 0;
+	return placed == want_blocks ? 1 : 0;
 }
 
 // ===========================================================================
@@ -1195,7 +1230,7 @@ DiskClass iigs_classify(const uint8_t *buf, size_t buf_len, size_t image_size,
 	if (buf_len >= 64 && twomg_parse(buf, image_size, &m)) {
 		if (m.format == 2) return DC_FLOPPY_525;          // NIB payload
 		if (m.data_len == A2_525_IMAGE_SIZE) return DC_FLOPPY_525;
-		if (m.data_len == A2_35_IMAGE_SIZE)  return DC_FLOPPY_35;
+		if (m.data_len == A2_35_IMAGE_SIZE || m.data_len == A2_35_SS_IMAGE_SIZE) return DC_FLOPPY_35;
 		return DC_HDD;
 	}
 
@@ -1213,7 +1248,7 @@ DiskClass iigs_classify(const uint8_t *buf, size_t buf_len, size_t image_size,
 	if (image_size == A2_525_IMAGE_SIZE &&
 	    (ext_is_ascii(ext, "po") || ext_is_ascii(ext, "do") || ext_is_ascii(ext, "dsk")))
 		return DC_FLOPPY_525;
-	if (image_size == A2_35_IMAGE_SIZE)  return DC_FLOPPY_35;   // §4 edge: 800K assumed floppy
+	if (image_size == A2_35_IMAGE_SIZE || image_size == A2_35_SS_IMAGE_SIZE) return DC_FLOPPY_35;
 	if (ext_is_ascii(ext, "hdv") || ext_is_ascii(ext, "po")) return DC_HDD;
 	if (image_size > 0 && (image_size % A2_BLOCK_SIZE) == 0) return DC_HDD;
 	return DC_UNKNOWN;

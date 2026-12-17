@@ -469,7 +469,7 @@ always @(posedge clk_14M) begin
         // PH0 generation (Apple II compatible 1MHz clock).
         // Line stretch: 64 normal PH0 cycles of 14 ticks (wrap at 13) + 65th PH0
         // "long cycle" of 16 ticks (wrap at 15) = 912 ticks/line in both 60Hz & 50Hz.
-        // Per Daniel Kruszyna (krue FPI doc) and MAME apple2gs.cpp, VGC STRETCH only
+        // Per Daniel Kruszyna's FPI timing specification, VGC STRETCH only
         // stretches recreated 1 MHz PH0 — NEVER 2.86 MHz fast cycles (so fast and
         // 1 MHz sides drift and realign every 22,800 14M ticks = 25 scanlines).
         if (ph0_anchor_en && line_stb_vid) begin

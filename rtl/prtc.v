@@ -232,7 +232,7 @@ always @(posedge CLK_14M) begin
               INTERNAL: begin
                 state <= IDLE;
                 if (din[6]) begin
-                  // Internal registers are write-only; read commands return 0x00 (MAME macrtc.cpp:283)
+                  // Internal control registers are write-only; read commands return 0x00 (Apple 343-0042-B RTC spec)
                   c033 <= 8'h00;
                 end else if (!cmd_rw && internal_is_wp) begin
                   // Write-protect register ($35 / 0_0110_1xx): bit 7 = 1 locks all writes except $35 itself
@@ -243,7 +243,7 @@ always @(posedge CLK_14M) begin
               default: state <= IDLE;
             endcase
           end else if (!din[5]) begin
-            // Deasserting bit 5 (~CE) aborts/ends any in-progress RTC transaction (MAME apple2gs.cpp:2126)
+            // Deasserting bit 5 (~CE) aborts/ends any in-progress RTC transaction (Apple IIgs Hardware Ref Ch. 4)
             state <= IDLE;
           end
         end

@@ -4273,10 +4273,46 @@ bool screenshot_mode = false;
 // multiple Vemu instances in the same cwd without filename collisions.
 std::string screenshot_name_override = "";
 
-// Stop at frame functionality
-// ---------------------------
+// Stop at frame / stop-on-text functionality
+// ------------------------------------------
 int stop_at_frame = -1;
 bool stop_at_frame_enabled = false;
+std::string stop_on_text = "";
+
+static std::string read_apple2_text_screen() {
+	static const uint16_t row_base[24] = {
+		0x0400, 0x0480, 0x0500, 0x0580, 0x0600, 0x0680, 0x0700, 0x0780,
+		0x0428, 0x04A8, 0x0528, 0x05A8, 0x0628, 0x06A8, 0x0728, 0x07A8,
+		0x0450, 0x04D0, 0x0550, 0x05D0, 0x0650, 0x06D0, 0x0750, 0x07D0
+	};
+	const uint8_t* slowram = (const uint8_t*)&VERTOPINTERN->emu__DOT__iigs__DOT__slowram__DOT__ram;
+	const bool col80 = (VERTOPINTERN->emu__DOT__iigs__DOT__EIGHTYCOL != 0);
+	std::string out;
+	out.reserve(24 * 82);
+	auto decode_ch = [](uint8_t b) -> char {
+		uint8_t c = b & 0x7F;
+		if (c < 0x20) c += 0x40;
+		return (c >= 0x20 && c < 0x7F) ? (char)c : ' ';
+	};
+	for (int r = 0; r < 24; r++) {
+		uint16_t base = row_base[r];
+		for (int c = 0; c < 40; c++) {
+			if (col80) out.push_back(decode_ch(slowram[0x10000 + base + c]));
+			out.push_back(decode_ch(slowram[base + c]));
+		}
+		out.push_back('\n');
+	}
+	return out;
+}
+
+static bool text_contains_ci(const std::string& hay, const std::string& needle) {
+	if (needle.empty()) return false;
+	auto lower = [](std::string s) {
+		for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+		return s;
+	};
+	return lower(hay).find(lower(needle)) != std::string::npos;
+}
 
 // Reset at frame functionality (for testing reset)
 // ------------------------------------------------
@@ -4339,9 +4375,9 @@ static std::string prepareFloppyImage(const std::string& path) {
         TwoMG m; DC42 d;
         if (twomg_parse(raw.data(), raw.size(), &m)) { pay = raw.data() + m.data_offset; plen = m.data_len; }
         else if (dc42_parse(raw.data(), raw.size(), &d)) { pay = raw.data() + 84; plen = d.data_size; }
-        if (plen != A2_35_IMAGE_SIZE) return path;
+        if (plen != A2_35_IMAGE_SIZE && plen != A2_35_SS_IMAGE_SIZE) return path;
         woz.resize(2 * 1024 * 1024);
-        wn = a2_po_to_woz35(woz.data(), woz.size(), pay);
+        wn = a2_po_to_woz35_sized(woz.data(), woz.size(), pay, plen);
     } else if (cls == DC_FLOPPY_525) {
         const uint8_t* pay = raw.data();
         size_t plen = raw.size();
@@ -4849,6 +4885,8 @@ void show_help() {
 	printf("                                Fast cycles only; I/O + banks E0/E1 stay 1 MHz (ZipGS-style).\n");
 	printf("                                Shares state with the ZipGS $C058-$C05F software interface.\n");
 	printf("  --no-cpu-log                  Disable CPU log storage in memory (saves memory)\n");
+	printf("  --no-trace / --quiet          Suppress per-instruction CPU stdout trace (much faster)\n");
+	printf("  --stop-on-text <str>          Exit 0 when Apple II text screen contains <str> (else 1 at stop frame)\n");
 	printf("  --fixed-time [epoch]          Deterministic RTC (default 1986-09-15); for regression\n");
 	printf("  --quiet                       Suppress CPU instruction trace to stdout (faster)\n");
 	printf("  --trace-after <frame>         Quiet until <frame>, then print the CPU trace\n");
@@ -5225,9 +5263,12 @@ int main(int argc, char** argv, char** env) {
 			trace_after_frame = atoi(argv[++i]);
 			quiet_mode = true;
 			printf("CPU trace suppressed until frame %d\n", trace_after_frame);
-		} else if (strcmp(argv[i], "--quiet") == 0) {
+		} else if (strcmp(argv[i], "--quiet") == 0 || strcmp(argv[i], "--no-trace") == 0) {
 			quiet_mode = true;
 			printf("Quiet mode enabled - CPU instruction trace suppressed\n");
+		} else if (strcmp(argv[i], "--stop-on-text") == 0 && i + 1 < argc) {
+			stop_on_text = argv[++i];
+			printf("Will stop with exit 0 when text screen contains: \"%s\"\n", stop_on_text.c_str());
 		} else if (strcmp(argv[i], "--debug-watch") == 0) {
 			debug_watchpoints = true;
 			printf("Forensic debug watchpoints enabled\n");
@@ -5764,8 +5805,37 @@ int main(int argc, char** argv, char** env) {
                    reset_pending_cold = reset_at_frame_cold ? 1 : 0;
                    reset_at_frame_enabled = false;  // Only trigger once
                }
+               if (!stop_on_text.empty()) {
+                   std::string scr = read_apple2_text_screen();
+                   if (text_contains_ci(scr, stop_on_text)) {
+                       printf("Matched --stop-on-text \"%s\" at frame %d!\n%s",
+                              stop_on_text.c_str(), video.count_frame, scr.c_str());
+                       fflush(stdout);
+                       if (g_beam_csv) { fflush(g_beam_csv); fclose(g_beam_csv); g_beam_csv = nullptr; }
+                       return 0;
+                   }
+                   if ((video.count_frame % 200) == 0) {
+                       printf("[frame %d] waiting for \"%s\"...\n", video.count_frame, stop_on_text.c_str());
+                       for (size_t pos = 0; pos < scr.size(); ) {
+                           size_t nl = scr.find('\n', pos);
+                           if (nl == std::string::npos) nl = scr.size();
+                           std::string ln = scr.substr(pos, nl - pos);
+                           if (ln.find_first_not_of(' ') != std::string::npos)
+                               printf("  | %s\n", ln.c_str());
+                           pos = nl + 1;
+                       }
+                       fflush(stdout);
+                   }
+               }
                // Stop at frame
                if (stop_at_frame_enabled && video.count_frame >= stop_at_frame) {
+                   if (!stop_on_text.empty()) {
+                       std::string scr = read_apple2_text_screen();
+                       fprintf(stderr, "FAIL: Reached stop frame %d without matching \"%s\"! Screen:\n%s",
+                               stop_at_frame, stop_on_text.c_str(), scr.c_str());
+                       if (g_beam_csv) { fflush(g_beam_csv); fclose(g_beam_csv); g_beam_csv = nullptr; }
+                       return 1;
+                   }
                    printf("Reached stop frame %d, exiting...\n", stop_at_frame);
                    if (g_beam_csv) { fflush(g_beam_csv); fclose(g_beam_csv); g_beam_csv = nullptr; }
                    return 0;

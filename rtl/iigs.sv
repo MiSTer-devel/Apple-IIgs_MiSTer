@@ -58,6 +58,7 @@ module iigs
   output HS,
   output VS,
   output SHRG,       // NEWVIDEO[7]: Super Hi-Res on (for the MiSTer video_geom stage)
+  output PIX_SHR,    // 1 when {R,G,B} is an active SHR pixel (mid-line hybrid video_geom)
 
   output [15:0] AUDIO_L,
   output [15:0] AUDIO_R,
@@ -209,6 +210,7 @@ module iigs
    input  [31:0]      WOZ_TRACK3_FLUX_SIZE, // Size in bytes of flux data (when IS_FLUX)
    input  [31:0]      WOZ_TRACK3_FLUX_TOTAL_TICKS, // Sum of FLUX bytes for timing normalization
    input              WOZ_TRACK3_WP,        // Write-protected flag from WOZ INFO chunk
+   input              WOZ_TRACK3_SYNC,
    input              WOZ_TRACK3_EASY,      // Main_MiSTer synthesized 3.5" easy-WOZ
    output [7:0]       WOZ_TRACK3_BIT_DATA_IN, // Write byte to BRAM
    output             WOZ_TRACK3_BIT_WE,      // Write enable
@@ -227,6 +229,7 @@ module iigs
    input  [31:0]      WOZ_TRACK4_FLUX_SIZE,
    input  [31:0]      WOZ_TRACK4_FLUX_TOTAL_TICKS,
    input              WOZ_TRACK4_WP,
+   input              WOZ_TRACK4_SYNC,
    input              WOZ_TRACK4_EASY,
    output [7:0]       WOZ_TRACK4_BIT_DATA_IN,
    output             WOZ_TRACK4_BIT_WE,
@@ -245,6 +248,7 @@ module iigs
    input  [31:0]      WOZ_TRACK1_FLUX_SIZE,     // Size in bytes of flux data
    input  [31:0]      WOZ_TRACK1_FLUX_TOTAL_TICKS, // Sum of FLUX bytes for timing normalization
    input              WOZ_TRACK1_WP,            // Write-protected flag from WOZ INFO chunk
+   input              WOZ_TRACK1_SYNC,
    output [7:0]       WOZ_TRACK1_BIT_DATA_IN,   // Write byte to BRAM
    output             WOZ_TRACK1_BIT_WE,        // Write enable
    output [15:0]      WOZ_TRACK1_BIT_WR_ADDR,   // Write address (latched)
@@ -262,6 +266,7 @@ module iigs
    input  [31:0]      WOZ_TRACK2_FLUX_SIZE,
    input  [31:0]      WOZ_TRACK2_FLUX_TOTAL_TICKS,
    input              WOZ_TRACK2_WP,
+   input              WOZ_TRACK2_SYNC,
    output [7:0]       WOZ_TRACK2_BIT_DATA_IN,
    output             WOZ_TRACK2_BIT_WE,
    output [15:0]      WOZ_TRACK2_BIT_WR_ADDR,
@@ -1169,7 +1174,7 @@ module iigs
 `ifdef DEBUG_IRQ
               $display("INTEN: %02x -> %02x",INTEN,{INTEN[7:5],dout[4:0]});
 `endif
-              if (phi2) INTEN <= {INTEN[7:5],dout[4:0]};
+              if (phi2) INTEN <= {3'b000, dout[4:0]};
 `ifdef DEBUG_IRQ
               if (~dout[3]) $display("INTEN: VBL interrupt disabled, will be cleared centrally");
               if (~dout[4]) $display("INTEN: Quarter-second interrupt disabled, will be cleared centrally");
@@ -1991,7 +1996,8 @@ vgc vgc(
         .MONOCOLOR(MONOCOLOR),
         .LANGSEL(C02BVAL[3] ? C02BVAL[7:5] : 3'd0),
         .monitor_type(monitor_type),
-        .shr_bus_byte(shr_bus_byte)
+        .shr_bus_byte(shr_bus_byte),
+        .pix_shr(PIX_SHR)
 );
 
 
@@ -2249,7 +2255,7 @@ wire ready_out;
               );
   wire cpu_i_flag;
 
-  // Centralized Mega II & System IRQ management (MAME apple2gs.cpp):
+  // Centralized Mega II & System IRQ management (Apple IIgs Hardware Reference Ch. 6):
   //   - Mega II status flags in $C046 (bit 4 = QSEC, bit 3 = VBL) latch
   //     UNCONDITIONALLY on their hardware edges even when INTEN[4:3] == 0,
   //     and clear ONLY on $C047 (CLRVBLINT) read/write or hardware reset.
@@ -2269,11 +2275,16 @@ wire ready_out;
   reg        cpu_irq_prev = 1'b0;
 `endif
 
+  reg        an3_m2_prev = 1'b0;
+  reg        m2_an3_irq  = 1'b0;
+
   always @(posedge CLK_14M) begin
     if (reset) begin
       irq_pending        <= 16'h0000;
       vbl_irq_pulse_d    <= 1'b0;
       mega2_qsec_vbl_cnt <= 4'd0;
+      an3_m2_prev        <= 1'b0;
+      m2_an3_irq         <= 1'b0;
 `ifdef DEBUG_VERBOSE
       frame_count         <= 16'h0000;
       vgc_vbl_irq_pulse_d <= 1'b0;
@@ -2284,6 +2295,7 @@ wire ready_out;
 `endif
     end else begin
       vbl_irq_pulse_d <= vgc_vbl_irq_pulse;
+      an3_m2_prev     <= AN3;
 
 `ifdef DEBUG_VERBOSE
       vgc_vbl_irq_pulse_d <= vgc_vbl_irq_pulse;
@@ -2296,6 +2308,19 @@ wire ready_out;
         irq_pending[3] <= 1'b0;
         irq_pending[4] <= 1'b0;
       end
+
+      // $C048 (CLRXYINT) or $C046 (INTFLAG) read: clears Mega II mouse/AN3 edge latches
+      if (io_valid && phi2 && ((addr_bef[11:0] == 12'h048) || (!we && (addr_bef[11:0] == 12'h046)))) begin
+        irq_pending[1] <= 1'b0;
+        irq_pending[2] <= 1'b0;
+        m2_an3_irq     <= 1'b0;
+      end
+
+      // Mega II AN3 transition IRQ latch (enabled by $C041 bit 0):
+      if (!INTEN[0])
+        m2_an3_irq <= 1'b0;
+      else if (AN3 != an3_m2_prev)
+        m2_an3_irq <= 1'b1;
 
       // Mega II VBL status flag (bit 3) and VBL/16 Quarter-Second status flag (bit 4):
       // Phase-locked to the Mega II H_M2_WRAP VBL rising edge (scales automatically in 50Hz PAL).
@@ -2319,6 +2344,9 @@ wire ready_out;
 
   assign cpu_irq = (irq_pending[4] & INTEN[4]) |  // Mega II Quarter-Second (gated by $C041[4])
                    (irq_pending[3] & INTEN[3]) |  // Mega II VBL (gated by $C041[3])
+                   (irq_pending[2] & INTEN[2]) |  // Mega II Mouse Switch (gated by $C041[2])
+                   (irq_pending[1] & INTEN[1]) |  // Mega II Mouse Movement (gated by $C041[1])
+                   (m2_an3_irq     & INTEN[0]) |  // Mega II AN3 Transition (gated by $C041[0])
                    vgc_irq_active              |  // VGC scanline / 1-second ($C023)
                    (~scc_irq_n)                |  // Z8530 SCC
                    snd_irq                     |  // Ensoniq ES5503 DOC
@@ -2328,7 +2356,7 @@ wire ready_out;
                    phasor_irq;                    // Slot 4/5 Phasor / Mockingboard / Echo+ /IRQ
 
   always @(*) begin
-    INTFLAG = {2'b00, AN3, irq_pending[4:3], 2'b00, cpu_irq};
+    INTFLAG = {2'b00, AN3, irq_pending[4:3], irq_pending[2:1], cpu_irq};
   end
 
 
@@ -2460,6 +2488,7 @@ wire ready_out;
       .WOZ_TRACK3_FLUX_SIZE(WOZ_TRACK3_FLUX_SIZE),
       .WOZ_TRACK3_FLUX_TOTAL_TICKS(WOZ_TRACK3_FLUX_TOTAL_TICKS),
       .WOZ_TRACK3_WP(WOZ_TRACK3_WP),
+      .WOZ_TRACK3_SYNC(WOZ_TRACK3_SYNC),
       .WOZ_TRACK3_EASY(WOZ_TRACK3_EASY),
       .WOZ_TRACK3_BIT_DATA_IN(WOZ_TRACK3_BIT_DATA_IN),
       .WOZ_TRACK3_BIT_WE(WOZ_TRACK3_BIT_WE),
@@ -2477,6 +2506,7 @@ wire ready_out;
       .WOZ_TRACK4_FLUX_SIZE(WOZ_TRACK4_FLUX_SIZE),
       .WOZ_TRACK4_FLUX_TOTAL_TICKS(WOZ_TRACK4_FLUX_TOTAL_TICKS),
       .WOZ_TRACK4_WP(WOZ_TRACK4_WP),
+      .WOZ_TRACK4_SYNC(WOZ_TRACK4_SYNC),
       .WOZ_TRACK4_EASY(WOZ_TRACK4_EASY),
       .WOZ_TRACK4_BIT_DATA_IN(WOZ_TRACK4_BIT_DATA_IN),
       .WOZ_TRACK4_BIT_WE(WOZ_TRACK4_BIT_WE),
@@ -2494,6 +2524,7 @@ wire ready_out;
       .WOZ_TRACK1_FLUX_SIZE(WOZ_TRACK1_FLUX_SIZE),
       .WOZ_TRACK1_FLUX_TOTAL_TICKS(WOZ_TRACK1_FLUX_TOTAL_TICKS),
       .WOZ_TRACK1_WP(WOZ_TRACK1_WP),
+      .WOZ_TRACK1_SYNC(WOZ_TRACK1_SYNC),
       .WOZ_TRACK1_BIT_DATA_IN(WOZ_TRACK1_BIT_DATA_IN),
       .WOZ_TRACK1_BIT_WE(WOZ_TRACK1_BIT_WE),
       .WOZ_TRACK1_BIT_WR_ADDR(WOZ_TRACK1_BIT_WR_ADDR),
@@ -2510,6 +2541,7 @@ wire ready_out;
       .WOZ_TRACK2_FLUX_SIZE(WOZ_TRACK2_FLUX_SIZE),
       .WOZ_TRACK2_FLUX_TOTAL_TICKS(WOZ_TRACK2_FLUX_TOTAL_TICKS),
       .WOZ_TRACK2_WP(WOZ_TRACK2_WP),
+      .WOZ_TRACK2_SYNC(WOZ_TRACK2_SYNC),
       .WOZ_TRACK2_BIT_DATA_IN(WOZ_TRACK2_BIT_DATA_IN),
       .WOZ_TRACK2_BIT_WE(WOZ_TRACK2_BIT_WE),
       .WOZ_TRACK2_BIT_WR_ADDR(WOZ_TRACK2_BIT_WR_ADDR),
@@ -3299,7 +3331,7 @@ reg [15:0] counter_holdoff;
 reg [19:0] slot_holdoff;
 always @(posedge CLK_14M) begin
   // Writing any $C058-$C05F on ZipGS cancels any temporary delay currently in progress
-  // (Zip Technology Oct 1990 register spec & MAME PR #15387 physical ZipGSX verification:
+  // (Zip Technology Oct 1990 register spec & physical ZipGSX hardware verification:
   // ZipGS shares a ~52.0 ms monostable timer for speaker and slot delays).
   if (reset || zip_wr_stb)        beep_holdoff <= 20'd0;
   else if (acc_spkr)              beep_holdoff <= 20'd744545;  // 52.0 ms @ 14.318 MHz

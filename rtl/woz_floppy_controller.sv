@@ -81,6 +81,8 @@ module woz_floppy_controller #(
     // Write-protect flag from WOZ INFO chunk (byte offset 2).
     // Some copy-protection (e.g. Wizardry) refuses to boot unless the disk reports WP=1.
     output wire       disk_write_protected,
+    // Synchronized cross-track angular index flag from WOZ INFO chunk (byte offset 3).
+    output wire       disk_synchronized,
 
     // Optimal bit timing from WOZ INFO chunk (byte offset 39), in 125ns units.
     // 32 = the 4us standard for 5.25"; a handful of titles master at 28/29/34.
@@ -445,6 +447,7 @@ module woz_floppy_controller #(
                                    (sel_side_tidx != 8'hFF) &&
                                    ((sel_side_blks >= alloc_zone_blks) || woz2_alloc_fits);
     assign disk_write_protected = woz_valid && (info_wp || latched_readonly || (selected_is_flux && !sel_flux_prom_ok));
+    assign disk_synchronized    = woz_valid && info_synchronized;
     assign optimal_bit_timing   = woz_valid ? info_bit_timing : 8'd0;
     assign easy_woz_disk        = (IS_35_INCH != 0) && woz_valid && !is_woz_v1 && is_easy_woz;
 
@@ -558,6 +561,7 @@ module woz_floppy_controller #(
     reg  [7:0] info_version;
     reg  [7:0] info_disk_type;
     reg        info_wp;          // INFO byte 2: write-protected (1=WP, 0=writable)
+    reg        info_synchronized;// INFO byte 3: cross-track angular sync (1=synchronized)
     reg  [7:0] info_bit_timing;
     reg        is_easy_woz;      // 1 = "MiSTer ... easy-WOZ" synthesized buffer from Main_MiSTer
 
@@ -737,6 +741,7 @@ module woz_floppy_controller #(
 	            upd_blks <= 16'd0;
 	            upd_bits <= 32'd0;
 	            have_info <= 1'b0;
+	            info_synchronized <= 1'b0;
 	            have_tmap <= 1'b0;
 	            have_trks <= 1'b0;
 	            scan_blocks <= 16'd0;
@@ -752,6 +757,7 @@ module woz_floppy_controller #(
 	            info_version <= 8'd0;
 	            info_disk_type <= 8'd0;
 	            info_wp <= 1'b0;
+	            info_synchronized <= 1'b0;
 	            info_bit_timing <= 8'd0;
 	            is_easy_woz <= 1'b0;
 	            s0_wr_open <= 1'b0; s1_wr_open <= 1'b0;
@@ -912,6 +918,7 @@ module woz_floppy_controller #(
 	                info_version <= 8'd0;
 	                info_disk_type <= 8'd0;
 	                info_wp <= 1'b0;
+	                info_synchronized <= 1'b0;
 	                info_bit_timing <= 8'd0;
 	                is_easy_woz <= 1'b0;
 	                info_flux_block <= 16'd0;
@@ -2411,6 +2418,7 @@ module woz_floppy_controller #(
 	                                     end
 	                                     if (chunk_index == 11'd1) info_disk_type <= b;
 	                                     if (chunk_index == 11'd2) info_wp <= (b != 8'd0);
+	                                     if (chunk_index == 11'd3) info_synchronized <= (b == 8'd1);
 	                                     case (chunk_index)
 	                                         11'd5:  if (b != "M") is_easy_woz <= 1'b0;
 	                                         11'd6:  if (b != "i") is_easy_woz <= 1'b0;

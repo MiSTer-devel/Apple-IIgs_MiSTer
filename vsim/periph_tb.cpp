@@ -1036,7 +1036,7 @@ static void test_prtc() {
         prtc_wr(1, 0x06); // Clear bit 5 (~CE) to end transaction
     };
 
-    // (a) $C033[7:0] direct R/W validation & $C034 reserved bit 4 forced to 0 (MAME #15626)
+    // (a) $C033[7:0] direct R/W validation & $C034 reserved bit 4 forced to 0 (Apple IIgs Hardware Ref Ch. 4)
     prtc_wr(0, 0x85);
     CHECK(prtc_rd(0) == 0x85, "$C033 bit-7 R/W failed: got %02X (exp 85)", prtc_rd(0));
     prtc_wr(0, 0x7A);

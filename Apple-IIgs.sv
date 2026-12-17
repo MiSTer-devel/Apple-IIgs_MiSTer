@@ -596,6 +596,7 @@ wire drive35_eject_req;
 wire drive35_2_eject_req;
 wire [7:0] iigs_r, iigs_g, iigs_b;
 wire       iigs_shrg;
+wire       iigs_pix_shr;
 
 wire [15:0] iigs_audio_l, iigs_audio_r;
 wire [15:0] mt32_i2s_l, mt32_i2s_r;
@@ -700,6 +701,7 @@ iigs iigs (
 	.HS(hsync),
 	.VS(vsync),
 	.SHRG(iigs_shrg),
+	.PIX_SHR(iigs_pix_shr),
 	.AUDIO_L(iigs_audio_l),
 	.AUDIO_R(iigs_audio_r),
 	/* hard drive (supports 4 SmartPort / Extended SmartPort units, 32-bit LBA) */
@@ -726,6 +728,7 @@ iigs iigs (
 	.WOZ_TRACK3_FLUX_SIZE(WOZ_TRACK3_FLUX_SIZE),
 	.WOZ_TRACK3_FLUX_TOTAL_TICKS(WOZ_TRACK3_FLUX_TOTAL_TICKS),
 	.WOZ_TRACK3_WP(WOZ_TRACK3_WP),
+	.WOZ_TRACK3_SYNC(WOZ_TRACK3_SYNC),
 	.WOZ_TRACK3_EASY(WOZ_TRACK3_EASY),
 	.WOZ_TRACK3_READY(WOZ_TRACK3_READY),
 	.WOZ_TRACK3_DATA_VALID(WOZ_TRACK3_DATA_VALID),
@@ -743,6 +746,7 @@ iigs iigs (
 	.WOZ_TRACK4_FLUX_SIZE(WOZ_TRACK4_FLUX_SIZE),
 	.WOZ_TRACK4_FLUX_TOTAL_TICKS(WOZ_TRACK4_FLUX_TOTAL_TICKS),
 	.WOZ_TRACK4_WP(WOZ_TRACK4_WP),
+	.WOZ_TRACK4_SYNC(WOZ_TRACK4_SYNC),
 	.WOZ_TRACK4_EASY(WOZ_TRACK4_EASY),
 	.WOZ_TRACK4_READY(WOZ_TRACK4_READY),
 	.WOZ_TRACK4_DATA_VALID(WOZ_TRACK4_DATA_VALID),
@@ -762,6 +766,7 @@ iigs iigs (
 	.WOZ_TRACK1_FLUX_SIZE(WOZ_TRACK1_FLUX_SIZE),
 	.WOZ_TRACK1_FLUX_TOTAL_TICKS(WOZ_TRACK1_FLUX_TOTAL_TICKS),
 	.WOZ_TRACK1_WP(WOZ_TRACK1_WP),
+	.WOZ_TRACK1_SYNC(WOZ_TRACK1_SYNC),
 	.WOZ_TRACK1_BIT_DATA_IN(WOZ_TRACK1_BIT_DATA_IN),
 	.WOZ_TRACK1_BIT_WE(WOZ_TRACK1_BIT_WE),
 	.WOZ_TRACK1_BIT_WR_ADDR(WOZ_TRACK1_BIT_WR_ADDR),
@@ -778,6 +783,7 @@ iigs iigs (
 	.WOZ_TRACK2_FLUX_SIZE(WOZ_TRACK2_FLUX_SIZE),
 	.WOZ_TRACK2_FLUX_TOTAL_TICKS(WOZ_TRACK2_FLUX_TOTAL_TICKS),
 	.WOZ_TRACK2_WP(WOZ_TRACK2_WP),
+	.WOZ_TRACK2_SYNC(WOZ_TRACK2_SYNC),
 	.WOZ_TRACK2_BIT_DATA_IN(WOZ_TRACK2_BIT_DATA_IN),
 	.WOZ_TRACK2_BIT_WE(WOZ_TRACK2_BIT_WE),
 	.WOZ_TRACK2_BIT_WR_ADDR(WOZ_TRACK2_BIT_WR_ADDR),
@@ -1281,7 +1287,7 @@ always @(posedge clk_vid) if (ce_pix) ce_tgl <= ~ce_tgl;
 
 reg       mix_ce;
 reg [7:0] mix_r, mix_g, mix_b;
-reg       mix_hs, mix_vs, mix_hb, mix_vb;
+reg       mix_hs, mix_vs, mix_hb, mix_vb, mix_pix_shr;
 always @(posedge CLK_VIDEO) begin
 	reg tgl_d1, tgl_d2, tgl_d3;
 	tgl_d1 <= ce_tgl;                    // E+1 clk_114
@@ -1290,10 +1296,11 @@ always @(posedge CLK_VIDEO) begin
 	mix_ce <= tgl_d2 ^ tgl_d3;
 	if (tgl_d2 ^ tgl_d3) begin
 		{mix_r, mix_g, mix_b} <= {pix_r, pix_g, pix_b};
-		mix_hs <= ~hsync;                // video_timing syncs are active low
-		mix_vs <= ~vsync;
-		mix_hb <= hblank;
-		mix_vb <= vblank;
+		mix_hs      <= ~hsync;           // video_timing syncs are active low
+		mix_vs      <= ~vsync;
+		mix_hb      <= hblank;
+		mix_vb      <= vblank;
+		mix_pix_shr <= iigs_pix_shr;
 	end
 end
 
@@ -1314,6 +1321,7 @@ video_geom video_geom
 	.hb_in(mix_hb),
 	.vb_in(mix_vb),
 	.shr_in(shrg_s[1]),
+	.pix_shr_in(mix_pix_shr),
 	.stretch_en(1'b1),
 	.ce_out(geo_ce),
 	.rgb_out(geo_rgb),
@@ -1478,6 +1486,7 @@ wire        WOZ_TRACK3_IS_FLUX;
 wire [31:0] WOZ_TRACK3_FLUX_SIZE;
 wire [31:0] WOZ_TRACK3_FLUX_TOTAL_TICKS;
 wire        WOZ_TRACK3_WP;
+wire        WOZ_TRACK3_SYNC;
 wire        WOZ_TRACK3_EASY;
 wire        WOZ_TRACK3_READY;
 wire        WOZ_TRACK3_DATA_VALID;
@@ -1509,6 +1518,7 @@ wire        WOZ_TRACK1_IS_FLUX;
 wire [31:0] WOZ_TRACK1_FLUX_SIZE;
 wire [31:0] WOZ_TRACK1_FLUX_TOTAL_TICKS;
 wire        WOZ_TRACK1_WP;
+wire        WOZ_TRACK1_SYNC;
 wire [7:0] WOZ_525_BIT_TIMING;   // WOZ INFO byte 39 (optimal bit timing) for the 5.25" disk
 wire [7:0]  WOZ_TRACK1_BIT_DATA_IN;  // Write byte from IWM to BRAM
 wire        WOZ_TRACK1_BIT_WE;       // Write enable from IWM
@@ -1531,6 +1541,7 @@ wire        WOZ_TRACK4_IS_FLUX;
 wire [31:0] WOZ_TRACK4_FLUX_SIZE;
 wire [31:0] WOZ_TRACK4_FLUX_TOTAL_TICKS;
 wire        WOZ_TRACK4_WP;
+wire        WOZ_TRACK4_SYNC;
 wire        WOZ_TRACK4_EASY;
 wire        WOZ_TRACK4_READY;
 wire        WOZ_TRACK4_DATA_VALID;
@@ -1558,6 +1569,7 @@ wire        WOZ_TRACK2_IS_FLUX;
 wire [31:0] WOZ_TRACK2_FLUX_SIZE;
 wire [31:0] WOZ_TRACK2_FLUX_TOTAL_TICKS;
 wire        WOZ_TRACK2_WP;
+wire        WOZ_TRACK2_SYNC;
 wire [7:0]  WOZ_525_2_BIT_TIMING;
 wire [7:0]  WOZ_TRACK2_BIT_DATA_IN;
 wire        WOZ_TRACK2_BIT_WE;
@@ -1780,6 +1792,7 @@ woz_floppy_controller #(
 
 	// Write-protect flag from WOZ INFO chunk
 	.disk_write_protected(WOZ_TRACK3_WP),
+	.disk_synchronized(WOZ_TRACK3_SYNC),
 	.easy_woz_disk(WOZ_TRACK3_EASY),
 	.dbg_load_sum(),
 	.dbg_load_bytes(),
@@ -1845,6 +1858,7 @@ woz_floppy_controller #(
 
 	// Write-protect flag from WOZ INFO chunk
 	.disk_write_protected(WOZ_TRACK1_WP),
+	.disk_synchronized(WOZ_TRACK1_SYNC),
 	.optimal_bit_timing(WOZ_525_BIT_TIMING),
 	.easy_woz_disk(),
 	.dbg_load_sum(),
@@ -1893,6 +1907,7 @@ woz_floppy_controller #(
 	.track_data_valid(WOZ_TRACK4_DATA_VALID),
 	.disk_type_mismatch(),
 	.disk_write_protected(WOZ_TRACK4_WP),
+	.disk_synchronized(WOZ_TRACK4_SYNC),
 	.optimal_bit_timing(),
 	.easy_woz_disk(WOZ_TRACK4_EASY),
 	.dbg_load_sum(),
@@ -1941,6 +1956,7 @@ woz_floppy_controller #(
 	.track_data_valid(WOZ_TRACK2_DATA_VALID),
 	.disk_type_mismatch(),
 	.disk_write_protected(WOZ_TRACK2_WP),
+	.disk_synchronized(WOZ_TRACK2_SYNC),
 	.optimal_bit_timing(WOZ_525_2_BIT_TIMING),
 	.easy_woz_disk(),
 	.dbg_load_sum(),

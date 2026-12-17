@@ -114,6 +114,8 @@ module vgc_top (
     );
     /* verilator lint_on PINMISSING */
 
+    wire vgc_pix_shr;
+
     vgc dut_vgc (
         .CLK_28M(clk_vid),
         .CLK_14M(clk_cpu),
@@ -143,7 +145,8 @@ module vgc_top (
         .MONOCOLOR(MONOCOLOR),
         .LANGSEL(C02BVAL[3] ? C02BVAL[7:5] : 3'd0),
         .monitor_type(monitor_type),
-        .shr_bus_byte(shr_bus_byte)
+        .shr_bus_byte(shr_bus_byte),
+        .pix_shr(vgc_pix_shr)
     );
 
     video_geom dut_geom (
@@ -155,6 +158,7 @@ module vgc_top (
         .hb_in(hb),
         .vb_in(vb),
         .shr_in(NEWVIDEO[7]),
+        .pix_shr_in(vgc_pix_shr),
         .stretch_en(geo_stretch_en),
         .ce_out(geo_ce_out),
         .rgb_out(geo_rgb_out),

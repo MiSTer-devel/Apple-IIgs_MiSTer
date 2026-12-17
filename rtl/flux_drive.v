@@ -97,6 +97,7 @@ module flux_drive (
 
     // WOZ v3 FLUX track support
     input  wire [7:0]  OPTIMAL_BIT_TIMING, // WOZ INFO byte 39, 125ns units (0 = absent/standard)
+    input  wire        TRACK_SYNCHRONIZED, // WOZ INFO byte 3: cross-track angular index sync
     input  wire        IS_FLUX_TRACK,   // Current track uses flux timing data (not bitstream)
     input  wire [31:0] FLUX_DATA_SIZE,  // Size in bytes of flux timing data
     input  wire [31:0] FLUX_TOTAL_TICKS, // Sum of FLUX bytes for timing normalization
@@ -406,8 +407,23 @@ module flux_drive (
          (head_phase[8:6] == 3'd2) ? 32'd64192 :
          (head_phase[8:6] == 3'd3) ? 32'd57856 : 32'd51456) :
         32'd51200;
+    // Persist the last valid track bit count across transient unmapped half/quarter-tracks
+    // (TMAP == $FF -> TRACK_BIT_COUNT == 0 during a 2-phase step) so spindle wrap and
+    // INFO[3] proportional angular scaling preserve exact rotational phase.
+    reg  [16:0] last_nonzero_tbc;
+    reg  [5:0]  scale_step;
+    reg  [33:0] scale_mcand;
+    reg  [16:0] scale_mplier;
+    reg  [33:0] scale_prod;
+    reg  [16:0] scale_div;
+    reg  [17:0] scale_rem;
+    reg  [16:0] scale_quot;
+    reg  [16:0] scale_new_tbc;
+    reg  [2:0]  scale_elapsed;
+
     wire [31:0] eff_track_bit_count = (TRACK_BIT_COUNT > 32'd0) ? TRACK_BIT_COUNT :
-                                      (WRITE_MODE ? default_write_bits : 32'd0);
+                                      (WRITE_MODE ? default_write_bits :
+                                      (TRACK_SYNCHRONIZED ? {15'd0, last_nonzero_tbc} : 32'd0));
     wire [16:0] track_bit_count_17 = eff_track_bit_count[16:0];
     wire        pos_exceeds_1x = (bit_position >= track_bit_count_17) && (eff_track_bit_count > 0);
     wire [16:0] pos_minus_1x = bit_position - track_bit_count_17;
@@ -484,7 +500,7 @@ module flux_drive (
     wire        about_to_advance = (bit_timer <= 6'd2) && (bit_timer >= 6'd1);
     wire [16:0] bit_position_plus_1 = bit_position + 17'd1;
     wire        eff_pos_at_end = (effective_bit_position + 17'd1 >= track_bit_count_17);
-    wire        wrap_next_bit = (TRACK_BIT_COUNT > 0) && eff_pos_at_end;
+    wire        wrap_next_bit = ((TRACK_BIT_COUNT > 32'd0) || (TRACK_SYNCHRONIZED && (eff_track_bit_count > 32'd0))) && eff_pos_at_end;
     wire        need_lookahead = at_byte_end && about_to_advance && motor_spinning && TRACK_LOADED;
     wire        need_wrap_prefetch = wrap_next_bit && about_to_advance && motor_spinning && TRACK_LOADED;
     wire        need_prefetch = need_lookahead || need_wrap_prefetch;
@@ -1239,6 +1255,16 @@ module flux_drive (
             prev_motor_for_position <= 1'b0;
             prev_drive_ready <= 1'b0;
             prev_track_bit_count <= 32'd0;
+            last_nonzero_tbc <= IS_35_INCH ? 17'd76928 : 17'd51200;
+            scale_step <= 6'd0;
+            scale_mcand <= 34'd0;
+            scale_mplier <= 17'd0;
+            scale_prod <= 34'd0;
+            scale_div <= 17'd1;
+            scale_rem <= 18'd0;
+            scale_quot <= 17'd0;
+            scale_new_tbc <= 17'd0;
+            scale_elapsed <= 3'd0;
             // Flux timing playback state
             flux_phase_accum <= 8'd0;
             flux_byte_counter <= 8'd0;
@@ -1289,6 +1315,9 @@ module flux_drive (
             // to give BRAM one cycle to load the new track's first byte before flux checks.
             if (track_load_reset) begin
                 bit_position <= 17'd0;
+                scale_step <= 6'd0;
+                if (TRACK_BIT_COUNT[16:0] != 17'd0)
+                    last_nonzero_tbc <= TRACK_BIT_COUNT[16:0];
                 bit_timer <= bit_cell_base;  // Full bit cell time
                 bit_half_timer <= bit_half_base;
                 bit_cell_cycles_reg <= bit_cell_base;
@@ -1381,6 +1410,9 @@ module flux_drive (
             // fresh BRAM data. The first flux check after restart would otherwise use stale data.
             if (drive_ready_rising) begin
                 bit_position <= 17'd0;
+                scale_step <= 6'd0;
+                if (TRACK_BIT_COUNT[16:0] != 17'd0)
+                    last_nonzero_tbc <= TRACK_BIT_COUNT[16:0];
                 bit_timer <= bit_cell_base;  // Full bit cell time
                 bit_half_timer <= bit_half_base;
                 bit_cell_frac <= 10'd0;
@@ -1446,6 +1478,74 @@ module flux_drive (
 `endif
             end
             prev_track_bit_count <= TRACK_BIT_COUNT;
+
+            // Zero-DSP 34-clock proportional cross-track angular phase remapper:
+            // Remaps bit_position := floor((pos_old * new_tbc) / old_tbc) + elapsed_cells
+            // across variable-length synchronized tracks (WOZ INFO[3]==1) and 3.5" speed zones.
+            if (motor_spinning && !track_load_reset && !drive_ready_rising &&
+                TRACK_LOADED && (TRACK_BIT_COUNT[16:0] != 17'd0)) begin
+                if ((last_nonzero_tbc != 17'd0) && (TRACK_BIT_COUNT[16:0] != last_nonzero_tbc) &&
+                    TRACK_SYNCHRONIZED) begin
+                    reg [16:0] cur_mod_pos;
+                    cur_mod_pos = (bit_position >= last_nonzero_tbc)
+                                ? ((bit_position - last_nonzero_tbc >= last_nonzero_tbc)
+                                   ? (bit_position - {last_nonzero_tbc[15:0], 1'b0})
+                                   : (bit_position - last_nonzero_tbc))
+                                : bit_position;
+                    scale_mcand   <= {17'd0, cur_mod_pos};
+                    scale_mplier  <= TRACK_BIT_COUNT[16:0];
+                    scale_prod    <= 34'd0;
+                    scale_div     <= last_nonzero_tbc;
+                    scale_rem     <= 18'd0;
+                    scale_quot    <= 17'd0;
+                    scale_new_tbc <= TRACK_BIT_COUNT[16:0];
+                    scale_elapsed <= 3'd0;
+                    scale_step    <= 6'd1;
+                end
+                last_nonzero_tbc <= TRACK_BIT_COUNT[16:0];
+            end else if (!motor_spinning && TRACK_LOADED && (TRACK_BIT_COUNT[16:0] != 17'd0)) begin
+                last_nonzero_tbc <= TRACK_BIT_COUNT[16:0];
+            end
+
+            if (scale_step != 6'd0 && !track_load_reset && !drive_ready_rising) begin
+                reg [2:0] next_el;
+                next_el = scale_elapsed + ((motor_spinning && (bit_timer == 6'd1) && !skip_position_advance) ? 3'd1 : 3'd0);
+                scale_elapsed <= next_el;
+                if (scale_step < 6'd17) begin
+                    if (scale_mplier[0])
+                        scale_prod <= scale_prod + scale_mcand;
+                    scale_mcand  <= {scale_mcand[32:0], 1'b0};
+                    scale_mplier <= {1'b0, scale_mplier[16:1]};
+                    scale_step   <= scale_step + 6'd1;
+                end else if (scale_step == 6'd17) begin
+                    reg [33:0] p_fin;
+                    p_fin = scale_prod + (scale_mplier[0] ? scale_mcand : 34'd0);
+                    scale_rem  <= {1'b0, p_fin[33:17]};
+                    scale_prod <= {p_fin[16:0], 17'd0};
+                    scale_step <= 6'd18;
+                end else begin
+                    reg [18:0] r_sh;
+                    reg        r_ge;
+                    reg [16:0] q_fin;
+                    reg [17:0] q_adj;
+                    r_sh  = {scale_rem, scale_prod[33]};
+                    r_ge  = (r_sh >= {2'b00, scale_div});
+                    q_fin = {scale_quot[15:0], r_ge};
+                    scale_rem  <= r_ge ? (r_sh[17:0] - {1'b0, scale_div}) : r_sh[17:0];
+                    scale_quot <= q_fin;
+                    scale_prod <= {scale_prod[32:0], 1'b0};
+                    if (scale_step == 6'd34) begin
+                        q_adj = {1'b0, q_fin} + {15'd0, next_el};
+                        bit_position <= (q_adj >= {1'b0, scale_new_tbc})
+                                      ? (q_adj[16:0] - scale_new_tbc)
+                                      : q_adj[16:0];
+                        bram_first_read_pending <= 1'b1;
+                        scale_step <= 6'd0;
+                    end else begin
+                        scale_step <= scale_step + 6'd1;
+                    end
+                end
+            end
 
 
 `ifdef DEBUG_VERBOSE
@@ -1658,9 +1758,9 @@ module flux_drive (
                         bit_timer <= bit_timer - 1'd1;
                     end
 
-                end else if (!IS_FLUX_TRACK) begin
+                end else if (!IS_FLUX_TRACK || TRACK_SYNCHRONIZED) begin
                     //=================================================================
-                    // BITSTREAM PLAYBACK MODE (original code)
+                    // BITSTREAM PLAYBACK MODE (and continuous spindle tracking while !TRACK_LOADED)
                     //=================================================================
                     // Generate flux pulse.
                     // The WOZ bitstream encodes flux transitions as 1-bits in fixed bit cells.
