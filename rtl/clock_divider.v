@@ -153,7 +153,8 @@ wire e0e1_fpi_fast_reg = (addr[15:8] == 8'hC0 && fpi_fast_c0_reg) ||
 wire slow_class_now = valid && !zipreg_access && (
      slot_access ||
      ((bank == 8'hE0 || bank == 8'hE1) && !e0e1_fpi_fast_now) ||
-     (fpi_io_bank && addr[15:8] == 8'hC0 && !fpi_fast_c0_now) ||
+     (fpi_io_bank && ((addr[15:8] == 8'hC0 && !fpi_fast_c0_now) ||
+                      (we && addr[15:12] == 4'hC && addr[11:8] != 4'h0))) ||
      (we && fpi_shd_bank &&
         (
             (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||
@@ -171,7 +172,7 @@ reg [3:0]  ph2_gap_count;      // Ticks since last ph2_en (for debug tracking)
 reg [6:0]  scanline_ph0_ctr;   // PH0 cycles since scanline start (0..64); 65 PH0 cycles per scanline
 
 wire       ref_tick_wrap    = (ref_tick_ctr == 6'd49);
-wire       is_fastram_cycle = valid && !is_rom_access;
+wire       is_fastram_cycle = !is_rom_access;
 
 // Pipeline registers for clean PH2/PH0 synchronization (Option 3)
 reg [3:0] ph0_counter_next;     // Next cycle ph0_counter value (for enable calculation)
@@ -429,7 +430,8 @@ always @(posedge clk_14M) begin
         if ( valid && !zipreg_access && (
              slot_access ||
              ((bank == 8'hE0 || bank == 8'hE1) && !e0e1_fpi_fast_reg) ||
-             (fpi_io_bank && addr[15:8] == 8'hC0 && !fpi_fast_c0_reg) ||
+             (fpi_io_bank && ((addr[15:8] == 8'hC0 && !fpi_fast_c0_reg) ||
+                              (we_reg && addr[15:12] == 4'hC && addr[11:8] != 4'h0))) ||
              (we_reg && fpi_shd_bank &&
                 (
                     (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||

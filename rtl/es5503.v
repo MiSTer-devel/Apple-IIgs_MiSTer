@@ -31,6 +31,7 @@ module es5503
     input [7:0]       reg_addr,
     input [7:0]       reg_data_in,
     input [7:0]       sample_data_in,
+    input [7:0]       adc_data,
     output reg [7:0]  data_out,
     output [16:0]     addr_out,
     output reg [15:0] sound_out,
@@ -288,7 +289,7 @@ module es5503
             case (reg_addr[4:0])
                5'h00:   data_out = {~oir_active, 1'b1, oir_osc, 1'b1};
                5'h01:   data_out = {2'b11, oscs_enabled, 1'b1};
-               5'h02:   data_out = 8'h80;
+               5'h02:   data_out = adc_data;
                default: data_out = 8'hFF;
             endcase
          end
@@ -302,9 +303,7 @@ module es5503
 
    wire       am_vol_wr       = osc_en_d && !scan_off && !refreshing && !was_halted &&
                                 (sample_data_in != 8'h00) && (mode == 2'd2) && !even_osc &&
-                                (current_osc != 5'd31) && !r_control[next_osc][0];
-   wire       sync_zero_acc   = osc_en_d && !scan_off && !refreshing && !was_halted &&
-                                (sample_data_in != 8'h00) && acc_wrapped && (mode == 2'd2) && even_osc;
+                                (current_osc != 5'd31);
 
    always @(*) begin
       we_f0     = 1'b0;
@@ -322,7 +321,7 @@ module es5503
          if (osc_en_d && !scan_off && !refreshing) begin
             if (sample_data_in != 8'h00)
                we_sdata = 1'b1;
-            if (!was_halted && !sync_zero_acc)
+            if (!was_halted)
                we_acc = 1'b1;
             if (am_vol_wr) begin
                we_vol    = 1'b1;
@@ -382,7 +381,7 @@ module es5503
                   end else if (mode == 2'd2 && !even_osc) begin
                      sound_out    <= 16'h0000;
                      voice_active <= 1'b0;
-                     if (current_osc != 5'd31 && !r_control[next_osc][0])
+                     if (current_osc != 5'd31)
                         v_vol[next_osc] <= 1'b1;
                   end else begin
                      sound_out    <= osc_out_s;
@@ -406,7 +405,6 @@ module es5503
                         end
                         2'd2: begin
                            if (even_osc) begin
-                              v_acc[current_osc] <= 1'b0;
                               v_acc[partner_osc] <= 1'b0;
                            end
                         end

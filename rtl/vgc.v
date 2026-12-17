@@ -77,7 +77,12 @@ localparam BRE = BLE + 10'd560;       // IIe active end    (= 644)
 localparam BL  = BLE - 10'd40;        // SHRG active start (= 44)
 localparam BR  = BL + 10'd640;        // SHRG active end   (= 684)
 
-assign video_addr = SHRG ? video_addr_shrg : video_addr_ii;
+// Bit 17 tags SHR-layout fetches (active SHRG + HBL SCB/palette prefetch) so
+// slowram port B always applies SHR linearization on SHR fetches even when
+// NEWVIDEO[7] is still 0 during HBL before a late-HBL 0->1 raster split.
+assign video_addr = (SHRG || (H >= 10'd750 && H < 10'd872 && shr_next_valid))
+                    ? {5'd0, 1'b1, video_addr_shrg[16:0]}
+                    : video_addr_ii;
 // NEWVIDEO[6] controls CPU memory mapping for Double Hi-Res, but per the IIgs Hardware Reference,
 // when NEWVIDEO[7]=1 (SHR mode), bit 6 is overridden and VGC always uses linear addressing.
 // The video buffer is $E1/2000-$9CFF with SCBs at $9D00 and palettes at $9E00.
@@ -298,17 +303,17 @@ begin
 		if (H == (BL+1) && !scb[7] && !(scb[5] && video_data[7:4] == 4'd0))
 			last_pixel <= video_data[7:4];
 
-	end else if (H == 10'd750 && SHRG && shr_next_valid) begin
-		// True hardware HBL SCB prefetch (~8 Mega II cycles after H_M2_WRAP = 645)
+	end else if (H == 10'd750 && shr_next_valid) begin
+		// True hardware HBL SCB prefetch (~8 Mega II cycles after H_M2_WRAP = 643)
 		video_addr_shrg <= 23'h19D00 + {14'b0, (V[7:0]+8'd1)};
-	end else if (H == 10'd752 && SHRG && shr_next_valid) begin
+	end else if (H == 10'd752 && shr_next_valid) begin
 		scb <= video_data;
-		if (video_data[6])
+		if (SHRG && video_data[6])
 			scanline_irq <= 1'b1;
 		shr_pal_base <= 23'h19E00 + {14'b0, video_data[3:0], 5'b00000};
 		shr_pal_slot <= 3'd0;
 		shr_pal_sub  <= 4'd0;
-	end else if (H >= 10'd758 && H < 10'd870 && SHRG && shr_next_valid) begin
+	end else if (H >= 10'd758 && H < 10'd870 && shr_next_valid) begin
 		// Fetch all 32 palette bytes across the 8 Mega II HBL slots (4 bytes per
 		// 14-tick slot) and leave byte 4m+3 on video_addr_shrg during ticks 3..13
 		// so FLOATBUS capture cols 9..16 sample the exact hardware latch byte.
@@ -366,23 +371,23 @@ reg [4:0] flash_vbl_cnt = 5'd0;
 always @(posedge clk_vid) if (ce_pix && vbl_irq) flash_vbl_cnt <= flash_vbl_cnt + 5'd1;
 wire flash_state = flash_vbl_cnt[4];
 
-// Apple IIgs color palette (16 colors) - matches KEGS g_lores_colors
+// Apple IIgs VGC 16-color RGB ROM palette (unified across Border, Text, Lo-Res, HGR & DHGR)
 reg [11:0] palette_rgb_r[0:15] = '{
     12'h000, // 0   Black
     12'hd03, // 1   Deep Red
     12'h009, // 2   Dark Blue
-    12'hd0d, // 3   Purple
-    12'h070, // 4   Dark Green
+    12'hd2d, // 3   Purple
+    12'h072, // 4   Dark Green
     12'h555, // 5   Dark Gray
     12'h22f, // 6   Medium Blue
     12'h6af, // 7   Light Blue
-    12'h852, // 8   Brown
+    12'h850, // 8   Brown
     12'hf60, // 9   Orange
     12'haaa, // 10  Light Gray
     12'hf98, // 11  Pink
-    12'h0d0, // 12  Light Green
+    12'h1d0, // 12  Light Green
     12'hff0, // 13  Yellow
-    12'h0f9, // 14  Aquamarine
+    12'h4f9, // 14  Aquamarine
     12'hfff  // 15  White
 };
 
@@ -518,7 +523,11 @@ end
 // the byte reload, text_shift_reg a tick later), so delay it one pixel to
 // register lores with text. Without the delay it sat 1px left of the text.
 reg [11:0] lores_rgb_d;
-always @(posedge clk_vid) if (ce_pix) lores_rgb_d <= palette_rgb_r[graphics_color];
+reg [3:0]  lores_col_d;
+always @(posedge clk_vid) if (ce_pix) begin
+	lores_rgb_d <= palette_rgb_r[graphics_color];
+	lores_col_d <= graphics_color;
+end
 wire [11:0] graphics_rgb = lores_mode ? lores_rgb_d : 
                                        {apple2_r[7:4], apple2_g[7:4], apple2_b[7:4]};
 
@@ -743,7 +752,9 @@ assign ldps_load = (SHRG) ?
                    // (paired with its 2px BLE-2/BLE-1 head-start); 40-col reloads at xpos==13.
                    ((H >= (BLE-4) && H < BLE) || (H >= BLE && (xpos == ii_reload_xpos)));
 
-reg [3:0] xpos;
+reg  [3:0] m2_sub;
+wire       eff_is_80 = SHRG ? EIGHTYCOL : line_is_80;
+wire [3:0] xpos      = (eff_is_80 && (m2_sub >= 4'd7)) ? (m2_sub - 4'd7) : m2_sub;
 reg [16:0] aux;
 // Double-hi-res anticipated aux/main bank select for the video address. video_data
 // has a 1-cycle BRAM latency and the per-byte reload reads it ~1 cycle after the
@@ -763,52 +774,131 @@ wire        iie_txtwin = iie_v && (H >= BLE + 10'd1) && (H < BRE + 10'd1);
 wire        iie_gfxwin = iie_v && (H >= BLE + 10'd5) && (H <= BRE + 10'd4);
 wire        iie_fast   = GR && dhires_mode && !(DHRG_MONO || eff_mono); // color dhires
 wire        iie_mono   = GR && dhires_mode && (DHRG_MONO || eff_mono);
-wire [11:0] iie_slow   = (!iie_txtwin || hires40_mode) ? BORGB :
+wire [11:0] iie_slow   = !iie_txtwin ? BORGB :
                          GR          ? graphics_rgb :
                          textpixel   ? TRGB : BRGB;
 
-// HIRES40 & Composite-NTSC DHIRES 24-bit finished pixel window:
-// At H = BLE+7+j (91..650), HIRES40 places subpixel j in dhr_win[6] (taps [8:3],
-// phase (H+1)&3) while DHIRES (1 dot earlier head-start + 70ns colorburst shift)
-// places subpixel j in dhr_win[7] (taps [9:4], phase (H+2)&3). Both share the
-// 2-stage hgr_d0->hgr_d1 pipe to land at output H = 93+j alongside centre_d[2].
-wire        dhr_comp_en     = GR && dhires_mode && !DHRG_MONO && (monitor_type == 3'd1) && !eff_mono;
-wire        hgr_win         = iie_v && (hires40_mode || dhr_comp_en) && (H >= BLE + 10'd7) && (H <= BRE + 10'd6);
-wire [5:0]  ntsc_taps       = dhires_mode ? dhr_win[9:4] : dhr_win[8:3];
-wire [1:0]  hgr_ntsc_phase  = (H[1:0] + (dhires_mode ? 2'b10 : 2'b01)) & 2'b11;
+// Unified 14.318 MHz Composite NTSC pipeline & HIRES40/DHIRES 24-bit path:
+// - HIRES40 and DHIRES (1-bit 14.318 MHz dot streams) demodulate through the
+//   4-phase NTSC subcarrier basis vectors.
+// - BORDER, TEXT40/80, and LORES40/80 map through the exact 16-color NTSC
+//   palette (sum of active basis phases, matching HIRES40/DHIRES bit-for-bit on
+//   solid colors) with full-bandwidth per-pixel Luma Y and a 3-tap [1,2,1]/4
+//   horizontal Chroma low-pass so 1-dot 80-col and 2-dot 40-col vertical text
+//   stems stay 100% sharp on colored backgrounds ($C022 = $F6 White-on-Blue).
+function automatic [23:0] ntsc_pal24(input [3:0] c);
+	case (c)
+		4'h0: ntsc_pal24 = 24'h000000; // Black
+		4'h1: ntsc_pal24 = 24'h88222C; // Magenta
+		4'h2: ntsc_pal24 = 24'h3824A0; // Dark Blue
+		4'h3: ntsc_pal24 = 24'hC046CC; // Purple
+		4'h4: ntsc_pal24 = 24'h07672C; // Dark Green
+		4'h5: ntsc_pal24 = 24'h8F8958; // Gray 1
+		4'h6: ntsc_pal24 = 24'h3F8BCC; // Medium Blue
+		4'h7: ntsc_pal24 = 24'hC7ADF8; // Light Blue
+		4'h8: ntsc_pal24 = 24'h385207; // Brown
+		4'h9: ntsc_pal24 = 24'hC07433; // Orange
+		4'hA: ntsc_pal24 = 24'h7076A7; // Gray 2
+		4'hB: ntsc_pal24 = 24'hF898D3; // Pink
+		4'hC: ntsc_pal24 = 24'h3FB933; // Light Green
+		4'hD: ntsc_pal24 = 24'hC7DB5F; // Yellow
+		4'hE: ntsc_pal24 = 24'h77DDD3; // Aquamarine
+		4'hF: ntsc_pal24 = 24'hFFFFFF; // White
+	endcase
+endfunction
+
+function automatic [7:0] clamp_u8_s11(input signed [10:0] v);
+	if (v < 11'sd0)        clamp_u8_s11 = 8'h00;
+	else if (v > 11'sd255) clamp_u8_s11 = 8'hFF;
+	else                   clamp_u8_s11 = v[7:0];
+endfunction
+
+wire        ii_comp_mode    = !SHRG && (monitor_type == 3'd1) && !eff_mono;
+wire [3:0]  iie_slow_nib    = !iie_txtwin ? BORDERCOLOR :
+                              GR          ? lores_col_d :
+                              textpixel   ? TEXTCOLOR[7:4] : TEXTCOLOR[3:0];
+wire        raw_is_dhr      = iie_txtwin && GR && dhires_mode && !DHRG_MONO;
+wire        raw_is_hgr      = (iie_txtwin && hires40_mode) || (raw_is_dhr && ii_comp_mode);
+
+reg  [3:0]  slow_nib_p [0:6];
+reg  [5:0]  mode_is_hgr_p;
+reg  [5:0]  mode_is_dhr_p;
+integer     sni;
+always @(posedge clk_vid) if (ce_pix) begin
+	slow_nib_p[0] <= iie_slow_nib;
+	for (sni = 1; sni < 7; sni = sni + 1)
+		slow_nib_p[sni] <= slow_nib_p[sni - 1];
+	mode_is_hgr_p <= {mode_is_hgr_p[4:0], raw_is_hgr};
+	mode_is_dhr_p <= {mode_is_dhr_p[4:0], raw_is_dhr};
+end
+
+wire [23:0] sn_r_rgb = ntsc_pal24(slow_nib_p[4]);
+wire [23:0] sn_c_rgb = ntsc_pal24(slow_nib_p[5]);
+wire [23:0] sn_l_rgb = ntsc_pal24(slow_nib_p[6]);
+wire [9:0]  sn_yr4   = {2'b00, sn_r_rgb[23:16]} + {1'b0, sn_r_rgb[15:8], 1'b0} + {2'b00, sn_r_rgb[7:0]};
+wire [9:0]  sn_yc4   = {2'b00, sn_c_rgb[23:16]} + {1'b0, sn_c_rgb[15:8], 1'b0} + {2'b00, sn_c_rgb[7:0]};
+wire [9:0]  sn_yl4   = {2'b00, sn_l_rgb[23:16]} + {1'b0, sn_l_rgb[15:8], 1'b0} + {2'b00, sn_l_rgb[7:0]};
+wire [9:0]  sn_yavg  = ({2'b00, sn_yl4[9:2]} + {1'b0, sn_yc4[9:2], 1'b0} + {2'b00, sn_yr4[9:2]} + 10'd2) >> 2;
+wire signed [10:0] sn_dy   = {3'b000, sn_yc4[9:2]} - {3'b000, sn_yavg[7:0]};
+wire [9:0]  sn_ravg  = ({2'b00, sn_l_rgb[23:16]} + {1'b0, sn_c_rgb[23:16], 1'b0} + {2'b00, sn_r_rgb[23:16]} + 10'd2) >> 2;
+wire [9:0]  sn_gavg  = ({2'b00, sn_l_rgb[15:8]}  + {1'b0, sn_c_rgb[15:8],  1'b0} + {2'b00, sn_r_rgb[15:8]}  + 10'd2) >> 2;
+wire [9:0]  sn_bavg  = ({2'b00, sn_l_rgb[7:0]}   + {1'b0, sn_c_rgb[7:0],   1'b0} + {2'b00, sn_r_rgb[7:0]}   + 10'd2) >> 2;
+wire [23:0] slow_comp_rgb24 = {
+	clamp_u8_s11({3'b000, sn_ravg[7:0]} + sn_dy),
+	clamp_u8_s11({3'b000, sn_gavg[7:0]} + sn_dy),
+	clamp_u8_s11({3'b000, sn_bavg[7:0]} + sn_dy)
+};
+
+wire        hgr_pix_active  = iie_v && mode_is_hgr_p[5] && (H >= BLE + 10'd7) && (H <= BRE + 10'd6);
+wire        hgr_dhr_active  = mode_is_dhr_p[5];
+wire        hgr_win         = ii_comp_mode || hgr_pix_active;
+wire [5:0]  ntsc_taps       = hgr_dhr_active ? dhr_win[9:4] : dhr_win[8:3];
+wire [1:0]  hgr_ntsc_phase  = (H[1:0] + (hgr_dhr_active ? 2'b10 : 2'b01)) & 2'b11;
 wire        hgr_ntsc_tint   = (ntsc_taps[5] == ntsc_taps[1]) && (ntsc_taps[0] == ntsc_taps[4]);
+reg  [9:0]  bsum_r, bsum_g, bsum_b;
+reg  [9:0]  nedge_r, nedge_g, nedge_b;
+reg  [7:0]  fast_y;
 reg  [7:0]  hgr_ntsc_r, hgr_ntsc_g, hgr_ntsc_b;
 always @(*) begin
-	hgr_ntsc_r = 8'h00;
-	hgr_ntsc_g = 8'h00;
-	hgr_ntsc_b = 8'h00;
+	bsum_r = 10'd0;
+	bsum_g = 10'd0;
+	bsum_b = 10'd0;
+	if (ntsc_taps[2]) begin
+		bsum_r = bsum_r + {2'b00, basis_r[(hgr_ntsc_phase + 2'd1) & 2'b11]};
+		bsum_g = bsum_g + {2'b00, basis_g[(hgr_ntsc_phase + 2'd1) & 2'b11]};
+		bsum_b = bsum_b + {2'b00, basis_b[(hgr_ntsc_phase + 2'd1) & 2'b11]};
+	end
+	if (ntsc_taps[1]) begin
+		bsum_r = bsum_r + {2'b00, basis_r[(hgr_ntsc_phase + 2'd2) & 2'b11]};
+		bsum_g = bsum_g + {2'b00, basis_g[(hgr_ntsc_phase + 2'd2) & 2'b11]};
+		bsum_b = bsum_b + {2'b00, basis_b[(hgr_ntsc_phase + 2'd2) & 2'b11]};
+	end
+	if (ntsc_taps[4]) begin
+		bsum_r = bsum_r + {2'b00, basis_r[(hgr_ntsc_phase + 2'd3) & 2'b11]};
+		bsum_g = bsum_g + {2'b00, basis_g[(hgr_ntsc_phase + 2'd3) & 2'b11]};
+		bsum_b = bsum_b + {2'b00, basis_b[(hgr_ntsc_phase + 2'd3) & 2'b11]};
+	end
+	if (ntsc_taps[3]) begin
+		bsum_r = bsum_r + {2'b00, basis_r[hgr_ntsc_phase]};
+		bsum_g = bsum_g + {2'b00, basis_g[hgr_ntsc_phase]};
+		bsum_b = bsum_b + {2'b00, basis_b[hgr_ntsc_phase]};
+	end
+	case ({ntsc_taps[2], ntsc_taps[3]})
+		2'b11:         fast_y = 8'hFF;
+		2'b01, 2'b10:  fast_y = 8'h80;
+		default:       fast_y = 8'h00;
+	endcase
+	nedge_r = bsum_r + {2'b00, fast_y};
+	nedge_g = bsum_g + {2'b00, fast_y};
+	nedge_b = bsum_b + {2'b00, fast_y};
 	if (hgr_ntsc_tint) begin
-		if (ntsc_taps[2]) begin
-			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd1) & 2'b11];
-			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd1) & 2'b11];
-			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd1) & 2'b11];
-		end
-		if (ntsc_taps[1]) begin
-			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd2) & 2'b11];
-			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd2) & 2'b11];
-			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd2) & 2'b11];
-		end
-		if (ntsc_taps[4]) begin
-			hgr_ntsc_r = hgr_ntsc_r + basis_r[(hgr_ntsc_phase + 2'd3) & 2'b11];
-			hgr_ntsc_g = hgr_ntsc_g + basis_g[(hgr_ntsc_phase + 2'd3) & 2'b11];
-			hgr_ntsc_b = hgr_ntsc_b + basis_b[(hgr_ntsc_phase + 2'd3) & 2'b11];
-		end
-		if (ntsc_taps[3]) begin
-			hgr_ntsc_r = hgr_ntsc_r + basis_r[hgr_ntsc_phase];
-			hgr_ntsc_g = hgr_ntsc_g + basis_g[hgr_ntsc_phase];
-			hgr_ntsc_b = hgr_ntsc_b + basis_b[hgr_ntsc_phase];
-		end
+		hgr_ntsc_r = bsum_r[7:0];
+		hgr_ntsc_g = bsum_g[7:0];
+		hgr_ntsc_b = bsum_b[7:0];
 	end else begin
-		case ({ntsc_taps[2], ntsc_taps[3]})
-			2'b11:         begin hgr_ntsc_r = 8'hFF; hgr_ntsc_g = 8'hFF; hgr_ntsc_b = 8'hFF; end
-			2'b01, 2'b10:  begin hgr_ntsc_r = 8'h80; hgr_ntsc_g = 8'h80; hgr_ntsc_b = 8'h80; end
-			default:       begin hgr_ntsc_r = 8'h00; hgr_ntsc_g = 8'h00; hgr_ntsc_b = 8'h00; end
-		endcase
+		hgr_ntsc_r = nedge_r[8:1];
+		hgr_ntsc_g = nedge_g[8:1];
+		hgr_ntsc_b = nedge_b[8:1];
 	end
 end
 wire [23:0] hgr_mono_rgb = !ntsc_taps[3]          ? 24'h000000 :
@@ -816,16 +906,21 @@ wire [23:0] hgr_mono_rgb = !ntsc_taps[3]          ? 24'h000000 :
                            (monitor_type == 3'd4) ? 24'hFFBE0F :
                                                     24'hFFFFFF;
 wire [23:0] hgr_rgb24    = eff_mono               ? hgr_mono_rgb :
-                           (monitor_type == 3'd1) ? {hgr_ntsc_r, hgr_ntsc_g, hgr_ntsc_b} :
+                           (monitor_type == 3'd1) ? (hgr_pix_active ? {hgr_ntsc_r, hgr_ntsc_g, hgr_ntsc_b}
+                                                                    : slow_comp_rgb24) :
                                                     {dhr_rgb[11:8], dhr_rgb[11:8],
                                                      dhr_rgb[7:4],  dhr_rgb[7:4],
                                                      dhr_rgb[3:0],  dhr_rgb[3:0]};
 reg  [23:0] hgr_d0, hgr_d1;
 reg         hgr_win_d0, hgr_win_d1;
-always @(posedge clk_vid) if (ce_pix) begin
+// Clock hgr_d0 on free-running clk_vid (matching r0) and hgr_d1 on ce_pix so
+// hgr_d1 aligns identically with centre_d[2] on both dual-rate FPGA and sim.
+always @(posedge clk_vid) begin
 	hgr_d0     <= hgr_rgb24;
-	hgr_d1     <= hgr_d0;
 	hgr_win_d0 <= hgr_win;
+end
+always @(posedge clk_vid) if (ce_pix) begin
+	hgr_d1     <= hgr_d0;
 	hgr_win_d1 <= hgr_win_d0;
 end
 reg  [11:0] slow_d [0:3];
@@ -867,18 +962,11 @@ begin
 			// Pre-fetch timing: chram_x=0 at H=68, reload at H=71, data ready at H=72
 			if (H == BLE-4) begin
 				buffer_needs_reload <= 1'b0;
-				hgr_prev_sub <= 1'b0;
-				if (line_is_80) begin
-					chram_x <= 0;
-					chram_x_early <= 0;
-					aux[16] <= 1'b1;
-					aux_bank_early <= 1'b1;
-				end else begin
-					chram_x <= 0;
-					chram_x_early <= 0;
-					aux <= 0;
-					aux_bank_early <= 1'b0;
-				end
+				hgr_prev_sub   <= 1'b0;
+				chram_x        <= 6'd0;
+				chram_x_early  <= 6'd0;
+				aux            <= 17'h10000;
+				aux_bank_early <= 1'b1;
 			end else if (H == (BLE-1)) begin
 				// Pre-load the shift register at H=71 so first pixel is ready at H=72
 				// This is the ONLY place where we load during the init block
@@ -902,7 +990,7 @@ begin
 			end
 		end
 
-		xpos<=0;
+		m2_sub <= 4'd0;
 		// Only clear graphics shift register early in the line (before pre-load)
 		if (H < 71) begin
 			graphics_pix_shift <= 8'b0;
@@ -991,7 +1079,7 @@ begin
 			end
 		end
 
-		xpos<=xpos+1'b1;
+		m2_sub <= (m2_sub == 4'd13) ? 4'd0 : (m2_sub + 4'd1);
 
 		// Text mode shift register management (FPGA-compatible sync ROM timing)
 		// ROM has 1-cycle latency, so we pre-fetch and buffer in shift register
@@ -1023,36 +1111,16 @@ begin
 			end
 		end
 
-		if (line_is_80) begin
-		  if (xpos=='d2) begin
-		    // Anticipated bank toggle for the dhires video address (see aux_bank_early
-		    // declaration): 2 cycles ahead of aux[16] so the next byte settles in time.
-		    aux_bank_early <= ~aux_bank_early;
-		    // Advance the anticipated column at the main->aux boundary (abe==0 about to
-		    // flip to 1), 2 cycles before chram_x, so the next column's aux byte is
-		    // addressed in time for its reload.
-		    if (aux_bank_early == 1'b0)
-		      chram_x_early <= chram_x_early + 1'b1;
-		  end
-		  if (xpos=='d4) begin
-		    // Pre-fetch: advance memory 1 cycle earlier for sync ROM timing
-		    // This gives memory 1 cycle to respond, then ROM 1 cycle
-		    aux[16]<=~aux[16];                    // Toggle between main/aux every character
-		    if (aux[16]==1'b0)                    // Only increment memory address every 2 characters
-		      chram_x<=chram_x+1'b1;              // (each memory location holds 2 characters)
-		  end
-		  if (xpos=='d6) begin
-			xpos<=0;
-                  end
-        end else if (xpos=='d11 && !line_is_80) begin
-            // Pre-fetch for 40-column mode: increment address 2 cycles early
-            // xpos=11: address changes, xpos=12: video_data ready, xpos=13: ROM ready
-            // This gives memory + ROM time to respond before xpos=0
-            chram_x<=chram_x+1'b1;
-        end else if (xpos=='d13) begin
-            // 40-column mode: wrap xpos at end of character (no chram_x inc here)
-            xpos<=0;
-        end
+		// Free-running Mega II 14-dot character cell scanner (mode-independent so
+		// mid-scanline 40 <-> 80, AN3, PAGE2, and TEXT/LORES/HIRES/DHIRES switches
+		// stay phase-locked to the Mega II Aux/Main column grid).
+		case (m2_sub)
+			4'd2:  aux_bank_early <= 1'b0;
+			4'd4:  aux[16]        <= 1'b0;
+			4'd9:  begin aux_bank_early <= 1'b1; chram_x_early <= chram_x_early + 6'd1; end
+			4'd11: begin aux[16]        <= 1'b1; chram_x       <= chram_x + 6'd1;       end
+			default: ;
+		endcase
 
 		// Clear shift registers at right border to prevent stray pixels
 		// Text mode right border starts at H=632, Graphics at H=637
@@ -1150,32 +1218,49 @@ wire [7:0]  b0_out = !eff_mono               ? b0 :
                      (monitor_type == 3'd4)  ? {4'b0000, mono_y[7:4]} :
                                                mono_y;
 reg [23:0] centre_d [0:6];
-reg [23:0] centre_d7;
-reg [7:0]  shr_640_pipe;
+reg [23:0] centre_d7, centre_d8;
+reg [8:0]  shr_act_pipe;
+reg [8:0]  shr_640_pipe;
+reg        shr_act_r0;
 reg        shr_640_r0;
-// Clock shr_640_r0 on free-running clk_vid (not ce_pix) to match r0's exact
+// Clock shr_act_r0/shr_640_r0 on free-running clk_vid (not ce_pix) to match r0's exact
 // latency on both dual-rate FPGA clk_vid (28.636 MHz, 0.5px before ce_pix) and
-// single-rate Verilator sim, so shr_640_pipe[6] aligns identically with
+// single-rate Verilator sim, so shr_act_pipe[6] aligns identically with
 // centre_d[6] (H=52..691) and never leaks into video_geom's SHR_END=692 border.
 always @(posedge clk_vid) begin
+	shr_act_r0 <= SHRG && (H >= (BL + 10'd1)) && (H <= BR) && (V >= V_SCAN) && (V < BB);
 	shr_640_r0 <= SHRG && scb[7] && (H >= (BL + 10'd1)) && (H <= BR) && (V >= V_SCAN) && (V < BB);
 end
 always @(posedge clk_vid) if (ce_pix) begin
-	shr_640_pipe <= {shr_640_pipe[6:0], shr_640_r0};
+	shr_act_pipe <= {shr_act_pipe[7:0], shr_act_r0};
+	shr_640_pipe <= {shr_640_pipe[7:0], shr_640_r0};
 	centre_d[0] <= {r0_out, g0_out, b0_out};
 	centre_d[1] <= centre_d[0]; centre_d[2] <= centre_d[1]; centre_d[3] <= centre_d[2];
 	centre_d[4] <= centre_d[3]; centre_d[5] <= centre_d[4]; centre_d[6] <= centre_d[5];
 	centre_d7   <= centre_d[6];
+	centre_d8   <= centre_d7;
 end
-wire shr_640_blend = SHRG && (monitor_type == 3'd1) && !MONOCOLOR && shr_640_pipe[6] && shr_640_pipe[7];
-wire [8:0] shr_bl_r = {1'b0, centre_d[6][23:16]} + {1'b0, centre_d7[23:16]};
-wire [8:0] shr_bl_g = {1'b0, centre_d[6][15:8]}  + {1'b0, centre_d7[15:8]};
-wire [8:0] shr_bl_b = {1'b0, centre_d[6][7:0]}   + {1'b0, centre_d7[7:0]};
+wire shr_comp_en = SHRG && (monitor_type == 3'd1) && !MONOCOLOR && shr_act_pipe[6];
+wire shr_is_640  = shr_640_pipe[6];
+// Select boundary-clamped 4-tap window [p_p1, p_0, p_m1, p_m2] strictly inside active SHR [0..639]
+wire [23:0] sp_p1 = shr_act_pipe[5] ? centre_d[5] : centre_d[6];
+wire [23:0] sp_0  = centre_d[6];
+wire [23:0] sp_m1 = shr_act_pipe[7] ? centre_d7   : centre_d[6];
+wire [23:0] sp_m2 = shr_act_pipe[8] ? centre_d8   : sp_m1;
+// 640 mode: 4-tap [1,1,1,1]/4 subcarrier filter fuses full 4-column 16-color dither cells
+// (and blends 2-column White/Black dither to exact 0x7F7F7F); 320 mode: [1,2,1]/4 smoothing.
+wire [9:0] shr_c640_r = {2'b00, sp_p1[23:16]} + {2'b00, sp_0[23:16]} + {2'b00, sp_m1[23:16]} + {2'b00, sp_m2[23:16]};
+wire [9:0] shr_c640_g = {2'b00, sp_p1[15:8]}  + {2'b00, sp_0[15:8]}  + {2'b00, sp_m1[15:8]}  + {2'b00, sp_m2[15:8]};
+wire [9:0] shr_c640_b = {2'b00, sp_p1[7:0]}   + {2'b00, sp_0[7:0]}   + {2'b00, sp_m1[7:0]}   + {2'b00, sp_m2[7:0]};
+wire [9:0] shr_c320_r = {2'b00, sp_p1[23:16]} + {1'b0, sp_0[23:16], 1'b0} + {2'b00, sp_m1[23:16]};
+wire [9:0] shr_c320_g = {2'b00, sp_p1[15:8]}  + {1'b0, sp_0[15:8],  1'b0} + {2'b00, sp_m1[15:8]};
+wire [9:0] shr_c320_b = {2'b00, sp_p1[7:0]}   + {1'b0, sp_0[7:0],   1'b0} + {2'b00, sp_m1[7:0]};
 always @(*) begin
 	if (!SHRG && hgr_win_d1)
 		{R, G, B} = hgr_d1;
-	else if (shr_640_blend)
-		{R, G, B} = {shr_bl_r[8:1], shr_bl_g[8:1], shr_bl_b[8:1]};
+	else if (shr_comp_en)
+		{R, G, B} = shr_is_640 ? {shr_c640_r[9:2], shr_c640_g[9:2], shr_c640_b[9:2]}
+		                       : {shr_c320_r[9:2], shr_c320_g[9:2], shr_c320_b[9:2]};
 	else
 		{R, G, B} = centre_d[(SHRG ? CENTRE_SHR : CENTRE_IIE) - 3'd1];
 end

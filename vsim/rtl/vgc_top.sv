@@ -93,7 +93,7 @@ module vgc_top (
     wire [16:0] slow_a_addr = slow_a_lin ? {1'b1, 16'h2000 + {1'b0, slow_a_off[0], slow_a_off[14:1]}}
                                          : {cpu_bank0, cpu_addr};
     wire [14:0] slow_b_off  = video_addr[14:0] - 15'h2000;
-    wire        slow_b_lin  = video_addr[16] && (video_addr[15:0] >= 16'h2000) && (video_addr[15:0] < 16'hA000) && NEWVIDEO[7];
+    wire        slow_b_lin  = video_addr[16] && (video_addr[15:0] >= 16'h2000) && (video_addr[15:0] < 16'hA000) && (NEWVIDEO[7] | video_addr[17]);
     wire [16:0] slow_b_addr = slow_b_lin ? {1'b1, 16'h2000 + {1'b0, slow_b_off[0], slow_b_off[14:1]}}
                                          : video_addr[16:0];
 

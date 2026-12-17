@@ -141,16 +141,23 @@ static void send_ps2_key(uint16_t scancode9, bool down) {
     dut->ps2_key = (ps2_kbd_tgl ? (1u << 10) : 0u) | (down ? (1u << 9) : 0u) | (scancode9 & 0x1FFu);
     tick();
     tick();
+    tick();
 }
 
 static bool ps2_ms_tgl = false;
-static void send_ps2_mouse(int8_t dx, int8_t dy, bool btn0, bool btn1 = false) {
+static void send_ps2_mouse(int16_t dx, int16_t dy, bool btn0, bool btn1 = false) {
     ps2_ms_tgl = !ps2_ms_tgl;
+    uint32_t status = 0x08u
+                    | (btn1 ? 2u : 0u)
+                    | (btn0 ? 1u : 0u)
+                    | ((dx < 0) ? 0x10u : 0u)
+                    | ((dy < 0) ? 0x20u : 0u)
+                    | ((dx > 255 || dx < -256) ? 0x40u : 0u)
+                    | ((dy > 255 || dy < -256) ? 0x80u : 0u);
     uint32_t pkt = (ps2_ms_tgl ? (1u << 24) : 0u)
-                 | (uint32_t(uint8_t(dy)) << 16)
-                 | (uint32_t(uint8_t(dx)) << 8)
-                 | (btn1 ? 2u : 0u)
-                 | (btn0 ? 1u : 0u);
+                 | ((uint32_t(uint16_t(dy)) & 0xFFu) << 16)
+                 | ((uint32_t(uint16_t(dx)) & 0xFFu) << 8)
+                 | status;
     dut->ps2_mouse = pkt;
     tick();
     tick();
@@ -567,7 +574,77 @@ static void test_adb() {
           "Popping KP '5' from FIFO must set $C025[4]=1 and read back on $C003!");
     adb_rd(0x10);
 
-    std::printf("  PASS: ADB Phase 1 (GEOS mouse SRQ, atomic $C024, Wolf3D kbd isolation, ROM03 $F000/$14/$0B/$0C/$E8, $C025[5:4] & $C001-$C00F)\n");
+    //   8) Wave 3 Phase 1: 9-bit signed fast-swipe PS/2 mouse (+200 / -190) without reversal + remainder carry
+    send_ps2_mouse(+200, -190, false); // dx = +200 (>127!), dy_ps2 = -190 -> dy_iigs = +190 (>127!)
+    int sum_dx = 0, sum_dy = 0;
+    for (int poll = 0; poll < 4; poll++) {
+        CHECK((adb_rd(0x27) & 0x80) == 0x80, "Mouse remainder poll %d should keep $C027[7]=1", poll);
+        int8_t rx = int8_t((adb_rd(0x24) & 0x7F) | ((dut->adb_dout_comb & 0x40) ? 0x80 : 0x00));
+        // Re-read carefully via 7-bit signed decode
+        uint8_t raw_y = adb_rd(0x24);
+        int dy7 = (raw_y & 0x40) ? (int(raw_y & 0x7F) - 128) : int(raw_y & 0x7F);
+        sum_dy += dy7;
+        (void)rx;
+    }
+    CHECK((adb_rd(0x27) & 0x80) == 0x00, "Mouse $C027[7] should clear after 4th remainder poll");
+    CHECK(sum_dy == +190, "Fast 9-bit Y swipe remainder sum=%d (exp +190)", sum_dy);
+
+    // Repeat for X (+200) and negative X (-200)
+    send_ps2_mouse(+200, 0, false);
+    sum_dx = 0;
+    for (int poll = 0; poll < 4; poll++) {
+        uint8_t raw_x = adb_rd(0x24);
+        (void)adb_rd(0x24);
+        int dx7 = (raw_x & 0x40) ? (int(raw_x & 0x7F) - 128) : int(raw_x & 0x7F);
+        CHECK(dx7 > 0, "Fast +200 X swipe reversed sign on poll %d (dx7=%d)!", poll, dx7);
+        sum_dx += dx7;
+    }
+    CHECK(sum_dx == +200, "Fast +200 X swipe total=%d (exp +200)", sum_dx);
+
+    send_ps2_mouse(-200, 0, false);
+    sum_dx = 0;
+    for (int poll = 0; poll < 4; poll++) {
+        uint8_t raw_x = adb_rd(0x24);
+        (void)adb_rd(0x24);
+        int dx7 = (raw_x & 0x40) ? (int(raw_x & 0x7F) - 128) : int(raw_x & 0x7F);
+        CHECK(dx7 < 0, "Fast -200 X swipe reversed sign on poll %d (dx7=%d)!", poll, dx7);
+        sum_dx += dx7;
+    }
+    CHECK(sum_dx == -200, "Fast -200 X swipe total=%d (exp -200)", sum_dx);
+
+    //   9) Wave 3 Phase 1: 16-entry kbd_r0_fifo 6-key rollover (12 make/break events) + dual L/R Shift SRQ gate
+    adb_wr(0x26, 0x04); adb_wr(0x26, 0x01); tick(); tick(); // Disable kbd autopoll (Wolf3D/Rastan SRQ mode)
+    adb_wr(0x26, 0x62); tick(); tick();                     // Flush kbd R0
+    const uint16_t ps2_roll[6] = { 0x01C, 0x032, 0x021, 0x023, 0x024, 0x02B }; // A, B, C, D, E, F
+    for (int k = 0; k < 6; k++) send_ps2_key(ps2_roll[k], true);
+    for (int k = 0; k < 6; k++) send_ps2_key(ps2_roll[k], false);
+    int makes_seen = 0, breaks_seen = 0;
+    for (int p = 0; p < 6; p++) {
+        adb_wr(0x26, 0xC2); tick(); tick(); // TALK Kbd R0 -> $81 header, ev1 (LSB), ev0 (MSB)
+        uint8_t hdr = adb_rd(0x26);
+        CHECK(hdr == 0x81, "Rollover TALK R0 poll %d expected $81 header, got %02X", p, hdr);
+        uint8_t b_lsb = adb_rd(0x26);
+        uint8_t b_msb = adb_rd(0x26);
+        if (b_msb != 0xFF) { if (b_msb & 0x80) breaks_seen++; else makes_seen++; }
+        if (b_lsb != 0xFF) { if (b_lsb & 0x80) breaks_seen++; else makes_seen++; }
+    }
+    CHECK(makes_seen == 6 && breaks_seen == 6,
+          "6-key rollover dropped events! makes=%d breaks=%d (exp 6, 6)", makes_seen, breaks_seen);
+
+    // Dual L+R Shift in raw-SRQ mode: L-Shift down, R-Shift down, L-Shift up (MUST NOT emit break!), R-Shift up (emits break)
+    send_ps2_key(0x012, true);  // L-Shift down -> emits $38
+    send_ps2_key(0x059, true);  // R-Shift down -> suppressed (Shift already down)
+    send_ps2_key(0x012, false); // L-Shift up   -> suppressed (R-Shift still down!)
+    adb_wr(0x26, 0xC2); tick(); tick();
+    CHECK(adb_rd(0x26) == 0x81 && adb_rd(0x26) == 0xFF && adb_rd(0x26) == 0x38,
+          "Dual L+R Shift emitted premature break while R-Shift was still held!");
+    send_ps2_key(0x059, false); // R-Shift up   -> emits $B8!
+    adb_wr(0x26, 0xC2); tick(); tick();
+    CHECK(adb_rd(0x26) == 0x81 && adb_rd(0x26) == 0xFF && adb_rd(0x26) == 0xB8,
+          "Releasing final Shift failed to emit $B8 break!");
+    adb_wr(0x26, 0x05); adb_wr(0x26, 0x01); tick(); tick(); // Restore kbd autopoll
+
+    std::printf("  PASS: ADB Phase 1 & Wave 3 (9-bit fast mouse + carry, 16-entry SRQ rollover FIFO, GEOS/Wolf3D, ROM03 KeyUC)\n");
 }
 
 // ============================================================================
@@ -1012,7 +1089,37 @@ static void test_prtc() {
         CHECK(got == new_sec[b], "Warm reset wiped PRTC seconds byte %d (got %02X exp %02X)!", b, got, new_sec[b]);
     }
 
-    std::printf("  PASS: PRTC $1x/$9x clock alias, $35 write-protect, warm-reset persistence, $C033[7] R/W & $C034[5:4]\n");
+    // (f) Wave 3 Phase 1: Cold reset (reset=1, cold_reset=1) ALSO preserves live RTC seconds (and unlocks write-protect)!
+    rtc_shift(0x35, false); rtc_shift(0x80, false); rtc_end(); // Set write-protect
+    dut->reset = 1;
+    dut->cold_reset = 1;
+    for (int i = 0; i < 6; i++) tick();
+    dut->reset = 0;
+    dut->cold_reset = 0;
+    for (int i = 0; i < 4; i++) tick();
+    for (int b = 0; b < 4; b++) {
+        rtc_shift(uint8_t(0x81 | (b << 2)), false);
+        uint8_t got = rtc_shift(0x00, true);
+        rtc_end();
+        CHECK(got == new_sec[b], "OSD Cold reset wiped PRTC seconds byte %d (got %02X exp %02X)!", b, got, new_sec[b]);
+    }
+    bool saw_dirty = false;
+    prtc_wr(0, 0x38);
+    dut->prtc_din = 0xA0; dut->prtc_addr = 1; dut->prtc_rw = 0; dut->prtc_strobe = 1; dut->prtc_cen = 1; tick();
+    dut->prtc_cen = 0; dut->prtc_strobe = 0; tick();
+    prtc_wr(0, 0x10 << 2);
+    dut->prtc_din = 0xA0; dut->prtc_addr = 1; dut->prtc_rw = 0; dut->prtc_strobe = 1; dut->prtc_cen = 1; tick();
+    dut->prtc_cen = 0; dut->prtc_strobe = 0; tick();
+    prtc_wr(0, 0x5A);
+    dut->prtc_din = 0xA0; dut->prtc_addr = 1; dut->prtc_rw = 0; dut->prtc_strobe = 1; dut->prtc_cen = 1;
+    dut->eval();
+    saw_dirty = (dut->prtc_dirty_stb == 1);
+    tick();
+    dut->prtc_cen = 0; dut->prtc_strobe = 0; dut->prtc_rw = 1; tick();
+    rtc_end();
+    CHECK(saw_dirty && ext_bram_rd(0x10) == 0x5A, "PRTC cold_reset WP unlock or pram_dirty_stb failed!");
+
+    std::printf("  PASS: PRTC $1x/$9x clock alias, $35 write-protect, warm/cold clock persistence, pram_dirty_stb & $C034[5:4]\n");
 }
 
 // ============================================================================

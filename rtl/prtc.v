@@ -21,7 +21,8 @@ module prtc(
   input  [7:0] bk_addr,
   input        bk_wr,
   input  [7:0] bk_data,
-  output [7:0] bk_q
+  output [7:0] bk_q,
+  output       pram_dirty_stb
 );
 
 (* ramstyle = "M10K, no_rw_check" *) reg [7:0] pram [0:255];
@@ -66,6 +67,7 @@ assign bk_q = bk_q_reg;
 // Dedicated M10K BRAM inference block for 256-byte battery-backed PRAM
 wire       pram_cpu_we = (!reset) && strobe && cen && (addr == 1'b1) && (!rw) &&
                          din[7] && (state == PRAM) && (!din[6]) && (!cmd_rw) && (!write_protect);
+assign     pram_dirty_stb = pram_cpu_we;
 wire       pram_we     = bk_wr | pram_cpu_we;
 wire [7:0] pram_a_addr = bk_wr ? bk_addr : clk_reg1;
 wire [7:0] pram_wdata  = bk_wr ? bk_data : c033;
@@ -88,20 +90,24 @@ always @(*) begin
   end
 end
 
-reg [31:0] timestamp_prev;
+reg [32:0] timestamp_prev;
 reg        clock_initialized;
 reg        pwr_init_done = 1'b0;
 
 always @(posedge CLK_14M) begin
   if (reset) begin
-    if (!pwr_init_done || cold_reset) begin
+    if (!pwr_init_done) begin
       pwr_init_done     <= 1'b1;
       clock_data        <= 32'd0;
       clock_initialized <= 1'b0;
       write_protect     <= 1'b0;
       clock_counter     <= 25'd0;
       clock_counter2    <= 25'd0;
-      timestamp_prev    <= 32'd0;
+      timestamp_prev    <= 33'd0;
+    end else if (cold_reset) begin
+      // Preserve live battery-backed clock_data across OSD Cold Resets and
+      // ROM/RAM switches; only reset the write-protect latch on cold reset.
+      write_protect     <= 1'b0;
     end
     c033              <= 8'd0;
     c034              <= 8'd0;
@@ -117,11 +123,11 @@ always @(posedge CLK_14M) begin
 
     if (!clock_initialized) begin
       clock_data        <= timestamp[31:0] + 32'd2082844800;
-      timestamp_prev    <= timestamp[31:0];
+      timestamp_prev    <= timestamp;
       clock_initialized <= 1'b1;
-    end else if (timestamp_prev != timestamp[31:0]) begin
+    end else if (timestamp_prev != timestamp) begin
       clock_data     <= timestamp[31:0] + 32'd2082844800;
-      timestamp_prev <= timestamp[31:0];
+      timestamp_prev <= timestamp;
     end
 
     clock_counter  <= clock_counter + 25'd1;

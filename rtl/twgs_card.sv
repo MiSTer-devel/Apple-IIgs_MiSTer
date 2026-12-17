@@ -70,7 +70,8 @@ module twgs_card (
     input  wire [4:0]  bk_addr,
     input  wire        bk_wr,
     input  wire [7:0]  bk_data,
-    output wire [7:0]  bk_q
+    output wire [7:0]  bk_q,
+    output wire        nv_dirty_stb
 );
 
   // ---- bank-$BC absolute decode -----------------------------------------
@@ -212,7 +213,8 @@ module twgs_card (
       .data_dout(nvram_dout),
       .bk_addr(bk_addr), .bk_wr(bk_wr), .bk_data(bk_data), .bk_q(bk_q),
       .host_gfx_en(host_gfx_en), .host_snd_en(host_snd_en),
-      .gfx_en(gfx_en), .snd_en(snd_en)
+      .gfx_en(gfx_en), .snd_en(snd_en),
+      .dirty_stb(nv_dirty_stb)
   );
 
   twgs_rom rom_i (

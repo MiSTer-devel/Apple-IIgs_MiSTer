@@ -35,6 +35,7 @@ module periph_top (
     output wire [7:0]  prtc_dout,
     output wire        prtc_1sec_irq,
     output wire        prtc_qsec_irq,
+    output wire        prtc_dirty_stb,
 
     // --- Paddle Timer DUT ports ---
     input  wire        pdl_trigger,
@@ -170,7 +171,8 @@ module periph_top (
         .bk_addr(8'h00),
         .bk_wr(1'b0),
         .bk_data(8'h00),
-        .bk_q()
+        .bk_q(),
+        .pram_dirty_stb(prtc_dirty_stb)
     );
 
     paddle_timer dut_pdl (

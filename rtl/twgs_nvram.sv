@@ -62,20 +62,23 @@ module twgs_nvram (
     input  wire       host_gfx_en,
     input  wire       host_snd_en,
     output wire       gfx_en,
-    output wire       snd_en
+    output wire       snd_en,
+    output wire       dirty_stb
 );
 
-  // ---- 32 x 8-bit M10K-backed store (16 words little-endian) ---------------
-  (* ramstyle = "M10K, no_rw_check" *) reg [7:0] mem [0:31];
+  // ---- 64 x 8-bit M10K-backed store (0..31 = SRAM, 32..63 = EEPROM) ---------
+  (* ramstyle = "M10K, no_rw_check" *) reg [7:0] mem [0:63];
   reg [7:0] ram_q;
   reg [7:0] bk_q_reg;
   reg [7:0] word2_lo;
   integer i;
   initial begin
-    for (i = 0; i < 32; i = i + 1) mem[i] = 8'h00;
+    for (i = 0; i < 64; i = i + 1) mem[i] = 8'h00;
     ram_q    = 8'h00;
     bk_q_reg = 8'h00;
-    word2_lo = 8'h00;
+    word2_lo = 8'h0C; // Default word 2 bits [3:2]=11 (Startup Sound & Graphics On)
+    mem[4]   = 8'h0C;
+    mem[36]  = 8'h0C;
   end
 
   localparam [1:0] S_IDLE = 2'd0, S_CMD = 2'd1, S_WR = 2'd2, S_RD = 2'd3;
@@ -96,6 +99,10 @@ module twgs_nvram (
   reg [3:0]  wr_hi_addr;
   reg [7:0]  wr_hi_data;
   reg        host_upd_pend;
+  reg        nv_copy_act;     // 1 = 32-byte STORE (SRAM->EEPROM) or RECALL (EEPROM->SRAM)
+  reg        nv_copy_rcl;     // 0 = STORE, 1 = RECALL
+  reg        nv_copy_ph;      // 0 = read source byte, 1 = write dest byte
+  reg [4:0]  nv_copy_idx;
 
   assign data_dout = (state == S_RD && ce) ? {shiftout[7], 7'h00} :
                      (!ce && rd_dir)       ? 8'h80 : 8'h00;
@@ -110,40 +117,56 @@ module twgs_nvram (
 
   wire       gfx_chg   = (!reset) && (host_gfx_en != gfx_prev);
   wire       snd_chg   = (!reset) && (host_snd_en != snd_prev);
-  wire       do_host_w = (gfx_chg | snd_chg | host_upd_pend) && !bk_wr && !ser_busy && !wr_hi_pend;
+  wire       do_host_w = (gfx_chg | snd_chg | host_upd_pend) && !bk_wr && !ser_busy && !wr_hi_pend && !nv_copy_act;
   wire [7:0] next_w2   = {word2_lo[7:4],
                           snd_chg ? host_snd_en : (host_upd_pend ? host_snd_en : word2_lo[3]),
                           gfx_chg ? host_gfx_en : (host_upd_pend ? host_gfx_en : word2_lo[2]),
                           word2_lo[1:0]};
 
   reg        ram_we;
-  reg [4:0]  ram_a_addr;
+  reg [5:0]  ram_a_addr;
   reg [7:0]  ram_wdata;
+  reg        ee_mirror_pend;
+  reg [4:0]  ee_mirror_addr;
+  reg [7:0]  ee_mirror_data;
+  assign     dirty_stb = ram_we & ~bk_wr & ~ram_a_addr[5];
 
   always @(*) begin
     ram_we     = 1'b0;
-    ram_a_addr = {addr, 1'b1};
+    ram_a_addr = {1'b0, addr, 1'b1};
     ram_wdata  = 8'h00;
     if (bk_wr) begin
       ram_we     = 1'b1;
-      ram_a_addr = bk_addr;
+      ram_a_addr = {1'b0, bk_addr};
       ram_wdata  = bk_data;
     end else if (ser_wr_lo) begin
       ram_we     = 1'b1;
-      ram_a_addr = {addr, 1'b0};
+      ram_a_addr = {1'b0, addr, 1'b0};
       ram_wdata  = wbuf[14:7];
     end else if (wr_hi_pend && !ser_rd_lo && !ser_rd_hi) begin
       ram_we     = 1'b1;
-      ram_a_addr = {wr_hi_addr, 1'b1};
+      ram_a_addr = {1'b0, wr_hi_addr, 1'b1};
       ram_wdata  = wr_hi_data;
+    end else if (ser_rd_lo) begin
+      ram_a_addr = {1'b0, cmd_final[6:3], 1'b0};
+    end else if (ser_rd_hi) begin
+      ram_a_addr = {1'b0, addr, 1'b1};
+    end else if (ee_mirror_pend) begin
+      ram_we     = 1'b1;
+      ram_a_addr = {1'b1, ee_mirror_addr};
+      ram_wdata  = ee_mirror_data;
+    end else if (nv_copy_act) begin
+      if (!nv_copy_ph) begin
+        ram_a_addr = {nv_copy_rcl, nv_copy_idx};
+      end else begin
+        ram_we     = 1'b1;
+        ram_a_addr = {~nv_copy_rcl, nv_copy_idx};
+        ram_wdata  = ram_q;
+      end
     end else if (do_host_w) begin
       ram_we     = 1'b1;
-      ram_a_addr = 5'd4;
+      ram_a_addr = 6'd4;
       ram_wdata  = next_w2;
-    end else if (ser_rd_lo) begin
-      ram_a_addr = {cmd_final[6:3], 1'b0};
-    end else if (ser_rd_hi) begin
-      ram_a_addr = {addr, 1'b1};
     end
   end
 
@@ -151,7 +174,7 @@ module twgs_nvram (
     if (ram_we)
       mem[ram_a_addr] <= ram_wdata;
     ram_q    <= mem[ram_a_addr];
-    bk_q_reg <= mem[bk_addr];
+    bk_q_reg <= mem[{1'b0, bk_addr}];
   end
 
   always @(posedge clk) begin
@@ -159,8 +182,22 @@ module twgs_nvram (
       word2_lo <= bk_data;
     else if (ser_wr_lo && (addr == 4'd2))
       word2_lo <= wbuf[14:7];
+    else if (nv_copy_act && nv_copy_ph && nv_copy_rcl && (nv_copy_idx == 5'd4))
+      word2_lo <= ram_q;
     else if (do_host_w)
       word2_lo <= next_w2;
+
+    if (bk_wr) begin
+      ee_mirror_pend <= 1'b1;
+      ee_mirror_addr <= bk_addr;
+      ee_mirror_data <= bk_data;
+    end else if (do_host_w) begin
+      ee_mirror_pend <= 1'b1;
+      ee_mirror_addr <= 5'd4;
+      ee_mirror_data <= next_w2;
+    end else if (ee_mirror_pend && !ser_busy && !(wr_hi_pend && !ser_rd_lo && !ser_rd_hi)) begin
+      ee_mirror_pend <= 1'b0;
+    end
 
     if (reset) begin
       state <= S_IDLE; ce <= 1'b0; we_en <= 1'b0; rd_dir <= 1'b0;
@@ -170,10 +207,24 @@ module twgs_nvram (
       rd_load_pend <= 1'b0; wr_hi_pend <= 1'b0;
       wr_hi_addr <= 4'd0; wr_hi_data <= 8'h00;
       host_upd_pend <= 1'b0;
+      nv_copy_act <= 1'b0; nv_copy_rcl <= 1'b0; nv_copy_ph <= 1'b0; nv_copy_idx <= 5'd0;
+      ee_mirror_pend <= 1'b0; ee_mirror_addr <= 5'd0; ee_mirror_data <= 8'h00;
     end else begin
       if (rd_load_pend) begin
         shiftout     <= ram_q;
         rd_load_pend <= 1'b0;
+      end
+
+      if (nv_copy_act && !bk_wr && !ser_busy && !wr_hi_pend && !ee_mirror_pend) begin
+        if (!nv_copy_ph) begin
+          nv_copy_ph <= 1'b1;
+        end else begin
+          nv_copy_ph <= 1'b0;
+          if (nv_copy_idx == 5'd31)
+            nv_copy_act <= 1'b0;
+          else
+            nv_copy_idx <= nv_copy_idx + 5'd1;
+        end
       end
 
       if (wr_hi_pend && !bk_wr && !ser_wr_lo && !ser_rd_lo && !ser_rd_hi)
@@ -209,6 +260,14 @@ module twgs_nvram (
                 3'b111: begin state <= S_RD; datacnt <= 5'd0; rd_load_pend <= 1'b1; end
                 3'b100: begin we_en <= 1'b1; state <= S_IDLE; end
                 3'b000: begin we_en <= 1'b0; state <= S_IDLE; end
+                3'b001: begin // STORE (SRAM -> EEPROM) when write-enabled
+                  if (we_en) begin nv_copy_act <= 1'b1; nv_copy_rcl <= 1'b0; nv_copy_ph <= 1'b0; nv_copy_idx <= 5'd0; end
+                  state <= S_IDLE;
+                end
+                3'b101: begin // RECALL (EEPROM -> SRAM)
+                  nv_copy_act <= 1'b1; nv_copy_rcl <= 1'b1; nv_copy_ph <= 1'b0; nv_copy_idx <= 5'd0;
+                  state <= S_IDLE;
+                end
                 default:      state <= S_IDLE;
               endcase
             end

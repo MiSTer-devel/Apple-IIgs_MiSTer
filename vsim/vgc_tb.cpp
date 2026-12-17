@@ -151,11 +151,11 @@ static void test_live_border() {
     step_pix(); step_pix(); step_pix(); step_pix();
     CHECK(rgb24() == 0xDD0033, "Initial border RGB=%06X (exp DD0033)", rgb24());
 
-    // Change BORDERCOLOR mid-scanline at H ~ 200 to Light Green (0xC -> 00DD00)
+    // Change BORDERCOLOR mid-scanline at H ~ 200 to Light Green (0xC -> 11DD00 VGC RGB ROM)
     dut->BORDERCOLOR = 0xC;
     // Pipeline delay in IIe mode is slow_d[0..3] (4) + r0 (1) + CENTRE_IIE (3) = 8 ce_pix ticks
     for (int i = 0; i < 8; i++) step_pix();
-    CHECK(dut->V == 252 && rgb24() == 0x00DD00,
+    CHECK(dut->V == 252 && rgb24() == 0x11DD00,
           "Mid-scanline $C034 border did not update live on V=252: RGB=%06X", rgb24());
     std::printf("  PASS: Live mid-scanline $C034 BORDERCOLOR\n");
 }
@@ -205,7 +205,7 @@ static void test_lores80() {
             bool is_aux = ((col80 & 1) == 0);
             uint32_t exp_rgb = is_aux
                 ? ((c & 1) ? 0x000099 : 0xDD0033)
-                : ((c & 1) ? 0xFFFF00 : 0x007700);
+                : ((c & 1) ? 0xFFFF00 : 0x007722);
             for (int p = 0; p < 7; p++) {
                 if (line_rgb[x0 + col80 * 7 + p] != exp_rgb) {
                     if (bad_cols < 4) {
@@ -539,11 +539,12 @@ static void test_monocolor_and_monitors() {
     CHECK(dut->R == 0xFF && dut->G == 0x66 && dut->B == 0x00,
           "RGB monitor affected by $C021 MONOCOLOR: %02X%02X%02X", dut->R, dut->G, dut->B);
 
-    // monitor_type = 1 (Composite): MONOCOLOR=0 -> color, MONOCOLOR=1 -> luminance grayscale
+    // monitor_type = 1 (Composite): MONOCOLOR=0 -> NTSC Orange (C07433), MONOCOLOR=1 -> luminance grayscale
     dut->monitor_type = 1;
     dut->MONOCOLOR = 0;
-    for (int i = 0; i < 6; i++) step_pix();
-    CHECK(dut->R == 0xFF && dut->G == 0x66 && dut->B == 0x00, "Composite MONOCOLOR=0 should be color");
+    for (int i = 0; i < 12; i++) step_pix();
+    CHECK(dut->R == 0xC0 && dut->G == 0x74 && dut->B == 0x33,
+          "Composite MONOCOLOR=0 Orange border expected C07433, got %02X%02X%02X", dut->R, dut->G, dut->B);
 
     dut->MONOCOLOR = 1;
     for (int i = 0; i < 6; i++) step_pix();
@@ -749,8 +750,8 @@ static void test_video_geom_split_screen() {
           f2_iie_line.size(), f2_shr_line.size());
     if (f2_iie_line.size() == 832 && f2_shr_line.size() == 832) {
         // Both halves MUST have 96px Deep Red (DD0033) left border, 640px active picture (96..735), 96px right border!
-        CHECK(f2_iie_line[95] == 0xDD0033 && f2_iie_line[96] == 0x00DD00 &&
-              f2_iie_line[735] == 0x00DD00 && f2_iie_line[736] == 0xDD0033,
+        CHECK(f2_iie_line[95] == 0xDD0033 && f2_iie_line[96] == 0x11DD00 &&
+              f2_iie_line[735] == 0x11DD00 && f2_iie_line[736] == 0xDD0033,
               "Split-screen Apple II half border/picture edges misaligned: [95]=%06X [96]=%06X [735]=%06X [736]=%06X",
               f2_iie_line[95], f2_iie_line[96], f2_iie_line[735], f2_iie_line[736]);
         CHECK(f2_shr_line[95] == 0xDD0033 && f2_shr_line[96] == 0x2222FF &&
@@ -763,8 +764,8 @@ static void test_video_geom_split_screen() {
           "Pure IIe frame failed to demote shr_frame=0 (got %u, size=%zu)",
           dut->geo_shr_frame, f4_pure_iie_line.size());
     if (f4_pure_iie_line.size() == 728) {
-        CHECK(f4_pure_iie_line[83] == 0xDD0033 && f4_pure_iie_line[84] == 0x00DD00 &&
-              f4_pure_iie_line[643] == 0x00DD00 && f4_pure_iie_line[644] == 0xDD0033,
+        CHECK(f4_pure_iie_line[83] == 0xDD0033 && f4_pure_iie_line[84] == 0x11DD00 &&
+              f4_pure_iie_line[643] == 0x11DD00 && f4_pure_iie_line[644] == 0xDD0033,
               "Pure IIe 728px edges misaligned: [83]=%06X [84]=%06X [643]=%06X [644]=%06X",
               f4_pure_iie_line[83], f4_pure_iie_line[84], f4_pure_iie_line[643], f4_pure_iie_line[644]);
     }
@@ -921,6 +922,118 @@ static void test_phase4_dhgr_composite_shr640_and_pal() {
           "PAL vertical centering mismatch: top=%d active=%d bottom=%d (exp 44/200/46)",
           top_vis, act_vis, bot_vis);
     std::printf("  PASS: DHGR 14.318MHz Composite NTSC, SHR 640 Composite dither blend & PAL 910x312 centered geometry\n");
+
+    // (D) Wave 3 Phase 3: Unified Composite NTSC Lo-Res/Border/HGR hue match, 4-tap SHR 640 dither cell,
+    //     zero-hole mid-scanline HIRES40 -> LORES40 split, and late-HBL (H=885) NEWVIDEO[7] 0->1 SCB/palette prefetch!
+    init_defaults();
+    dut->TEXTG = 0; dut->HIRES_MODE = 0; dut->EIGHTYCOL = 0;
+    dut->BORDERCOLOR = 0x6; // Medium Blue border
+    for (int c = 0; c < 40; c++) write_slow(false, 0x0400 + c, 0x36); // Top half Lo-Res = 6 (Med Blue), bottom = 3 (Purple)
+    dut->monitor_type = 1; dut->MONOCOLOR = 0;
+    seek_hv(256, 0);
+    std::vector<uint32_t> lr_ntsc(912, 0);
+    for (int h = 0; h < 912; h++) { lr_ntsc[dut->H] = rgb24(); step_pix(); }
+    // Both Border (H=40) and Lo-Res color 6 (H=200) MUST match HIRES40 NTSC Medium Blue (0x3F8BCC)!
+    CHECK(lr_ntsc[40] == 0x3F8BCC && lr_ntsc[200] == 0x3F8BCC,
+          "Composite NTSC Border/Lo-Res MedBlue mismatch vs HGR: border=%06X lores=%06X (exp 3F8BCC)",
+          lr_ntsc[40], lr_ntsc[200]);
+
+    // 4-tap SHR 640 4-column dither cell: byte 0x10 = %00_01_00_00 (1 White pixel + 3 Black pixels per 4-px cell -> 0x3F3F3F!)
+    init_defaults();
+    dut->NEWVIDEO = 0xC1; dut->monitor_type = 1;
+    write_slow(true, 0x9D00, 0x80);
+    for (int e = 0; e < 16; e++) {
+        uint16_t col = (e & 1) ? 0x0FFF : 0x0000;
+        write_slow(true, 0x9E00 + e * 2, col & 0xFF);
+        write_slow(true, 0x9E01 + e * 2, (col >> 8) & 0x0F);
+    }
+    for (int b = 0; b < 160; b++) write_slow(true, 0x2000 + b, 0x10);
+    seek_hv(256, 0);
+    int qtr_gray_cnt = 0;
+    for (int h = 0; h < 912; h++) {
+        if (dut->H >= 60 && dut->H < 680 && rgb24() == 0x3F3F3F) qtr_gray_cnt++;
+        step_pix();
+    }
+    CHECK(qtr_gray_cnt > 600, "4-tap SHR 640 4-pixel dither cell failed to fuse uniformly to 0x3F3F3F (cnt=%d)", qtr_gray_cnt);
+
+    // Mid-scanline HIRES40 -> LORES40 split in Color RGB mode: border = Deep Red (0x1 -> DD0033),
+    // HIRES40 = White (0x7F -> FFFFFF), LORES40 = Light Green (0xCC -> 11DD00). Must have ZERO DD0033 border hole inside active window!
+    init_defaults();
+    dut->monitor_type = 0;
+    dut->BORDERCOLOR = 0x1; // Deep Red (DD0033) poison to detect any active-window border hole!
+    dut->TEXTG = 0; dut->HIRES_MODE = 1; dut->EIGHTYCOL = 0; dut->AN3 = 1;
+    for (int c = 0; c < 40; c++) {
+        write_slow(false, 0x2000 + c, 0x7F); // HGR White
+        write_slow(false, 0x0400 + c, 0xCC); // Lo-Res Light Green (11DD00)
+    }
+    seek_hv(256, 0);
+    int border_holes = 0, saw_hgr_w = 0, saw_lr_g = 0;
+    for (int h = 0; h < 912; h++) {
+        if (dut->H == 364) dut->HIRES_MODE = 0; // Flip HIRES40 -> LORES40 mid-scanline at col 20!
+        uint32_t c = rgb24();
+        if (dut->H >= 110 && dut->H <= 630) {
+            if (c == 0xDD0033) border_holes++;
+            if (c == 0xFFFFFF) saw_hgr_w++;
+            if (c == 0x11DD00) saw_lr_g++;
+        }
+        step_pix();
+    }
+    CHECK(border_holes == 0 && saw_hgr_w > 200 && saw_lr_g > 200,
+          "Mid-scanline HIRES40->LORES40 split punched %d border holes (w=%d g=%d)!", border_holes, saw_hgr_w, saw_lr_g);
+
+    // Late-HBL (H=885, AFTER H=750..870 prefetch!) NEWVIDEO[7] 0 -> 1 split: first SHR line MUST use prefetched palette!
+    init_defaults();
+    dut->NEWVIDEO = 0x41; // SHRG=0 during H=750..870!
+    write_slow(true, 0x9D01, 0x00); // Line 1 SCB = 320 mode, palette 0
+    write_slow(true, 0x9E00, 0x60); write_slow(true, 0x9E01, 0x0F); // Palette 0 color 0 = Orange ($F60 -> FF6600)
+    for (int b = 0; b < 160; b++) write_slow(true, 0x20A0 + b, 0x00); // Line 1 pixels = color 0
+    seek_hv(256, 0); // Scanline 0 runs in Apple II mode (SHRG=0)
+    while (dut->H < 885) step_pix();
+    dut->NEWVIDEO = 0xC1; // Turn SHRG=1 at H=885 (after H=750..870 prefetch completed while SHRG was 0!)
+    while (!(dut->V == 257 && dut->H == 0)) step_pix();
+    int late_shr_orange = 0;
+    for (int h = 0; h < 912; h++) {
+        if (dut->H >= 60 && dut->H < 680 && rgb24() == 0xFF6600) late_shr_orange++;
+        step_pix();
+    }
+    CHECK(late_shr_orange == 620, "Late-HBL NEWVIDEO[7] 0->1 split missed SCB/palette prefetch (orange=%d, exp 620)!", late_shr_orange);
+
+    // Composite NTSC White-on-Medium-Blue ($C022 = 0xF6) 40-col AND 80-col vertical text stems ('|' = 0xFC):
+    // Every column across all 4 subcarrier phases MUST preserve full bright luma (G >= 0xE0) without vanishing into 0x3F8BCC!
+    init_defaults();
+    dut->monitor_type = 1; // Composite NTSC
+    dut->BORDERCOLOR  = 0x6;
+    dut->TEXTCOLOR    = 0xF6; // White FG on Medium Blue BG
+    dut->TEXTG        = 1;
+    dut->EIGHTYCOL    = 0;
+    for (int c = 0; c < 40; c++) {
+        write_slow(false, 0x0400 + c, (c < 8) ? 0xFC : 0xA0); // 8 vertical bars '|' then spaces
+        write_slow(true,  0x0400 + c, (c < 8) ? 0xFC : 0xA0);
+    }
+    seek_hv(259, 0); // scanline 3 (middle row of '|' glyph, purely vertical 1-glyph-px stem!)
+    int stems40 = 0, prev_hi = 0;
+    for (int h = 0; h < 912; h++) {
+        uint8_t g = (rgb24() >> 8) & 0xFF;
+        int hi = (g >= 0xE0) ? 1 : 0;
+        if (hi && !prev_hi) stems40++;
+        prev_hi = hi;
+        step_pix();
+    }
+    CHECK(stems40 == 8, "Composite NTSC 40-col White-on-Blue dropped vertical stems! got=%d (exp 8)", stems40);
+
+    dut->EIGHTYCOL = 1;
+    seek_hv(259, 0);
+    int stems80 = 0; prev_hi = 0;
+    for (int h = 0; h < 912; h++) {
+        uint8_t g = (rgb24() >> 8) & 0xFF;
+        int hi = (g >= 0xE0) ? 1 : 0;
+        if (hi && !prev_hi) stems80++;
+        prev_hi = hi;
+        step_pix();
+    }
+    CHECK(stems80 == 16, "Composite NTSC 80-col White-on-Blue dropped vertical stems! got=%d (exp 16)", stems80);
+
+    std::printf("  PASS: Wave 3 unified VGC RGB/NTSC palette, 40/80-col NTSC text stems, 4-tap SHR640 dither, 0-hole split & late-HBL SHR prefetch\n");
 }
 
 int main(int argc, char** argv) {

@@ -845,11 +845,11 @@ module scc
 		end
 	end
 `endif
-	/* RR0 */
-	wire cts_live_a = local_loopback_a ? 1'b1 : ~cts;
-	wire dcd_live_a = local_loopback_a ? 1'b1 :  dcd_a;
-	wire cts_live_b = local_loopback_b ? 1'b1 : ~cts_b;
-	wire dcd_live_b = local_loopback_b ? 1'b1 :  dcd_b;
+	/* RR0: in WR14[4] Local Loopback, internal RTS (WR5[1]) loops to CTS and DTR (WR5[7]) loops to DCD */
+	wire cts_live_a = local_loopback_a ? wr5_a[1] : ~cts;
+	wire dcd_live_a = local_loopback_a ? wr5_a[7] :  dcd_a;
+	wire cts_live_b = local_loopback_b ? wr5_b[1] : ~cts_b;
+	wire dcd_live_b = local_loopback_b ? wr5_b[7] :  dcd_b;
 
 	assign rr0_a = { 1'b0, /* Break */
 			 eom_latch_a, /* Tx Underrun/EOM */
@@ -1877,8 +1877,10 @@ txuart txuart_a
 	.o_uart_tx(tx_internal_a),  // Connect to internal signal for loopback
 	.o_busy(tx_busy_a));
 
-// External TX output
-assign txd = tx_internal_a;
+reg rxd_echo_a = 1'b1;
+always @(posedge clk) rxd_echo_a <= rxd;
+// External TX output: clamped to mark (1'b1) during WR14[4] Local Loopback, echoes 1-clk-synced rxd during WR14[3] Auto-Echo
+assign txd = local_loopback_a ? 1'b1 : (auto_echo_a ? rxd_echo_a : tx_internal_a);
 
 // Channel B UART instantiations (duplicate of channel A for serial loopback)
 rxuart rxuart_b (
@@ -1920,8 +1922,10 @@ txuart txuart_b
 	.o_uart_tx(tx_internal_b),
 	.o_busy(tx_busy_b));
 
-// External TX output for Channel B
-assign txd_b_out = tx_internal_b;
+reg rxd_echo_b = 1'b1;
+always @(posedge clk) rxd_echo_b <= rxd_b;
+// External TX output for Channel B: clamped to mark (1'b1) during WR14[4] Local Loopback, echoes 1-clk-synced rxd_b during WR14[3] Auto-Echo
+assign txd_b_out = local_loopback_b ? 1'b1 : (auto_echo_b ? rxd_echo_b : tx_internal_b);
 
 	// RTS outputs (active low): 0 = ready to receive, 1 = throttle when >=48 of 64 RX FIFO slots occupied
 	assign rts   = (rx_count_a >= 7'd48);

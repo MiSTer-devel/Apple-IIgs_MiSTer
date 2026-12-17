@@ -22,6 +22,7 @@ struct AudioHarness {
         dut.host_data_in = 0;
         dut.speaker_state = 0;
         dut.audio_mode = 0;
+        dut.adc_data = 0x80;
     }
 
     void tick(int n = 1) {
@@ -743,6 +744,94 @@ int main(int argc, char** argv) {
               "14-tick back-to-back $C03D write clobbered at phase %d: [$40]=%02X [$41]=%02X",
               phase, h.doc_read(0x40), h.doc_read(0x41));
     }
+
+    // -------------------------------------------------------------------------
+    // Test 11: Wave 3 Phase 2 — ES5503 Sync Master Fractional Phase, AM Halted
+    //          Carrier Volume Prime, Left-Solo Stereo Hold & Narrow $C030 Pulse
+    // -------------------------------------------------------------------------
+    h.reset();
+    for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0xC0);
+    h.doc_write(0xE1, 3 << 1); // 4 oscs (0..3)
+    // (a) Sync Master Osc 0 with non-power-of-two freq (0xC000 -> 49152/131072 = 3/8 table per scan):
+    //     In exactly 8 scan rounds (8 * 6 * 16 = 768 ticks): 8 * (3/8) = 3.000 -> wraps 3 TIMES!
+    //     (Old sync_zero_acc discarded the 1/8 remainder on wrap #1 at round 3, yielding only 2 wraps in 8 rounds!)
+    h.doc_write(0x00, 0x00); h.doc_write(0x20, 0xC0); // freq = 0xC000 (3/8 of 2^17 per scan)
+    h.doc_write(0x40, 0x80); h.doc_write(0x80, 0x01); h.doc_write(0xC0, 0x00);
+    h.doc_write(0x01, 0x00); h.doc_write(0x21, 0x10);
+    h.doc_write(0x41, 0x80); h.doc_write(0x81, 0x01); h.doc_write(0xC1, 0x00);
+    h.doc_write(0xA1, 0x00); // Partner Osc 1 running
+    h.doc_write(0xA0, 0x0C); // Osc 0 Sync master (mode=2) + IRQ enable ($08)!
+    h.glu_write(0, 0x0F);
+    h.glu_write(2, 0xE0);
+    (void)h.glu_read(1); // prime $E0 read latch
+    int sync_wraps = 0;
+    bool prev_irq = (h.dut.irq != 0);
+    uint64_t sync_deadline = h.tick_count + (8ULL * 6ULL * 16ULL);
+    while (h.tick_count < sync_deadline) {
+        h.tick(1);
+        bool cur_irq = (h.dut.irq != 0);
+        if (cur_irq && !prev_irq) {
+            sync_wraps++;
+            (void)h.glu_read(1);
+            cur_irq = (h.dut.irq != 0);
+        }
+        prev_irq = cur_irq;
+    }
+    CHECK(sync_wraps == 3, "Sync master discarded fractional phase on wrap! wraps=%d in 8 rounds (exp 3)", sync_wraps);
+    h.doc_write(0xA0, 0x01); h.doc_write(0xA1, 0x01);
+
+    // (b) Odd AM modulator (Osc 1) primes halted carrier (Osc 2, control[0]=1) volume register!
+    for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0x6A);
+    h.doc_write(0x42, 0x00); // Osc 2 volume initially 0
+    h.doc_write(0xA2, 0x01); // Osc 2 HALTED!
+    h.doc_write(0x01, 0x00); h.doc_write(0x21, 0x00); h.doc_write(0x81, 0x01); h.doc_write(0xC1, 0x00);
+    h.doc_write(0xA1, 0x04); // Osc 1 AM running
+    h.tick(16 * 12);
+    CHECK(h.doc_read(0x42) == 0x6A, "AM modulator failed to update halted carrier Osc 2 volume (%02X, exp 6A)", h.doc_read(0x42));
+    h.doc_write(0xA1, 0x01);
+
+    // (c) Hard-Left solo (CA0=1 active alone, CA0=0 halted) MUST stay panned Left (R == 0) in Auto mode!
+    h.reset();
+    for (int i = 0; i < 256; i++) h.ram_write(0x0100 + i, 0xFF);
+    h.doc_write(0xE1, 3 << 1);
+    h.dut.audio_mode = 0; // Auto (Stereo/Mono)
+    h.glu_write(0, 0x0F);
+    h.doc_write(0x01, 0x00); h.doc_write(0x21, 0x04); h.doc_write(0x41, 0xC8);
+    h.doc_write(0x81, 0x01); h.doc_write(0xC1, 0x00); h.doc_write(0xA1, 0x10); // CA0=1 (Left) ONLY!
+    h.tick(16 * 120000);
+    CHECK((int16_t)h.dut.sound_out_l > 8000 && std::abs((int16_t)h.dut.sound_out_r) <= 2,
+          "CA0=1 Left solo collapsed into Right channel! L=%d R=%d",
+          (int16_t)h.dut.sound_out_l, (int16_t)h.dut.sound_out_r);
+
+    // (d) Sub-osc_en narrow 5-tick $C030 speaker RMW/PWM pulse across ALL 16 osc_en phases MUST NOT alias to 0!
+    for (int ph = 0; ph < 16; ph++) {
+        h.reset();
+        h.doc_write(0xE1, 1 << 1);
+        h.glu_write(0, 0x0F);
+        h.tick(16 * 120000 + ph); // let VCA reach full gain and step through every 0..15 sub-osc_en phase
+        h.dut.speaker_state = 1;
+        h.tick(5);
+        h.dut.speaker_state = 0;
+        int16_t peak_narrow = 0;
+        for (int k = 0; k < 16 * 8; k++) {
+            h.tick(1);
+            int16_t s = (int16_t)h.dut.sound_out_l;
+            if (std::abs(s) > peak_narrow) peak_narrow = std::abs(s);
+        }
+        CHECK(peak_narrow > 400, "Narrow 5-tick $C030 speaker pulse aliased to silence at phase %d (peak=%d)!", ph, peak_narrow);
+    }
+
+    // =========================================================================
+    // Test 12: ES5503 $E2 Live A/D Converter Digitizer Readback via SoundGLU
+    // =========================================================================
+    h.reset();
+    for (uint8_t v : {uint8_t(0x80), uint8_t(0x00), uint8_t(0x5A), uint8_t(0xA5), uint8_t(0xFF)}) {
+        h.dut.adc_data = v;
+        h.tick(4);
+        uint8_t got = h.doc_read(0xE2);
+        CHECK(got == v, "ES5503 $E2 ADC readback mismatch: got 0x%02X exp 0x%02X", got, v);
+    }
+    h.dut.adc_data = 0x80;
 
     if (g_failures == 0) {
         std::printf("audio_tb: ALL TESTS PASSED (0 failures)\n");

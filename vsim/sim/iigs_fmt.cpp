@@ -179,30 +179,141 @@ int woz_disk_type(const uint8_t *buf, size_t size)
 }
 
 // ===========================================================================
-// 140K sector order (DOS 3.3 <-> ProDOS)
+// 140K sector order (DOS 3.3 <-> ProDOS), with automated detection
+// ( these files are infamously inconsistent,
+//    .do/.po have no headers, and .dsk are sometimes renamed .do/.po files..! )
 // ===========================================================================
-// DOS 3.3 logical sector <-> ProDOS sector position within a track. DOS
-// logical d sits at physical {0,13,11,9,7,5,3,1,14,12,10,8,6,4,2,15}[d];
-// ProDOS position p sits at physical {0,2,4,...,14,1,3,...,15}[p]. Composing
-// the two gives d <-> 15-d for d=1..14 (0 and 15 fixed). That map is its own
-// inverse, so both directions use the same table. The old tables were
-// physical-interleave tables, and a .po 5.25" image booted to a BRK in the
-// boot block.
-static const int DOS_TO_PRODOS[16] = { 0, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 15 };
-static const int PRODOS_TO_DOS[16] = { 0, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 15 };
+// File sector index -> physical sector ID.
+static const uint8_t DOS_PHYSICAL[16] =
+    { 0x00, 0x07, 0x0E, 0x06, 0x0D, 0x05, 0x0C, 0x04,
+      0x0B, 0x03, 0x0A, 0x02, 0x09, 0x01, 0x08, 0x0F };
+static const uint8_t PRODOS_PHYSICAL[16] =
+    { 0x00, 0x08, 0x01, 0x09, 0x02, 0x0A, 0x03, 0x0B,
+      0x04, 0x0C, 0x05, 0x0D, 0x06, 0x0E, 0x07, 0x0F };
 
-static void reorder_140k(uint8_t *dst, const uint8_t *src, const int map[16])
+static int sector_for_physical(const uint8_t map[16], int physical)
+{
+	for (int i = 0; i < A2_SECTORS_PER_TRACK; i++)
+		if (map[i] == physical) return i;
+	return -1;
+}
+
+static void reorder_track(uint8_t *dst, const uint8_t *src,
+                          const uint8_t src_map[16], const uint8_t dst_map[16])
+{
+	for (int d = 0; d < A2_SECTORS_PER_TRACK; d++) {
+		int s = sector_for_physical(src_map, dst_map[d]);
+		memcpy(dst + d * A2_SECTOR_SIZE, src + s * A2_SECTOR_SIZE, A2_SECTOR_SIZE);
+	}
+}
+
+static void reorder_140k(uint8_t *dst, const uint8_t *src,
+                         const uint8_t src_map[16], const uint8_t dst_map[16])
 {
 	for (int t = 0; t < A2_TRACKS_525; t++) {
 		const uint8_t *st = src + (size_t)t * A2_TRACK_SIZE;
 		uint8_t *dt = dst + (size_t)t * A2_TRACK_SIZE;
-		for (int s = 0; s < A2_SECTORS_PER_TRACK; s++)
-			memcpy(dt + map[s] * A2_SECTOR_SIZE, st + s * A2_SECTOR_SIZE, A2_SECTOR_SIZE);
+		reorder_track(dt, st, src_map, dst_map);
 	}
 }
 
-void a2_dos_to_prodos(uint8_t *dst, const uint8_t *src) { reorder_140k(dst, src, DOS_TO_PRODOS); }
-void a2_prodos_to_dos(uint8_t *dst, const uint8_t *src) { reorder_140k(dst, src, PRODOS_TO_DOS); }
+void a2_dos_to_prodos(uint8_t *dst, const uint8_t *src)
+{
+	reorder_140k(dst, src, DOS_PHYSICAL, PRODOS_PHYSICAL);
+}
+
+void a2_prodos_to_dos(uint8_t *dst, const uint8_t *src)
+{
+	reorder_140k(dst, src, PRODOS_PHYSICAL, DOS_PHYSICAL);
+}
+
+void a2_dos_track_to_prodos(uint8_t *dst, const uint8_t *src)
+{
+	reorder_track(dst, src, DOS_PHYSICAL, PRODOS_PHYSICAL);
+}
+
+int a2_dos_sector_to_prodos(int dos_file_sector)
+{
+	if (dos_file_sector < 0 || dos_file_sector >= A2_SECTORS_PER_TRACK) return -1;
+	return sector_for_physical(PRODOS_PHYSICAL, DOS_PHYSICAL[dos_file_sector]);
+}
+
+static void read_ordered_sector(uint8_t *dst, const uint8_t *image, int track,
+                                int target_sector, const uint8_t source_map[16],
+                                const uint8_t target_map[16])
+{
+	int source_sector = sector_for_physical(source_map, target_map[target_sector]);
+	const uint8_t *src = image + (size_t)track * A2_TRACK_SIZE +
+	                     (size_t)source_sector * A2_SECTOR_SIZE;
+	memcpy(dst, src, A2_SECTOR_SIZE);
+}
+
+static int prodos_volume_probe(const uint8_t *image, const uint8_t source_map[16])
+{
+	uint8_t block[512];
+	read_ordered_sector(block, image, 0, 4, source_map, PRODOS_PHYSICAL);
+	read_ordered_sector(block + 256, image, 0, 5, source_map, PRODOS_PHYSICAL);
+
+	const uint8_t *entry = block + 4;
+	int name_len = entry[0] & 0x0F;
+	if ((entry[0] & 0xF0) != 0xF0 || name_len < 1 || name_len > 15) return 0;
+	if (entry[1] < 'A' || entry[1] > 'Z') return 0;
+	for (int i = 1; i < name_len; i++) {
+		uint8_t c = entry[1 + i];
+		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.')) return 0;
+	}
+	if (entry[0x1F] != 0x27 || entry[0x20] != 0x0D) return 0;
+	uint16_t bitmap = rd_le16(entry + 0x23);
+	uint16_t blocks = rd_le16(entry + 0x25);
+	return bitmap >= 3 && bitmap < blocks && blocks == (A2_525_IMAGE_SIZE / A2_BLOCK_SIZE);
+}
+
+static int dos_vtoc_probe(const uint8_t *image, const uint8_t source_map[16])
+{
+	uint8_t vtoc[A2_SECTOR_SIZE];
+	read_ordered_sector(vtoc, image, 17, 0, source_map, DOS_PHYSICAL);
+	return vtoc[1] == 17 && vtoc[2] < 16 && vtoc[3] == 3 &&
+	       vtoc[0x34] == A2_TRACKS_525 && vtoc[0x35] == A2_SECTORS_PER_TRACK &&
+	       rd_le16(vtoc + 0x36) == A2_SECTOR_SIZE;
+}
+
+A2SectorOrder a2_detect_525_order(const uint8_t *image, size_t size)
+{
+	if (!image || size != A2_525_IMAGE_SIZE) return A2_ORDER_UNKNOWN;
+
+	int po_direct = prodos_volume_probe(image, PRODOS_PHYSICAL);
+	int do_direct = dos_vtoc_probe(image, DOS_PHYSICAL);
+	if (po_direct) return A2_ORDER_PRODOS;
+	if (do_direct) return A2_ORDER_DOS;
+
+	if (prodos_volume_probe(image, DOS_PHYSICAL)) return A2_ORDER_DOS;
+	if (dos_vtoc_probe(image, PRODOS_PHYSICAL)) return A2_ORDER_PRODOS;
+	return A2_ORDER_UNKNOWN;
+}
+
+static int ext_is_ascii(const char *ext, const char *want)
+{
+	if (!ext || !want) return 0;
+	while (*ext && *want) {
+		char a = *ext++;
+		char b = *want++;
+		if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+		if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+		if (a != b) return 0;
+	}
+	return *ext == 0 && *want == 0;
+}
+
+A2SectorOrder a2_resolve_525_order(const uint8_t *image, size_t size, const char *ext)
+{
+	if (size != A2_525_IMAGE_SIZE ||
+	    !(ext_is_ascii(ext, "po") || ext_is_ascii(ext, "do") || ext_is_ascii(ext, "dsk")))
+		return A2_ORDER_UNKNOWN;
+
+	A2SectorOrder detected = a2_detect_525_order(image, size);
+	if (detected != A2_ORDER_UNKNOWN) return detected;
+	return ext_is_ascii(ext, "po") ? A2_ORDER_PRODOS : A2_ORDER_DOS;
+}
 
 // ===========================================================================
 // 5.25" 6-and-2 GCR (DSK <-> NIB), ported from dsk2nib_lib.cpp
@@ -221,11 +332,6 @@ static const uint8_t addr_epilog[] = { 0xde, 0xaa, 0xeb };
 static const uint8_t data_prolog[] = { 0xd5, 0xaa, 0xad };
 static const uint8_t data_epilog[] = { 0xde, 0xaa, 0xeb };
 
-static const int soft_interleave[16] =
-    { 0, 7, 0xE, 6, 0xD, 5, 0xC, 4, 0xB, 3, 0xA, 2, 9, 1, 8, 0xF };
-static const int phys_interleave[16] =
-    { 0, 0xD, 0xB, 9, 7, 5, 3, 1, 0xE, 0xC, 0xA, 8, 6, 4, 2, 0xF };
-
 static const uint8_t gcr6_table[0x40] = {
 	0x96, 0x97, 0x9a, 0x9b, 0x9d, 0x9e, 0x9f, 0xa6,
 	0xa7, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb2, 0xb3,
@@ -242,7 +348,7 @@ static inline uint8_t translate(uint8_t b) { return gcr6_table[b & 0x3f]; }
 static uint8_t untranslate(uint8_t x)
 {
 	const uint8_t *p = (const uint8_t *)memchr(gcr6_table, x, 0x40);
-	return p ? (uint8_t)(p - gcr6_table) : 0;
+	return p ? (uint8_t)(p - gcr6_table) : 0x80;
 }
 
 static void odd_even_encode(uint8_t a[2], int i)
@@ -283,16 +389,12 @@ static void nibbilize(const uint8_t *src, uint8_t *dest)
 // Build one full 6656-byte NIB track from a 4096-byte DOS-order track.
 static void nib_track_from_dsk(uint8_t *nibtrack, const uint8_t *dsktrack, int track)
 {
-	for (int phys = 0; phys < A2_SECTORS_PER_TRACK; phys++) {
-		// physical position -> logical sector
-		int logical = 0;
-		for (int i = 0; i < A2_SECTORS_PER_TRACK; i++)
-			if (phys_interleave[i] == phys) { logical = i; break; }
+	for (int position = 0; position < A2_SECTORS_PER_TRACK; position++) {
+		int sector = DOS_PHYSICAL[position];
+		int file_sector = DOS_PHYSICAL[sector];
+		const uint8_t *sec = dsktrack + file_sector * A2_SECTOR_SIZE;
 
-		int soft = soft_interleave[logical];
-		const uint8_t *sec = dsktrack + soft * A2_SECTOR_SIZE;
-
-		uint8_t *o = nibtrack + phys * BYTES_PER_NIB_SECTOR;
+		uint8_t *o = nibtrack + position * BYTES_PER_NIB_SECTOR;
 		memset(o, GAP_BYTE, GAP1_LEN);
 		o += GAP1_LEN;
 
@@ -300,8 +402,8 @@ static void nib_track_from_dsk(uint8_t *nibtrack, const uint8_t *dsktrack, int t
 		memcpy(o, addr_prolog, 3); o += 3;
 		odd_even_encode(o, DEFAULT_VOLUME); o += 2;
 		odd_even_encode(o, track);          o += 2;
-		odd_even_encode(o, logical);        o += 2;
-		odd_even_encode(o, DEFAULT_VOLUME ^ track ^ logical); o += 2;
+		odd_even_encode(o, sector);         o += 2;
+		odd_even_encode(o, DEFAULT_VOLUME ^ track ^ sector); o += 2;
 		memcpy(o, addr_epilog, 3); o += 3;
 
 		memset(o, GAP_BYTE, GAP2_LEN); o += GAP2_LEN;
@@ -321,42 +423,63 @@ void a2_dsk_to_nib(uint8_t *nib, const uint8_t *dsk)
 }
 
 // Parse one NIB sector out of a byte stream. Returns 1 and fills sector/track
-// on success. State machine ported from dsk2nib_lib.cpp parse_nib_sector.
-static int parse_nib_sector(const uint8_t *d, int len, uint8_t *out256, int *track, int *sector)
+// and the number of bytes scanned/decoded on success.
+static int parse_nib_sector(const uint8_t *d, int len, uint8_t *out256,
+                            int *track, int *sector, int *consumed)
 {
 	int pos = 0, state = 0;
+	uint8_t vol = 0;
 	uint8_t primary[PRIMARY_BUF_LEN], secondary[SECONDARY_BUF_LEN], checksum;
+	*consumed = 0;
 
 	while (pos < len) {
 		uint8_t b = d[pos++];
 		switch (state) {
 		case 0: if (b == 0xd5) state = 1; break;
-		case 1: state = (b == 0xaa) ? 2 : 0; break;
-		case 2: state = (b == 0x96) ? 3 : 0; break;
-		case 3: if (pos >= len) return 0; odd_even_decode(b, d[pos++]); state = 4; break; // volume
+		case 1: state = (b == 0xaa) ? 2 : (b == 0xd5 ? 1 : 0); break;
+		case 2: state = (b == 0x96) ? 3 : (b == 0xd5 ? 1 : 0); break;
+		case 3: if (pos >= len) return 0; vol     = odd_even_decode(b, d[pos++]); state = 4; break;
 		case 4: if (pos >= len) return 0; *track  = odd_even_decode(b, d[pos++]); state = 5; break;
 		case 5: if (pos >= len) return 0; *sector = odd_even_decode(b, d[pos++]); state = 6; break;
-		case 6: if (pos >= len) return 0; pos++;  state = 7; break;  // checksum (ignored)
+		case 6: {
+			if (pos >= len) return 0;
+			uint8_t addr_chk = odd_even_decode(b, d[pos++]);
+			state = ((vol ^ *track ^ *sector) == addr_chk) ? 7 : 0;
+			break;
+		}
 		case 7: if (b == 0xde) state = 8; break;
 		case 8: state = (b == 0xaa) ? 9 : 7; break;
 		case 9: if (b == 0xd5) state = 10; break;
-		case 10: state = (b == 0xaa) ? 11 : 9; break;
-		case 11: state = (b == 0xad) ? 12 : 9; break;
+		case 10: state = (b == 0xaa) ? 11 : (b == 0xd5 ? 10 : 9); break;
+		case 11: state = (b == 0xad) ? 12 : (b == 0x96 ? 3 : (b == 0xd5 ? 10 : 9)); break;
 		case 12: {
-			checksum = untranslate(b);
+			bool bad_gcr = false;
+			uint8_t v = untranslate(b);
+			if (v & 0x80) bad_gcr = true;
+			checksum = v & 0x3f;
 			secondary[0] = checksum;
 			for (int i = 1; i < SECONDARY_BUF_LEN; i++) {
 				if (pos >= len) return 0;
-				checksum ^= untranslate(d[pos++]);
+				v = untranslate(d[pos++]);
+				if (v & 0x80) bad_gcr = true;
+				checksum ^= (v & 0x3f);
 				secondary[i] = checksum;
 			}
 			for (int i = 0; i < PRIMARY_BUF_LEN; i++) {
 				if (pos >= len) return 0;
-				checksum ^= untranslate(d[pos++]);
+				v = untranslate(d[pos++]);
+				if (v & 0x80) bad_gcr = true;
+				checksum ^= (v & 0x3f);
 				primary[i] = checksum;
 			}
 			if (pos >= len) return 0;
-			checksum ^= untranslate(d[pos++]);   // data checksum (ignored)
+			v = untranslate(d[pos++]);
+			if (v & 0x80) bad_gcr = true;
+			checksum ^= (v & 0x3f);
+			if (bad_gcr || checksum != 0) {
+				state = 0;
+				break;
+			}
 
 			for (int i = 0; i < PRIMARY_BUF_LEN; i++) {
 				int index = i % SECONDARY_BUF_LEN;
@@ -368,6 +491,7 @@ static int parse_nib_sector(const uint8_t *d, int len, uint8_t *out256, int *tra
 				}
 				out256[i] = (primary[i] << 2) | (bit1 << 1) | bit0;
 			}
+			*consumed = pos;
 			return 1;
 		}
 		default: state = 0; break;
@@ -376,36 +500,51 @@ static int parse_nib_sector(const uint8_t *d, int len, uint8_t *out256, int *tra
 	return 0;
 }
 
-// Parse one 6656-byte NIB track into a 4096-byte DOS-order track. Returns the
-// number of sectors recovered.
-//
-// A NIB track is a CIRCULAR dump cut at an arbitrary rotational point, so one
-// sector's nibbles almost always straddle the end->start boundary. Scan an
-// unrolled ring (track + one sector's worth appended) so the wrapped sector
-// parses too, and dedupe by sector number in case a sector is seen twice.
-static int nib_track_to_dsk_track(const uint8_t *nt, uint8_t *dt)
+// Parse a framed 5.25" byte stream (already wrapped across track seam) into a
+// 4096-byte DOS-order track. Fills *valid_mask with bit fs = 1 for each valid
+// DOS-order sector recovered.
+static int decode_525_byte_stream(const uint8_t *buf, int len, int stop_pos,
+                                  uint8_t *dt, uint16_t *valid_mask)
 {
-	static uint8_t ring[A2_NIB_TRACK_SIZE + BYTES_PER_NIB_SECTOR + 64];
-	memcpy(ring, nt, A2_NIB_TRACK_SIZE);
-	memcpy(ring + A2_NIB_TRACK_SIZE, nt, BYTES_PER_NIB_SECTOR + 64);
-
 	int got = 0, pos = 0;
 	uint16_t seen = 0;
-	while (pos < A2_NIB_TRACK_SIZE) {
+	uint16_t vmask = 0;
+	memset(dt, 0, A2_TRACK_SIZE);
+	while (pos < stop_pos && got < A2_SECTORS_PER_TRACK) {
 		uint8_t sec[A2_SECTOR_SIZE];
-		int tr, s;
-		if (parse_nib_sector(ring + pos, (int)sizeof(ring) - pos, sec, &tr, &s)) {
-			if (s >= 0 && s < A2_SECTORS_PER_TRACK && !(seen & (1u << s))) {
-				memcpy(dt + soft_interleave[s] * A2_SECTOR_SIZE, sec, A2_SECTOR_SIZE);
-				seen |= (uint16_t)(1u << s);
-				got++;
+		int tr, s, consumed;
+		if (parse_nib_sector(buf + pos, len - pos, sec, &tr, &s, &consumed)) {
+			if (s >= 0 && s < A2_SECTORS_PER_TRACK) {
+				uint16_t bit = (uint16_t)(1U << s);
+				if (!(seen & bit)) {
+					int file_sector = DOS_PHYSICAL[s];
+					memcpy(dt + file_sector * A2_SECTOR_SIZE, sec, A2_SECTOR_SIZE);
+					seen  |= bit;
+					vmask |= (uint16_t)(1U << file_sector);
+					got++;
+				}
 			}
-			pos += BYTES_PER_NIB_SECTOR;
+			pos += (consumed > 0) ? consumed : 1;
 		} else {
 			pos++;
 		}
 	}
+	if (valid_mask) *valid_mask = vmask;
 	return got;
+}
+
+// Parse one 6656-byte NIB track into a 4096-byte DOS-order track (with ring wrap).
+static int nib_track_to_dsk_track(const uint8_t *nt, uint8_t *dt)
+{
+	uint8_t ring[A2_NIB_TRACK_SIZE + BYTES_PER_NIB_SECTOR + 64];
+	int data_len = A2_NIB_TRACK_SIZE;
+	while (data_len > 0 && nt[data_len - 1] == 0x00) data_len--;
+	if (data_len < BYTES_PER_NIB_SECTOR) data_len = A2_NIB_TRACK_SIZE;
+	int tail = BYTES_PER_NIB_SECTOR + 64;
+	if (tail > data_len) tail = data_len;
+	memcpy(ring, nt, (size_t)data_len);
+	memcpy(ring + data_len, nt, (size_t)tail);
+	return decode_525_byte_stream(ring, data_len + tail, data_len, dt, NULL);
 }
 
 int a2_nib_to_dsk(uint8_t *dsk, const uint8_t *nib)
@@ -419,6 +558,18 @@ int a2_nib_to_dsk(uint8_t *dsk, const uint8_t *nib)
 	return ok;
 }
 
+// Per-track versions of the above, for NIB write-back
+void a2_dsk_track_to_nib(uint8_t *nibtrack, const uint8_t *dsktrack, int track)
+{
+	if (track < 0 || track >= A2_TRACKS_525) return;
+	nib_track_from_dsk(nibtrack, dsktrack, track);
+}
+
+int a2_nib_track_to_dsk(const uint8_t *nibtrack, uint8_t *dsktrack)
+{
+	return nib_track_to_dsk_track(nibtrack, dsktrack);
+}
+
 // ===========================================================================
 // 5.25" "easy WOZ" (DOS-order DSK <-> WOZ2)
 // ===========================================================================
@@ -429,9 +580,56 @@ int a2_nib_to_dsk(uint8_t *dsk, const uint8_t *nib)
 #define WOZ_TRK_DIR    (160 * 8)         // 1280
 #define WOZ525_BLOCKS_PER_TRACK 13
 #define WOZ525_FIRST_BLOCK 3
-#define WOZ525_BITS    (WOZ525_BLOCKS_PER_TRACK * A2_BLOCK_SIZE * 8)  // 53248
 
 #define WOZ525_SIZE    (1536 + A2_TRACKS_525 * WOZ525_BLOCKS_PER_TRACK * A2_BLOCK_SIZE)
+
+// Frame a track's WOZ BITS into disk bytes (simple self-sync framer).
+// Scans up to 16,384 extra wrapped bits past bit_count (> 2.5 full 3.5" sectors)
+// so any sector straddling the physical index seam (bit_count-1 -> 0) after
+// formatting or rotational writes is framed intact without truncation.
+static int frame_track(const uint8_t *bits, uint32_t bit_count, uint8_t *out, int out_cap)
+{
+	if (bit_count == 0) return 0;
+	int n = 0;
+	uint8_t reg = 0;
+	uint32_t extra = (bit_count < 16384U) ? bit_count : 16384U;
+	uint32_t limit = bit_count + extra;
+	for (uint32_t i = 0; i < limit; i++) {
+		uint32_t bi = (i >= bit_count) ? (i - bit_count) : i;
+		int bit = (bits[bi >> 3] >> (7 - (bi & 7))) & 1;
+		reg = (uint8_t)((reg << 1) | bit);
+		if (reg & 0x80) {
+			if (n < out_cap) out[n++] = reg;
+			reg = 0;
+		}
+	}
+	return n;
+}
+
+// Lay one NIB track out as WOZ bits. A run of 0xFF bytes that ends on a D5
+// prologue is a gap: it becomes 10-bit self-sync bytes, four for every five
+// bytes so the track keeps its length, and the drive's sequencer can lock on
+// to the field that follows. Every other byte is written as 8 bits.
+static uint32_t nib_track_to_bits(uint8_t *bits, const uint8_t *nib)
+{
+	uint32_t bit = 0;
+	int i = 0;
+	while (i < A2_NIB_TRACK_SIZE) {
+		int run = 0;
+		while (i + run < A2_NIB_TRACK_SIZE && nib[i + run] == 0xFF) run++;
+		int gap = run && (i + run == A2_NIB_TRACK_SIZE || nib[i + run] == 0xD5);
+		int count = gap ? run * 4 / 5 : (run ? run : 1);
+		int width = gap ? 10 : 8;
+		for (int k = 0; k < count; k++) {
+			uint8_t v = run ? 0xFF : nib[i];
+			for (int b = 7; b >= 0; b--, bit++)
+				if (v & (1 << b)) bits[bit >> 3] |= 0x80 >> (bit & 7);
+			bit += width - 8;
+		}
+		i += run ? run : 1;
+	}
+	return bit;
+}
 
 static void woz_put_chunk_hdr(uint8_t *p, const char *id, uint32_t size)
 {
@@ -439,14 +637,10 @@ static void woz_put_chunk_hdr(uint8_t *p, const char *id, uint32_t size)
 	wr_le32(p + 4, size);
 }
 
-size_t a2_dsk_to_woz525(uint8_t *woz, size_t woz_cap, const uint8_t *dsk)
+size_t a2_nib_to_woz525(uint8_t *woz, size_t woz_cap, const uint8_t *nib)
 {
 	if (woz_cap < WOZ525_SIZE) return 0;
 	memset(woz, 0, WOZ525_SIZE);
-
-	// nibblize all tracks first
-	static uint8_t nib[A2_NIB_IMAGE_SIZE];
-	a2_dsk_to_nib(nib, dsk);
 
 	uint8_t *p = woz;
 	// File header (CRC filled in at the end)
@@ -494,10 +688,8 @@ size_t a2_dsk_to_woz525(uint8_t *woz, size_t woz_cap, const uint8_t *dsk)
 		uint8_t *e = trk_dir + t * 8;
 		wr_le16(e + 0, (uint16_t)block);                 // starting block
 		wr_le16(e + 2, WOZ525_BLOCKS_PER_TRACK);          // block count
-		wr_le32(e + 4, WOZ525_BITS);                      // bit count
-		// BITS = the 6656-byte NIB track, byte-aligned (each nibble byte = 8 bits)
-		memcpy(bits + (size_t)t * WOZ525_BLOCKS_PER_TRACK * A2_BLOCK_SIZE,
-		       nib + (size_t)t * A2_NIB_TRACK_SIZE, A2_NIB_TRACK_SIZE);
+		wr_le32(e + 4, nib_track_to_bits(bits + (size_t)t * WOZ525_BLOCKS_PER_TRACK * A2_BLOCK_SIZE,
+		                                 nib + (size_t)t * A2_NIB_TRACK_SIZE));   // bit count
 		block += WOZ525_BLOCKS_PER_TRACK;
 	}
 
@@ -505,6 +697,13 @@ size_t a2_dsk_to_woz525(uint8_t *woz, size_t woz_cap, const uint8_t *dsk)
 	uint32_t crc = woz_crc32(woz + 12, WOZ525_SIZE - 12);
 	wr_le32(woz + 8, crc);
 	return WOZ525_SIZE;
+}
+
+size_t a2_dsk_to_woz525(uint8_t *woz, size_t woz_cap, const uint8_t *dsk)
+{
+	static uint8_t nib[A2_NIB_IMAGE_SIZE];
+	a2_dsk_to_nib(nib, dsk);
+	return a2_nib_to_woz525(woz, woz_cap, nib);
 }
 
 // Locate a chunk by id; returns pointer to its data and fills *out_size, or NULL.
@@ -526,37 +725,42 @@ static const uint8_t *woz_find_chunk(const uint8_t *woz, size_t size,
 int a2_woz525_to_dsk(uint8_t *dsk, const uint8_t *woz, size_t woz_size)
 {
 	if (woz_disk_type(woz, woz_size) != 1) return 0;
-	const uint8_t *trks = woz_find_chunk(woz, woz_size, "TRKS", NULL);
-	if (!trks) return 0;
-
-	static uint8_t nib[A2_NIB_IMAGE_SIZE];
-	memset(nib, 0, sizeof(nib));
-
+	int ok = 1;
 	for (int t = 0; t < A2_TRACKS_525; t++) {
-		const uint8_t *e = trks + t * 8;
-		uint16_t start_block = rd_le16(e + 0);
-		uint16_t block_cnt   = rd_le16(e + 2);
-		if (block_cnt == 0) continue;
-		size_t off = (size_t)start_block * A2_BLOCK_SIZE;
-		if (off + A2_NIB_TRACK_SIZE > woz_size) return 0;
-		memcpy(nib + (size_t)t * A2_NIB_TRACK_SIZE, woz + off, A2_NIB_TRACK_SIZE);
+		if (a2_woz525_decode_track_masked(woz, woz_size, t,
+		                                  dsk + (size_t)t * A2_TRACK_SIZE, NULL) < A2_SECTORS_PER_TRACK)
+			ok = 0;
 	}
-	return a2_nib_to_dsk(dsk, nib);
+	return ok;
 }
 
-// Decode a single 5.25" track from a WOZ into dsk (143360) at track*4096.
-int a2_woz525_decode_track(const uint8_t *woz, size_t woz_size, int track, uint8_t *dsk)
+int a2_woz525_decode_track_masked(const uint8_t *woz, size_t woz_size, int track,
+                                  uint8_t *track_out, uint16_t *valid_mask)
 {
+	if (valid_mask) *valid_mask = 0;
 	if (woz_disk_type(woz, woz_size) != 1) return 0;
 	const uint8_t *trks = woz_find_chunk(woz, woz_size, "TRKS", NULL);
 	if (!trks || track < 0 || track >= A2_TRACKS_525) return 0;
 	const uint8_t *e = trks + track * 8;
 	uint16_t start_block = rd_le16(e + 0);
 	uint16_t block_cnt   = rd_le16(e + 2);
-	if (block_cnt == 0) return 0;
+	uint32_t bit_count   = rd_le32(e + 4);
+	if (block_cnt == 0 || bit_count == 0) return 0;
 	size_t off = (size_t)start_block * A2_BLOCK_SIZE;
-	if (off + A2_NIB_TRACK_SIZE > woz_size) return 0;
-	return nib_track_to_dsk_track(woz + off, dsk + (size_t)track * A2_TRACK_SIZE);
+	if (off + (size_t)block_cnt * A2_BLOCK_SIZE > woz_size ||
+	    bit_count > (uint32_t)block_cnt * A2_BLOCK_SIZE * 8) return 0;
+
+	uint8_t framed[A2_NIB_TRACK_SIZE + 3072];
+	int n = frame_track(woz + off, bit_count, framed, (int)sizeof(framed));
+	return decode_525_byte_stream(framed, n, n, track_out, valid_mask);
+}
+
+// Decode a single 5.25" track from a WOZ into dsk (143360) at track*4096.
+int a2_woz525_decode_track(const uint8_t *woz, size_t woz_size, int track, uint8_t *dsk)
+{
+	if (track < 0 || track >= A2_TRACKS_525) return 0;
+	return a2_woz525_decode_track_masked(woz, woz_size, track,
+	                                     dsk + (size_t)track * A2_TRACK_SIZE, NULL);
 }
 
 // Map a WOZ file LBA (512-block index) to its track index, or -1 (header/unmapped).
@@ -685,7 +889,8 @@ static void encode_data_35(BitW *w, const uint8_t *buf)
 	bw_62(w, chk[0]);
 }
 
-// Decode one sector's 699-byte GCR data field back to 512 bytes. 1 ok.
+// Decode one sector's 703-byte GCR data field + 2-byte DE AA epilogue (705 bytes)
+// back to 512 bytes, validating all 4 trailing Sony GCR checksum bytes. 1 ok.
 static int decode_data_35(const uint8_t *gcr, uint8_t *out512)
 {
 	uint8_t s0[175], s1[175], s2[175];
@@ -700,40 +905,56 @@ static int decode_data_35(const uint8_t *gcr, uint8_t *out512)
 		s1[i] = (uint8_t)(((b << 4) & 0xc0) | r1);
 		s2[i] = (uint8_t)(((b << 6) & 0xc0) | r2);
 	}
+	uint8_t ctop = un62(*p++); if (ctop == 0x80) return 0;
+	uint8_t c2   = un62(*p++); if (c2   == 0x80) return 0;
+	uint8_t c1   = un62(*p++); if (c1   == 0x80) return 0;
+	uint8_t c0   = un62(*p++); if (c0   == 0x80) return 0;
+	if (p[0] != 0xde || p[1] != 0xaa) return 0;
+
 	unsigned chk[3] = { 0, 0, 0 };
 	uint8_t data[524];
 	int di = 0;
 	for (int i = 0; i < 175; i++) {
 		chk[0] = (chk[0] & 0xff) << 1;
 		if (chk[0] & 0x100) chk[0]++;
-		uint8_t v0 = s0[i] ^ chk[0];
+		uint8_t v0 = s0[i] ^ (chk[0] & 0xff);
 		chk[2] += v0;
 		if (chk[0] & 0x100) { chk[2]++; chk[0] &= 0xff; }
 		data[di++] = v0;
 
-		uint8_t v1 = s1[i] ^ chk[2];
+		uint8_t v1 = s1[i] ^ (chk[2] & 0xff);
 		chk[1] += v1;
 		if (chk[2] >= 0x100) { chk[1]++; chk[2] &= 0xff; }
 		data[di++] = v1;
 		if (di == 524) break;
 
-		uint8_t v2 = s2[i] ^ chk[1];
+		uint8_t v2 = s2[i] ^ (chk[1] & 0xff);
 		chk[0] += v2;
 		if (chk[1] >= 0x100) { chk[0]++; chk[1] &= 0xff; }
 		data[di++] = v2;
 	}
+	uint8_t got_c2 = (uint8_t)(((ctop << 2) & 0xc0) | c2);
+	uint8_t got_c1 = (uint8_t)(((ctop << 4) & 0xc0) | c1);
+	uint8_t got_c0 = (uint8_t)(((ctop << 6) & 0xc0) | c0);
+	if (got_c0 != (chk[0] & 0xff) || got_c1 != (chk[1] & 0xff) || got_c2 != (chk[2] & 0xff))
+		return 0;
+
 	memcpy(out512, data + TAG35, 512);
 	return 1;
 }
 
-// Self-sync gap sizes (sync byte counts), derived from Clemens GAP1=500,GAP3=53.
-#define GAP1_SYNC_35 ((500 * 8) / 10)
-#define GAP3_SYNC_35 ((53  * 8) / 10)
+// Exact Sony 3.5" hardware speed-zone track capacities (matching woz_floppy_controller.sv
+// and flux_drive.v) so GS/OS single-revolution track formats overwrite the entire track
+// without leaving tail ghost headers.
+static const uint32_t zone_bits_35[5] = { 76928, 70592, 64192, 57856, 51456 };
+#define GAP1_LEAD_SYNC_35 128
+#define GAP3_SYNC_35      ((53 * 8) / 10)
 
 static void encode_track_35(BitW *w, int nt, const uint8_t *po)
 {
 	int region = region_of_track(nt);
 	int count = sectors_per_region_35[region];
+	uint32_t target_bits = zone_bits_35[region];
 	int ltrack = nt / 2;
 	int side = nt % 2;
 	int base = base_block_of_track(nt);
@@ -741,7 +962,7 @@ static void encode_track_35(BitW *w, int nt, const uint8_t *po)
 	uint8_t fmt = (uint8_t)(0x20 | 0x2);   // double-sided, interleave 2
 
 	bw_byte(w, 0xff);
-	bw_sync(w, GAP1_SYNC_35);
+	bw_sync(w, GAP1_LEAD_SYNC_35);
 
 	for (int phys = 0; phys < count; phys++) {
 		int lsec = phys_to_logical_35[region][phys];
@@ -768,6 +989,15 @@ static void encode_track_35(BitW *w, int nt, const uint8_t *po)
 			bw_sync(w, GAP3_SYNC_35);
 		}
 	}
+
+	// Pad tail gap (GAP4 -> index seam) with 8-bit 0xFF + 10-bit self-sync bytes
+	// to match the exact Sony speed-zone bit capacity.
+	while (w->bit + 8 <= target_bits && ((target_bits - w->bit) % 10) != 0)
+		bw_byte(w, 0xff);
+	while (w->bit + 10 <= target_bits)
+		bw_sync(w, 1);
+	if (w->bit < target_bits)
+		bw_bits(w, 0x3ff, (int)(target_bits - w->bit));
 }
 
 size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
@@ -835,24 +1065,99 @@ size_t a2_po_to_woz35(uint8_t *woz, size_t woz_cap, const uint8_t *po)
 	return total;
 }
 
-// Frame a track's WOZ BITS into disk bytes (simple self-sync framer with wrap-around).
-static int frame_track(const uint8_t *bits, uint32_t bit_count, uint8_t *out, int out_cap)
+int a2_woz35_decode_track_masked(const uint8_t *woz, size_t woz_size, int nt, uint8_t *track_out,
+                                 int *base_block, int *block_count, uint16_t *valid_mask)
 {
-	if (bit_count == 0) return 0;
-	int n = 0;
-	uint8_t reg = 0;
-	uint32_t extra = (bit_count < 12288U) ? bit_count : 12288U;
-	uint32_t limit = bit_count + extra;
-	for (uint32_t i = 0; i < limit; i++) {
-		uint32_t bi = (i >= bit_count) ? (i - bit_count) : i;
-		int bit = (bits[bi >> 3] >> (7 - (bi & 7))) & 1;
-		reg = (uint8_t)((reg << 1) | bit);
-		if (reg & 0x80) {
-			if (n < out_cap) out[n++] = reg;
-			reg = 0;
+	if (valid_mask) *valid_mask = 0;
+	init_from_gcr6();
+	if (nt < 0 || nt >= NT35) return 0;
+	const uint8_t *tmap = woz_find_chunk(woz, woz_size, "TMAP", NULL);
+	const uint8_t *trks = woz_find_chunk(woz, woz_size, "TRKS", NULL);
+	if (!trks) return 0;
+
+	int tidx = tmap ? tmap[nt] : nt;
+	if (tidx == 0xff || tidx >= NT35) return 0;
+
+	const uint8_t *e = trks + tidx * 8;
+	uint16_t start_block = rd_le16(e + 0);
+	uint16_t blk_cnt     = rd_le16(e + 2);
+	uint32_t bit_count   = rd_le32(e + 4);
+	if (blk_cnt == 0 || bit_count == 0) return 0;
+	size_t off = (size_t)start_block * A2_BLOCK_SIZE;
+	if (off + (size_t)blk_cnt * A2_BLOCK_SIZE > woz_size ||
+	    bit_count > (uint32_t)blk_cnt * A2_BLOCK_SIZE * 8) return 0;
+
+	uint8_t bytes[20 * 1024];
+	int n = frame_track(woz + off, bit_count, bytes, (int)sizeof(bytes));
+	int base = base_block_of_track(nt);
+	int want = sectors_per_region_35[region_of_track(nt)];
+	int exp_trk  = nt / 2;
+	int exp_side = nt & 1;
+	int got = 0;
+	uint16_t seen = 0;
+
+	int i = 0;
+	while (i + 10 <= n && got < want) {
+		if (bytes[i] == 0xd5 && bytes[i + 1] == 0xaa && bytes[i + 2] == 0x96) {
+			uint8_t lt = un62(bytes[i + 3]);
+			uint8_t ls = un62(bytes[i + 4]);
+			uint8_t st = un62(bytes[i + 5]);
+			uint8_t fm = un62(bytes[i + 6]);
+			uint8_t xr = un62(bytes[i + 7]);
+			int hdr_ok = (lt != 0x80 && ls != 0x80 && st != 0x80 && fm != 0x80 && xr != 0x80) &&
+			             ((lt ^ ls ^ st ^ fm) == xr) &&
+			             bytes[i + 8] == 0xde && bytes[i + 9] == 0xaa &&
+			             ((int)(lt | ((st & 1) << 6)) == exp_trk) &&
+			             ((int)((st >> 5) & 1) == exp_side) &&
+			             (ls < (uint8_t)want);
+			if (!hdr_ok) {
+				i += 3;
+				continue;
+			}
+			int j_lim = i + 80;
+			if (j_lim > n - 4) j_lim = n - 4;
+			int j = i + 10;
+			int found_data = 0;
+			while (j <= j_lim) {
+				if (bytes[j] == 0xd5 && bytes[j + 1] == 0xaa && bytes[j + 2] == 0x96)
+					break; // next address header arrived without data mark (torn GAP2)
+				if (bytes[j] == 0xd5 && bytes[j + 1] == 0xaa && bytes[j + 2] == 0xad) {
+					found_data = 1;
+					break;
+				}
+				j++;
+			}
+			if (!found_data) {
+				i = j;
+				continue;
+			}
+			uint8_t dsec = un62(bytes[j + 3]);
+			int dpos = j + 4;
+			if (dsec == 0x80 || (dsec != ls && dsec != 0x3f) || dpos + 705 > n) {
+				i = j + 3;
+				continue;
+			}
+			if (!(seen & (uint16_t)(1U << ls))) {
+				uint8_t sec[512];
+				if (decode_data_35(bytes + dpos, sec)) {
+					memcpy(track_out + (size_t)ls * 512, sec, 512);
+					seen |= (uint16_t)(1U << ls);
+					got++;
+					i = dpos + 705;
+				} else {
+					i = j + 3;
+				}
+			} else {
+				i = dpos + 705;
+			}
+		} else {
+			i++;
 		}
 	}
-	return n;
+	if (base_block)  *base_block = base;
+	if (block_count) *block_count = want;
+	if (valid_mask)  *valid_mask = seen;
+	return got;
 }
 
 // Decode a single 3.5" track nt into po (819200). Reports the ProDOS block range
@@ -860,48 +1165,10 @@ static int frame_track(const uint8_t *bits, uint32_t bit_count, uint8_t *out, in
 int a2_woz35_decode_track(const uint8_t *woz, size_t woz_size, int nt, uint8_t *po,
                           int *base_block, int *block_count)
 {
-	init_from_gcr6();
 	if (nt < 0 || nt >= NT35) return 0;
-	const uint8_t *trks = woz_find_chunk(woz, woz_size, "TRKS", NULL);
-	if (!trks) return 0;
-
-	const uint8_t *e = trks + nt * 8;
-	uint16_t start_block = rd_le16(e + 0);
-	uint16_t blk_cnt     = rd_le16(e + 2);
-	uint32_t bit_count   = rd_le32(e + 4);
-	if (blk_cnt == 0 || bit_count == 0) return 0;
-	size_t off = (size_t)start_block * A2_BLOCK_SIZE;
-	if (off + (size_t)blk_cnt * A2_BLOCK_SIZE > woz_size) return 0;
-
-	static uint8_t bytes[20 * 1024];
-	int n = frame_track(woz + off, bit_count, bytes, sizeof(bytes));
 	int base = base_block_of_track(nt);
-	int want = sectors_per_region_35[region_of_track(nt)];
-	int got = 0;
-	uint16_t seen = 0;
-
-	int i = 0;
-	while (i + 3 < n && got < want) {
-		if (bytes[i] == 0xd5 && bytes[i + 1] == 0xaa && bytes[i + 2] == 0xad) {
-			int dpos = i + 4;                        // skip mark(3) + spare(1)
-			if (dpos + 699 > n) break;
-			uint8_t lsec = un62(bytes[i + 3]);        // logical sector from spare byte
-			if (lsec < (uint8_t)want && !(seen & (uint16_t)(1U << lsec))) {
-				uint8_t sec[512];
-				if (decode_data_35(bytes + dpos, sec)) {
-					memcpy(po + (size_t)(base + lsec) * 512, sec, 512);
-					seen |= (uint16_t)(1U << lsec);
-					got++;
-				}
-			}
-			i = dpos + 699;
-		} else {
-			i++;
-		}
-	}
-	if (base_block)  *base_block = base;
-	if (block_count) *block_count = want;
-	return got;
+	return a2_woz35_decode_track_masked(woz, woz_size, nt, po + (size_t)base * 512,
+	                                    base_block, block_count, NULL);
 }
 
 int a2_woz35_to_po(uint8_t *po, const uint8_t *woz, size_t woz_size)
@@ -916,37 +1183,121 @@ int a2_woz35_to_po(uint8_t *po, const uint8_t *woz, size_t woz_size)
 // ===========================================================================
 // classification
 // ===========================================================================
-static int ext_is(const char *ext, const char *want)
-{
-	return ext && strcmp(ext, want) == 0;
-}
-
-DiskClass iigs_classify(const uint8_t *buf, size_t size, const char *ext)
+DiskClass iigs_classify(const uint8_t *buf, size_t buf_len, size_t image_size,
+                        const char *ext)
 {
 	// content probes first
-	int wt = woz_disk_type(buf, size);
+	int wt = woz_disk_type(buf, buf_len);
 	if (wt == 1) return DC_FLOPPY_525;
 	if (wt == 2) return DC_FLOPPY_35;
 
 	TwoMG m;
-	if (twomg_parse(buf, size, &m)) {
+	if (buf_len >= 64 && twomg_parse(buf, image_size, &m)) {
 		if (m.format == 2) return DC_FLOPPY_525;          // NIB payload
 		if (m.data_len == A2_525_IMAGE_SIZE) return DC_FLOPPY_525;
 		if (m.data_len == A2_35_IMAGE_SIZE)  return DC_FLOPPY_35;
 		return DC_HDD;
 	}
 
-	if (dc42_probe(buf, size)) {
+	if (buf_len >= 84 && dc42_probe(buf, image_size)) {
 		uint32_t ds = rd_be32(buf + 0x40);
 		if (ds == A2_35_IMAGE_SIZE || ds == 409600) return DC_FLOPPY_35;
 		return DC_HDD;
 	}
 
 	// bare images by size/extension
-	if (ext_is(ext, "nib") || size == A2_NIB_IMAGE_SIZE) return DC_FLOPPY_525;
-	if (size == A2_525_IMAGE_SIZE) return DC_FLOPPY_525;
-	if (size == A2_35_IMAGE_SIZE)  return DC_FLOPPY_35;   // §4 edge: 800K assumed floppy
-	if (ext_is(ext, "hdv") || ext_is(ext, "po")) return DC_HDD;
-	if (size > 0 && (size % A2_BLOCK_SIZE) == 0) return DC_HDD;
+	if (ext_is_ascii(ext, "nib") || image_size == A2_NIB_IMAGE_SIZE) return DC_FLOPPY_525;
+	if (buf_len >= image_size &&
+	    a2_resolve_525_order(buf, image_size, ext) != A2_ORDER_UNKNOWN)
+		return DC_FLOPPY_525;
+	if (image_size == A2_525_IMAGE_SIZE &&
+	    (ext_is_ascii(ext, "po") || ext_is_ascii(ext, "do") || ext_is_ascii(ext, "dsk")))
+		return DC_FLOPPY_525;
+	if (image_size == A2_35_IMAGE_SIZE)  return DC_FLOPPY_35;   // §4 edge: 800K assumed floppy
+	if (ext_is_ascii(ext, "hdv") || ext_is_ascii(ext, "po")) return DC_HDD;
+	if (image_size > 0 && (image_size % A2_BLOCK_SIZE) == 0) return DC_HDD;
 	return DC_UNKNOWN;
+}
+
+// ===========================================================================
+// Apple Partition Map (APM) parser for multi-partition IIgs CD-ROMs / HDDs
+// ===========================================================================
+static int ascii_eqi_n(const char *a, const char *b)
+{
+	while (*a && *b) {
+		char ca = *a++, cb = *b++;
+		if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
+		if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
+		if (ca != cb) return 0;
+	}
+	return *a == 0 && *b == 0;
+}
+
+int apm_parse(const uint8_t *buf, size_t buf_len, uint64_t image_size,
+              A2ApmPart *out_parts, int max_parts)
+{
+	if (!buf || !out_parts || max_parts <= 0 || buf_len < 1024) return 0;
+
+	// Check optional Block 0 Driver Descriptor Map ("ER" = 0x4552) for logical block size.
+	uint32_t blk_size = 512;
+	if (buf[0] == 0x45 && buf[1] == 0x52) {
+		uint16_t sb_blk = (uint16_t)((buf[2] << 8) | buf[3]);
+		if (sb_blk == 512 || sb_blk == 1024 || sb_blk == 2048)
+			blk_size = sb_blk;
+	}
+
+	// APM Entry 1 sits at block 1 (offset blk_size, or 512 fallback if blk_size > 512 but APM is 512-aligned).
+	size_t map_blk_sz = blk_size;
+	if (buf_len < map_blk_sz * 2 || !(buf[map_blk_sz] == 0x50 && buf[map_blk_sz + 1] == 0x4D)) {
+		if (buf[512] == 0x50 && buf[513] == 0x4D) {
+			map_blk_sz = 512;
+			blk_size   = 512;
+		} else {
+			return 0;
+		}
+	}
+
+	uint32_t scale = blk_size / 512;
+	uint32_t map_entries = rd_be32(buf + map_blk_sz + 4);
+	if (map_entries == 0 || map_entries > 64) return 0;
+
+	A2ApmPart raw_parts[64];
+	int nraw = 0;
+	for (uint32_t idx = 1; idx <= map_entries && nraw < 64; idx++) {
+		size_t off = (size_t)idx * map_blk_sz;
+		if (off + 80 > buf_len) break;
+		const uint8_t *e = buf + off;
+		if (e[0] != 0x50 || e[1] != 0x4D) break; // "PM"
+
+		char ptype[33], pname[33];
+		memcpy(pname, e + 16, 32); pname[32] = '\0';
+		memcpy(ptype, e + 48, 32); ptype[32] = '\0';
+
+		int is_prodos = ascii_eqi_n(ptype, "Apple_PRODOS");
+		int is_hfs    = ascii_eqi_n(ptype, "Apple_HFS");
+		if (!is_prodos && !is_hfs) continue;
+
+		uint64_t p_start = (uint64_t)rd_be32(e + 8)  * scale;
+		uint64_t p_cnt   = (uint64_t)rd_be32(e + 12) * scale;
+		if (p_cnt == 0 || p_start > 0xFFFFFFFFULL || p_cnt > 0xFFFFFFFFULL) continue;
+		if ((p_start + p_cnt) * 512ULL > image_size) continue;
+
+		raw_parts[nraw].start_block = (uint32_t)p_start;
+		raw_parts[nraw].block_count = (uint32_t)p_cnt;
+		raw_parts[nraw].is_prodos   = is_prodos;
+		memcpy(raw_parts[nraw].name, pname, 33);
+		memcpy(raw_parts[nraw].type, ptype, 33);
+		nraw++;
+	}
+
+	// Order Apple_PRODOS partitions first so bootable IIgs CD-ROMs (Golden Orchard,
+	// Apple Developer CDs) place their bootable ProDOS partition on the primary unit.
+	int nout = 0;
+	for (int pass = 1; pass >= 0; pass--) {
+		for (int i = 0; i < nraw && nout < max_parts; i++) {
+			if (raw_parts[i].is_prodos == pass)
+				out_parts[nout++] = raw_parts[i];
+		}
+	}
+	return nout;
 }

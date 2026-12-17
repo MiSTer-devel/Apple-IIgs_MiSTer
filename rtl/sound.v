@@ -16,7 +16,8 @@ module sound
     output            irq,
     output            busy,
     input             speaker_state,
-    input [1:0]       audio_mode);
+    input [1:0]       audio_mode,
+    input [7:0]       adc_data);
 
    wire [16:0]       doc_addr_out;
    wire [15:0]       ram_addr;
@@ -63,6 +64,7 @@ module sound
    reg               round_ca0_seen;
    reg               round_ca1_seen;
    reg               mono_mirror;
+   reg        [7:0]  stereo_hold_cnt;
 
    wire signed [21:0] slot_sample = {{6{doc_sound_out[15]}}, doc_sound_out};
    wire               slot_is_ch1 = doc_voice_active &&  ca[0];
@@ -74,21 +76,33 @@ module sound
 
    always @(posedge CLK_14M) begin
       if (reset) begin
-         acc_ch0        <= 22'sd0;
-         acc_ch1        <= 22'sd0;
-         held_ch0       <= 22'sd0;
-         held_ch1       <= 22'sd0;
-         round_ca0_seen <= 1'b0;
-         round_ca1_seen <= 1'b0;
-         mono_mirror    <= 1'b1;
+         acc_ch0         <= 22'sd0;
+         acc_ch1         <= 22'sd0;
+         held_ch0        <= 22'sd0;
+         held_ch1        <= 22'sd0;
+         round_ca0_seen  <= 1'b0;
+         round_ca1_seen  <= 1'b0;
+         mono_mirror     <= 1'b1;
+         stereo_hold_cnt <= 8'd0;
       end else if (osc_en_d2) begin
          if (doc_round_end) begin
             held_ch0       <= next_ch0;
             held_ch1       <= next_ch1;
             acc_ch0        <= 22'sd0;
             acc_ch1        <= 22'sd0;
-            if (next_seen0 | next_seen1)
-               mono_mirror <= (next_seen0 ^ next_seen1);
+            if (next_seen1) begin
+               // CA0=1 (Left) is exclusively used by stereo IIgs software: engage
+               // stereo immediately and hold across brief CA0=0-only note gaps.
+               mono_mirror     <= 1'b0;
+               stereo_hold_cnt <= 8'd160;
+            end else if (next_seen0) begin
+               if (stereo_hold_cnt != 8'd0) begin
+                  stereo_hold_cnt <= stereo_hold_cnt - 8'd1;
+                  mono_mirror     <= 1'b0;
+               end else begin
+                  mono_mirror     <= 1'b1;
+               end
+            end
             round_ca0_seen <= 1'b0;
             round_ca1_seen <= 1'b0;
          end else begin
@@ -146,36 +160,44 @@ module sound
    wire signed [30:0] vol_step = (vol_diff + ((vol_diff > 0) ? 31'sd16383 : 31'sd0)) >>> 14;
    wire signed [30:0] vol_next = $signed({1'b0, vol_rc}) + vol_step;
 
-   // $C030 Apple II speaker 1-pole AC high-pass filter (~17.4 Hz @ 894.886 kHz, tau = 9.15 ms):
-   // Passes square waves and PWM speech without tilt while decaying steady DC state (0 or 1) to exact 0.
-   localparam signed [29:0] SPK_STEP_Q13 = 30'sd67108864; // 8192 << 13 (+-4096 square wave swing)
+   // $C030 Apple II speaker 14.318 MHz sub-period boxcar integrator + 1-pole AC high-pass filter
+   // (~17.4 Hz @ 894.886 kHz, tau = 9.15 ms): integrates speaker_state on every CLK_14M tick so
+   // narrow <16-tick RMW/PWM speaker pulses are never aliased between osc_en strobes, while steady
+   // DC (0 or 1) still decays cleanly to exact 0.
+   localparam signed [29:0] SPK_STEP_Q13 = 30'sd67108864; // 16 << 22 == 8192 << 13 (+-4096 swing)
    localparam signed [29:0] SPK_MAX_Q13  = 30'sd67100672; // 8191 << 13
    localparam signed [29:0] SPK_MIN_Q13  = -30'sd67108864;
 
-   reg               spk_prev;
+   reg        [4:0]  spk_hi_acc;
+   reg        [4:0]  spk_prev_hi;
    reg signed [29:0] spk_hp;
-   wire signed [29:0] spk_leak = (spk_hp > 30'sd0) ? ((spk_hp + 30'sd8191) >>> 13) :
-                                 (spk_hp < 30'sd0) ? -(((-spk_hp) + 30'sd8191) >>> 13) : 30'sd0;
-   wire signed [29:0] spk_step = (speaker_state != spk_prev)
-                                 ? (speaker_state ? SPK_STEP_Q13 : -SPK_STEP_Q13) : 30'sd0;
-   wire signed [30:0] spk_sum  = $signed({spk_hp[29], spk_hp}) -
-                                 $signed({spk_leak[29], spk_leak}) +
-                                 $signed({spk_step[29], spk_step});
+   wire       [4:0]  spk_cur_hi = spk_hi_acc + {4'd0, speaker_state};
+   wire signed [29:0] spk_leak  = (spk_hp > 30'sd0) ? ((spk_hp + 30'sd8191) >>> 13) :
+                                  (spk_hp < 30'sd0) ? -(((-spk_hp) + 30'sd8191) >>> 13) : 30'sd0;
+   wire signed [5:0]  spk_delta = $signed({1'b0, spk_cur_hi}) - $signed({1'b0, spk_prev_hi});
+   wire signed [29:0] spk_step  = {{2{spk_delta[5]}}, spk_delta, 22'd0};
+   wire signed [30:0] spk_sum   = $signed({spk_hp[29], spk_hp}) -
+                                  $signed({spk_leak[29], spk_leak}) +
+                                  $signed({spk_step[29], spk_step});
 
    always @(posedge CLK_14M) begin
       if (reset) begin
-         vol_rc   <= {vol_q15(glu_volume), 14'd0};
-         spk_prev <= speaker_state;
-         spk_hp   <= 30'sd0;
+         vol_rc      <= {vol_q15(glu_volume), 14'd0};
+         spk_hi_acc  <= 5'd0;
+         spk_prev_hi <= speaker_state ? 5'd16 : 5'd0;
+         spk_hp      <= 30'sd0;
       end else if (osc_en) begin
-         vol_rc   <= vol_next[29:0];
-         spk_prev <= speaker_state;
+         vol_rc      <= vol_next[29:0];
+         spk_hi_acc  <= 5'd0;
+         spk_prev_hi <= spk_cur_hi;
          if (spk_sum > $signed({1'b0, SPK_MAX_Q13}))
             spk_hp <= SPK_MAX_Q13;
          else if (spk_sum < $signed({1'b1, SPK_MIN_Q13}))
             spk_hp <= SPK_MIN_Q13;
          else
             spk_hp <= spk_sum[29:0];
+      end else begin
+         spk_hi_acc <= spk_cur_hi;
       end
    end
 
@@ -241,6 +263,7 @@ module sound
       .reg_addr(glu_exec_addr[7:0]),
       .reg_data_in(glu_data_out),
       .sample_data_in(ram_data_out),
+      .adc_data(adc_data),
       .data_out(doc_data_out),
       .addr_out(doc_addr_out),
       .sound_out(doc_sound_out),

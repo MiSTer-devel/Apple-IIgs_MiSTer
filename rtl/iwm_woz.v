@@ -1248,28 +1248,12 @@ module iwm_woz (
     // SmartPort Device State Machine
     //=========================================================================
 
-    smartport_dev sp_dev (
-        .clk(CLK_14M),
-        .reset(RESET),
-        .smartport_mode(smartport_mode),
-        .wr_strobe(sp_wr_strobe),
-        .wr_data(sp_wr_data),
-        .rd_strobe(sp_rd_strobe),
-        .rd_data(sp_rd_data),
-        .rd_data_valid(sp_rd_data_valid),
-        .req(sp_req),
-        .bsy(sp_bsy),
-        // Block I/O ports - unconnected for now (will use sd_* interface later)
-        .sp_block_num(),
-        .sp_command(),
-        .sp_buf_addr(),
-        .sp_buf_data_out(),
-        .sp_buf_data_in(8'h00),
-        .sp_buf_we(1'b0),
-        .sp_request(),
-        .sp_done(1'b0),
-        .sp_error(1'b0)
-    );
+    // Slot 5 has no external daisy-chained C-Bus SmartPort devices (the two Sony
+    // 3.5" drives are driven directly by iwm_flux); tie sp_rd_data_valid low so
+    // ROM C-Bus discovery probes can never leave a phantom response on $C0EC.
+    assign sp_rd_data       = 8'h00;
+    assign sp_rd_data_valid = 1'b0;
+    assign sp_bsy           = 1'b0;
 
     //=========================================================================
     // IWM Chip (Flux-Based Byte Decoding)

@@ -102,18 +102,31 @@ module hdd(
 
     assign sector = {reg_block_3, reg_block_2, reg_block_h, reg_block_l};
 
-    // Per-unit mount state, write-protect flag, and full 32-bit block count
-    reg [3:0]  hdd_mounted = 4'b0000;
-    reg [3:0]  hdd_protect = 4'b0000;
+    // Per-unit mount state, write-protect flag, hot-swap disk_switched latch, and 32-bit block count
+    reg [3:0]  hdd_mounted      = 4'b0000;
+    reg [3:0]  hdd_ever_mounted = 4'b0000;
+    reg [3:0]  hdd_switched     = 4'b0000;
+    reg [3:0]  hdd_protect      = 4'b0000;
     reg [31:0] hdd_blocks[0:3];
+
+    wire sp_clr_switched = (!RESET) && (
+        (dma_state == ST_SP_RESP && phi0 && ((sp_idx + 5'd1) == sp_resp_len) && (sp_unit != 8'h00) && (sp_code == 8'h00)) ||
+        (dma_state == ST_SP_EXEC && (sp_unit != 8'h00) && (sp_unit <= {5'd0, sp_num_devices}) &&
+         (sp_cmd_base == 6'd1 || sp_cmd_base == 6'd2 || sp_cmd_base == 6'd3 || sp_cmd_base == 6'd5))
+    );
 
     integer mi;
     always @(posedge CLK_14M) begin
+        if (sp_clr_switched)
+            hdd_switched[sp_u] <= 1'b0;
         for (mi = 0; mi < 4; mi = mi + 1) begin
             if (img_mounted[mi]) begin
-                hdd_mounted[mi] <= (img_size[63:9] != 55'd0);
-                hdd_protect[mi] <= img_readonly;
-                hdd_blocks[mi]  <= (|img_size[63:41]) ? 32'hFFFF_FFFF : img_size[40:9];
+                hdd_mounted[mi]      <= (img_size[63:9] != 55'd0);
+                hdd_protect[mi]      <= img_readonly;
+                hdd_blocks[mi]       <= (|img_size[63:41]) ? 32'hFFFF_FFFF : img_size[40:9];
+                if (hdd_ever_mounted[mi])
+                    hdd_switched[mi] <= 1'b1;
+                hdd_ever_mounted[mi] <= 1'b1;
             end
         end
     end
@@ -213,8 +226,8 @@ module hdd(
     wire        sp_u_protect  = hdd_protect[sp_u];
     wire [31:0] sp_u_blocks   = sp_u_mounted ? hdd_blocks[sp_u] : 32'd0;
     wire [23:0] sp_u_blk24    = (|sp_u_blocks[31:24]) ? 24'hFF_FFFF : sp_u_blocks[23:0];
-    // General status: b7=block, b6=write, b5=read, b4=online, b3=fmt, b2=write_protected
-    wire [7:0]  sp_u_gen_stat = {3'b111, sp_u_mounted, 1'b1, (sp_u_mounted & sp_u_protect), 2'b00};
+    // General status: b7=block, b6=write, b5=read, b4=online, b3=fmt, b2=write_protected, b0=disk_switched
+    wire [7:0]  sp_u_gen_stat = {3'b111, sp_u_mounted, 1'b1, (sp_u_mounted & sp_u_protect), 1'b0, hdd_switched[sp_u]};
     wire [4:0]  sp_dib_off    = sp_idx - (sp_ext ? 5'd5 : 5'd4);
 
     reg [7:0] sp_dib_tail_byte;
@@ -268,14 +281,20 @@ module hdd(
     wire [15:0] std_wrap_buf  = (sp_mode_active ? sp_dma_addr : {reg_mem_h, reg_mem_l}) + {7'd0, a2_ram_addr};
 
     always @(*) begin
-        if (dma_state >= ST_SP_HDR_PRE) begin
+        if (dma_state == ST_SP_HDR_PRE || dma_state == ST_SP_HDR) begin
+            // Inline call header right after JSR $C70D always lives in caller PBR (sp_dma_bank)
             DMA_BANK    = sp_dma_bank;
             DMA_ADDR    = sp_dma_addr;
             DMA_BANK_EN = 1'b1;
+        end else if (dma_state >= ST_SP_PARM_PRE) begin
+            // Extended SmartPort uses explicit 24-bit pointers; Standard 16-bit SmartPort honors DMAREG ($C037)
+            DMA_BANK    = sp_dma_bank;
+            DMA_ADDR    = sp_dma_addr;
+            DMA_BANK_EN = sp_ext;
         end else if (sp_mode_active) begin
             DMA_BANK    = sp_ext ? sp_linear_buf[23:16] : 8'h00;
             DMA_ADDR    = sp_ext ? sp_linear_buf[15:0]  : std_wrap_buf;
-            DMA_BANK_EN = 1'b1;
+            DMA_BANK_EN = sp_ext;
         end else begin
             DMA_BANK    = 8'h00;
             DMA_ADDR    = std_wrap_buf;

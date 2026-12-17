@@ -25,6 +25,7 @@ module sdram_cache #(
     input                       clk,        // clk_sys (28.6 MHz)
     input                       reset,
     input                       cache_off,  // 1 = ZipGS cache-disable: every read fetches (no stale hit)
+    input                       cpu_commit, // 1 = CPU bus cycle committed on this clk edge (phi2 & ~mem_stall)
 
     // ---- CPU read port ----
     input      [ADDR_W:1]       cpu_addr,   // word address of the requested read
@@ -64,33 +65,24 @@ module sdram_cache #(
     wire [IDXW-1:0] c_idx  = cpu_addr[LW+IDXW:LW+1];
     wire [TAGW-1:0] c_tag  = cpu_addr[ADDR_W:LW+IDXW+1];
 
-    // line storage
-    reg [16*LINE_WORDS-1:0] data [LINES-1:0];
+    wire [LW-1:0]   wr_word = wr_addr[LW:1];
+    wire [IDXW-1:0] wr_idx  = wr_addr[LW+IDXW:LW+1];
+    wire [TAGW-1:0] wr_tag  = wr_addr[ADDR_W:LW+IDXW+1];
+
+    // line metadata
     reg [TAGW-1:0]          tag  [LINES-1:0];
     reg                     valid[LINES-1:0];
 
-    // NOTE: cache_off (ZipGS $C059 bit 7 "cache disable") is currently a no-op.
-    // Forcing hit=0 on every read wedged the CPU: mem_stall = reading &&
-    // !hit_now, so with hit_now stuck low the RDY never releases (the fill lands
-    // but hit_now never rises). The write-snoop already keeps cached lines
-    // coherent with CPU writes, so leaving the cache enabled is correct; the
-    // "cache disable" checkbox is cosmetic until a proper bypass-and-serve path
-    // is added. cache_off is intentionally unused.
-    wire hit = valid[c_idx] && (tag[c_idx] == c_tag);
-    assign hit_now      = hit;
-
-    // Write-forwarding: the snoop below applies
-    // the committed write to the line array at the END of the wr_stb cycle,
-    // but at the 1-tick (14.32 MHz) step the very next CPU read completes on
-    // that same edge -- a hit read of the just-written address would sample
-    // the PRE-write array content. During the one wr_stb cycle where the
-    // array is stale, forward the pending write's bytes combinationally.
-    // (wr_addr/wr_data hold the most recent committed write, so forwarding
-    // is by construction the newest data for that address.)
-    wire        fwd_hit   = wr_stb && (wr_addr == cpu_addr);
-    wire [15:0] line_word = data[c_idx][{c_word,4'b0} +: 16];
-    assign cpu_data_now = { (fwd_hit && wr_be[1]) ? wr_data[15:8] : line_word[15:8],
-                            (fwd_hit && wr_be[0]) ? wr_data[7:0]  : line_word[7:0] };
+    // Uncached single-request bypass (ZipGS $C059 bit 7 "cache disable"):
+    // When cache_off=1, normal line hits are suppressed and every CPU read
+    // triggers an SDRAM fetch without allocating valid[]. The fetched word is
+    // held in uncached_word until cpu_commit (phi2 & ~mem_stall) retires that
+    // single CPU read cycle, while phi2_d remains free-running on phi2 (avoiding
+    // any reset-while-accelerated stall deadlock).
+    reg                     uncached_valid;
+    reg [ADDR_W:1]          uncached_addr;
+    reg [15:0]              uncached_word;
+    reg                     fill_uncached;
 
     // miss FSM
     localparam S_IDLE = 1'b0, S_FILL = 1'b1;
@@ -100,14 +92,46 @@ module sdram_cache #(
     reg [LW-1:0]     fill_word;
 
     // mem_ack toggles in the controller's clk_mem (114.5 MHz) domain; bring it
-    // into clk_sys through a 2-FF synchronizer before edge-detecting it. The
-    // previous single-FF sample compared a registered copy against the raw
-    // async signal, so a metastable capture could see a false or missed edge
-    // and corrupt the fill -- harmless at 2.8 MHz (loose timing) but the cause
-    // of intermittent boot crashes at 7.16 MHz. mem_line[127:0] is held stable
-    // by the controller until the next request, so it is safe to sample when
-    // the synchronized edge fires. (Flagged in HANDOFF_quartus_accelerator.md.)
+    // into clk_sys through a 2-FF synchronizer before edge-detecting it.
     reg mem_ack_s1, mem_ack_s2, mem_ack_d;
+
+    wire snoop_hit  = !reset && wr_stb && !cache_off && valid[wr_idx] && (tag[wr_idx] == wr_tag);
+    wire fill_done  = !reset && (fsm == S_FILL) && !wr_stb && (mem_ack_d != mem_ack_s2);
+    wire fill_write = fill_done && !(fill_uncached || cache_off);
+
+    // Per-word byte-lane Cyclone V MLAB storage (16 x 8x8 MLABs for LINES=8, LINE_WORDS=8):
+    // 0-cycle combinational read port + single conflict-free synchronous write port per lane.
+    wire [15:0] lane_rd [0:LINE_WORDS-1];
+    genvar gw;
+    generate
+        for (gw = 0; gw < LINE_WORDS; gw = gw + 1) begin : gen_lanes
+            (* ramstyle = "MLAB, no_rw_check" *) reg [7:0] lane_lo [0:LINES-1];
+            (* ramstyle = "MLAB, no_rw_check" *) reg [7:0] lane_hi [0:LINES-1];
+
+            wire            we_lo = fill_write || (snoop_hit && (wr_word == gw[LW-1:0]) && wr_be[0]);
+            wire            we_hi = fill_write || (snoop_hit && (wr_word == gw[LW-1:0]) && wr_be[1]);
+            wire [IDXW-1:0] wa    = fill_write ? fill_idx : wr_idx;
+            wire [7:0]      wd_lo = fill_write ? mem_line[gw*16     +: 8] : wr_data[7:0];
+            wire [7:0]      wd_hi = fill_write ? mem_line[gw*16 + 8 +: 8] : wr_data[15:8];
+
+            always @(posedge clk) begin
+                if (we_lo) lane_lo[wa] <= wd_lo;
+                if (we_hi) lane_hi[wa] <= wd_hi;
+            end
+
+            assign lane_rd[gw] = {lane_hi[c_idx], lane_lo[c_idx]};
+        end
+    endgenerate
+
+    wire [15:0] cached_word  = lane_rd[c_word];
+    wire        hit          = !cache_off && valid[c_idx] && (tag[c_idx] == c_tag);
+    wire        uncached_hit = cache_off && uncached_valid && (cpu_addr == uncached_addr);
+    assign      hit_now      = hit | uncached_hit;
+
+    wire        fwd_hit   = wr_stb && (wr_addr == cpu_addr);
+    wire [15:0] base_word = uncached_hit ? uncached_word : cached_word;
+    assign cpu_data_now = { (fwd_hit && wr_be[1]) ? wr_data[15:8] : base_word[15:8],
+                            (fwd_hit && wr_be[0]) ? wr_data[7:0]  : base_word[7:0] };
 
     assign cpu_stall = (fsm == S_FILL);
 
@@ -116,24 +140,30 @@ module sdram_cache #(
         cpu_ready <= 1'b0;
         mem_ack_s1 <= mem_ack;
         mem_ack_s2 <= mem_ack_s1;
-        mem_ack_d  <= mem_ack_s2;
+        if (!(fsm == S_FILL && wr_stb))
+            mem_ack_d <= mem_ack_s2;
 
         if (reset) begin
             for (i = 0; i < LINES; i = i + 1) valid[i] <= 1'b0;
-            fsm     <= S_IDLE;
-            mem_req <= 1'b0;
-            mem_ack_s1 <= 1'b0;
-            mem_ack_s2 <= 1'b0;
-            mem_ack_d  <= 1'b0;
+            fsm            <= S_IDLE;
+            mem_req        <= 1'b0;
+            mem_ack_s1     <= 1'b0;
+            mem_ack_s2     <= 1'b0;
+            mem_ack_d      <= 1'b0;
+            uncached_valid <= 1'b0;
+            uncached_addr  <= {(ADDR_W){1'b0}};
+            uncached_word  <= 16'h0000;
+            fill_uncached  <= 1'b0;
         end else begin
-            // ---- write snoop: keep any cached copy coherent (write-through update) ----
-            // (the actual SDRAM write is issued by the existing ch0 path in Apple-IIgs.sv)
+            if (!cache_off || cpu_commit) uncached_valid <= 1'b0;
+            if (cache_off) begin
+                for (i = 0; i < LINES; i = i + 1) valid[i] <= 1'b0;
+            end
+            // ---- write snoop: uncached bypass word update (cached lines snoop via gen_lanes MLABs) ----
             if (wr_stb) begin
-                if (valid[wr_addr[LW+IDXW:LW+1]] &&
-                    tag[wr_addr[LW+IDXW:LW+1]] == wr_addr[ADDR_W:LW+IDXW+1]) begin
-                    // update the matching word's enabled bytes in the line
-                    if (wr_be[0]) data[wr_addr[LW+IDXW:LW+1]][{wr_addr[LW:1],4'b0} +: 8]      <= wr_data[7:0];
-                    if (wr_be[1]) data[wr_addr[LW+IDXW:LW+1]][{wr_addr[LW:1],4'b0}+8 +: 8]    <= wr_data[15:8];
+                if (uncached_valid && !cpu_commit && (wr_addr == uncached_addr)) begin
+                    if (wr_be[0]) uncached_word[7:0]  <= wr_data[7:0];
+                    if (wr_be[1]) uncached_word[15:8] <= wr_data[15:8];
                 end
             end
 
@@ -141,24 +171,31 @@ module sdram_cache #(
             S_IDLE: begin
                 if (cpu_rd) begin
                     if (hit) begin
-                        cpu_data  <= data[c_idx][{c_word,4'b0} +: 16];
+                        cpu_data  <= cached_word;
                         cpu_ready <= 1'b1;             // fast path: no SDRAM, no CDC
-                    end else begin
+                    end else if (!uncached_hit) begin
+                        uncached_valid <= 1'b0;
                         // launch burst fill for the aligned line
-                        fill_idx  <= c_idx;
-                        fill_tag  <= c_tag;
-                        fill_word <= c_word;
-                        mem_addr  <= {c_tag, c_idx, {LW{1'b0}}}; // line base
-                        mem_req   <= ~mem_req;        // toggle -> controller
-                        fsm       <= S_FILL;
+                        fill_idx      <= c_idx;
+                        fill_tag      <= c_tag;
+                        fill_word     <= c_word;
+                        fill_uncached <= cache_off;
+                        mem_addr      <= {c_tag, c_idx, {LW{1'b0}}}; // line base
+                        mem_req       <= ~mem_req;        // toggle -> controller
+                        fsm           <= S_FILL;
                     end
                 end
             end
             S_FILL: begin
-                if (mem_ack_d != mem_ack_s2) begin    // synchronized ack edge: line delivered
-                    data [fill_idx] <= mem_line;
-                    tag  [fill_idx] <= fill_tag;
-                    valid[fill_idx] <= 1'b1;
+                if (!wr_stb && (mem_ack_d != mem_ack_s2)) begin // synchronized ack edge: line delivered
+                    if (fill_uncached || cache_off) begin
+                        uncached_valid <= 1'b1;
+                        uncached_addr  <= {fill_tag, fill_idx, fill_word};
+                        uncached_word  <= mem_line[{fill_word,4'b0} +: 16];
+                    end else begin
+                        tag  [fill_idx] <= fill_tag;
+                        valid[fill_idx] <= 1'b1;
+                    end
                     cpu_data  <= mem_line[{fill_word,4'b0} +: 16];
                     cpu_ready <= 1'b1;
                     fsm       <= S_IDLE;

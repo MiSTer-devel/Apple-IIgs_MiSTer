@@ -25,10 +25,10 @@ module paddle_timer(
 // Simplified: 158 ≈ 160 - 2 = (paddle << 5) * 5 - (paddle << 1)
 // Or just use: paddle * 158
 //
-// Minimum timeout of ~28 ticks (2µs) ensures timer is active when first read
+// Calibrated for the 11-cycle 1 MHz ROM PREAD loop (11 * 912/65 = 154.34 14M ticks
+// per unit + ~140 ticks entry overhead): 0 -> Y=0, 128 -> Y=127 dead-center, 255 -> Y=255.
 reg [31:0] trigger_tick;
-wire [23:0] base_timeout = paddle_value * 24'd158;
-wire [23:0] timeout_ticks = (base_timeout < 24'd28) ? 24'd28 : base_timeout;
+wire [23:0] timeout_ticks = 24'd55 + paddle_value * 24'd154;
 
 always @(posedge clk or posedge reset) begin
     if (reset) begin

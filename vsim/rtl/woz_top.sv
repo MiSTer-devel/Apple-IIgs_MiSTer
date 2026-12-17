@@ -85,7 +85,8 @@ module woz_top (
         .bk_addr(tw_bk_addr),
         .bk_wr(tw_bk_wr),
         .bk_data(tw_bk_data),
-        .bk_q(tw_bk_q)
+        .bk_q(tw_bk_q),
+        .nv_dirty_stb()
     );
 
     /* verilator lint_off PINMISSING */

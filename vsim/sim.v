@@ -202,6 +202,7 @@ wire accel_active_w;
 wire [7:0] fastram_dout_comb;
 wire phi2_w;
 wire dbg_hdd_dma_w;
+wire cache_disable_w;
 `ifdef SDRAM_SIM
 // FPGA-accurate memory path: iigs_din comes from the sdram_burst+sdram_cache
 // bridge below (exactly the Apple-IIgs.sv datapath); instant dpram unused.
@@ -466,6 +467,7 @@ iigs  iigs(
         .nv_wr(1'b0),
         .nv_din(8'd0),
         .nv_dout(),
+        .nv_dirty_stb(),
         .twgs_present(twgs_card), // --twgs: TransWarp GS card (detection ROM, latch, CDA)
         // Detection verified 2026-07-11: with 1'b1, monitor `BC/FF00.FF0F` shows
         // 'TWGS''SMJS' + the JML table (54 57 47 53 53 4D 4A 53 / 5C 28 FB BC ...)
@@ -486,6 +488,7 @@ iigs  iigs(
         .paddle_1(paddle_1),
         .paddle_2(paddle_2),
         .paddle_3(paddle_3),
+        .paddle_2p_mode(1'b0),
 
         // Keyboard-triggered reset outputs
         .keyboard_reset(keyboard_reset),
@@ -494,8 +497,8 @@ iigs  iigs(
         // Caps Lock LED (unused in vsim)
         .capslock(),
 
-        // ZipGS cache-disable (no SDRAM cache in sim; observe only)
-        .cache_disable(),
+        // ZipGS cache-disable ($C059 bit 7 -> sdram_cache bypass in SDRAM_SIM)
+        .cache_disable(cache_disable_w),
 
         // Floppy motor status (for dirty track flush on motor-off)
         .floppy_motor_on(floppy_motor_on),
@@ -517,6 +520,7 @@ iigs  iigs(
         .midi_mode(midi_mode),
         .midi_tx(midi_tx),
         .midi_rx(midi_rx),
+        .adc_data(8'h80),
 
         // Serial (SCC Channel B = Modem by default with serial_port_printer=0; Channel A = Printer when 1)
         .UART_TXD(UART_TXD),
@@ -548,7 +552,7 @@ iigs  iigs(
 
 dpram #(.widthad_a(24),.prefix("fast"),.sim_async_a(1)) fastram
 (
-        .byteena_a(), .byteena_b(), .enable_b(),
+        .byteena_a(1'b1), .byteena_b(1'b1), .enable_b(1'b0),
         .clock_a(clk_sys),
         .address_a( mem_addr ),
         .data_a(ioctl_download ? ioctl_dout : iigs_dout),
@@ -712,7 +716,7 @@ sdram_burst sdram
 
 sdram_cache #(.LINES(8), .LINE_WORDS(8), .ADDR_W(24)) icache
 (
-	.clk(clk_sys), .reset(reset), .cache_off(1'b0),
+	.clk(clk_sys), .reset(reset), .cache_off(cache_disable_w), .cpu_commit(phi2_w & ~mem_stall_sim),
 	.cpu_addr(cache_addr), .cpu_rd(cache_rd), .cpu_data(cache_data),
 	.cpu_ready(cache_ready), .cpu_stall(cache_stall),
 	.hit_now(cache_hit_now), .cpu_data_now(cache_data_now),

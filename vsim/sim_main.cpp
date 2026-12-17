@@ -4314,7 +4314,7 @@ static std::string prepareFloppyImage(const std::string& path) {
 
     const char* dot = strrchr(path.c_str(), '.');
     const char* ext = dot ? dot + 1 : nullptr;
-    DiskClass cls = iigs_classify(raw.data(), raw.size(), ext);
+    DiskClass cls = iigs_classify(raw.data(), raw.size(), raw.size(), ext);
 
     std::vector<uint8_t> woz;
     size_t wn = 0;
@@ -4335,7 +4335,7 @@ static std::string prepareFloppyImage(const std::string& path) {
         TwoMG m;
         if (twomg_parse(raw.data(), raw.size(), &m)) { pay = raw.data() + m.data_offset; plen = m.data_len; order_prodos = (m.format == 1); order_nib = (m.format == 2); }
         else if (raw.size() == A2_NIB_IMAGE_SIZE) order_nib = 1;
-        else if (ext && !strcasecmp(ext, "po")) order_prodos = 1;
+        else order_prodos = (a2_resolve_525_order(raw.data(), raw.size(), ext) == A2_ORDER_PRODOS);
         std::vector<uint8_t> dsk(A2_525_IMAGE_SIZE);
         if (order_nib) {
             if (plen != A2_NIB_IMAGE_SIZE || !a2_nib_to_dsk(dsk.data(), pay)) return path;

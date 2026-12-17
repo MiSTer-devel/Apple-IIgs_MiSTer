@@ -36,7 +36,45 @@ module emu
 
 ///////// Default values for ports not used in this core /////////
 
-assign ADC_BUS  = 'Z;
+// Live LTC2308 48 kHz A/D audio digitizer input for ES5503 DOC register $E2
+// (SoundSmith / FutureSound / AudioZap; defaults to 8'h80 silence when no ADC board is connected).
+wire        adc_sync;
+wire [11:0] adc_raw12;
+
+ltc2308 #(.NUM_CH(1), .ADC_RATE(48000), .CLK_RATE(28636363)) adc_inst (
+	.reset(reset),
+	.clk(clk_vid),
+	.ADC_BUS(ADC_BUS),
+	.dout_sync(adc_sync),
+	.dout(adc_raw12)
+);
+
+reg  [2:0] adc_sync_s = 3'd0;
+reg  [2:0] adc_good_cnt = 3'd0;
+reg        adc_active = 1'b0;
+reg  [7:0] adc_sample_8 = 8'h80;
+always @(posedge clk_sys) begin
+	if (cold_reset) begin
+		adc_sync_s   <= 3'd0;
+		adc_good_cnt <= 3'd0;
+		adc_active   <= 1'b0;
+		adc_sample_8 <= 8'h80;
+	end else begin
+		adc_sync_s <= {adc_sync_s[1:0], adc_sync};
+		if (adc_sync_s[2] ^ adc_sync_s[1]) begin
+			adc_sample_8 <= adc_raw12[11:4];
+			if (adc_raw12 != 12'h000 && adc_raw12 != 12'hFFF) begin
+				if (adc_good_cnt == 3'd3)
+					adc_active <= 1'b1;
+				else
+					adc_good_cnt <= adc_good_cnt + 3'd1;
+			end else begin
+				adc_good_cnt <= 3'd0;
+			end
+		end
+	end
+end
+wire [7:0] doc_adc_data = adc_active ? adc_sample_8 : 8'h80;
 
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 `ifdef DEBUG_DDR_TRACE
@@ -86,10 +124,10 @@ wire [21:0] gamma_bus;
 localparam CONF_STR = {
 	"Apple-IIgs;UART115200:57600:38400:19200:9600:4800:2400:1200:300;",
 	"-;",
-	"S0,HDVPO 2MG;",
-	"S1,HDVPO 2MG;",
-	"S2,WOZPO 2MG,WOZ 3.5 D1;",
-	"S5,WOZPO 2MG,WOZ 3.5 D2;",
+	"S0,HDVPO 2MGISOIMG;",
+	"S1,HDVPO 2MGISOIMG;",
+	"S2,WOZPO 2MGDSK,WOZ 3.5 D1;",
+	"S5,WOZPO 2MGDSK,WOZ 3.5 D2;",
 	"S3,WOZDSKDO PO NIB2MG,WOZ 5.25 D1;",
 	"S6,WOZDSKDO PO NIB2MG,WOZ 5.25 D2;",
 	"-;",
@@ -110,9 +148,11 @@ localparam CONF_STR = {
 	"P2O[55:53],Fast RAM,8 MB (Std),4 MB,1.25 MB,1 MB (ROM3),256 KB (ROM1);",
 	"P2O[10],Force Self Test,OFF,ON;",
 	"P2O[44:43],Audio Output,Auto (Stereo/Mono),Stereo Card,Mono (Stock IIgs);",
+	"P2O[62],Gameport,2 Joysticks,2 Paddles;",
+	"P2O[71:70],User Port,MT32-pi,SNAC Joy 1,SNAC Joy 2;",
 	"P2-;",
-	"P2S7,HDVPO 2MG,Hard Disk 3;",
-	"P2S8,HDVPO 2MG,Hard Disk 4;",
+	"P2S7,HDVPO 2MGISOIMG,Hard Disk 3;",
+	"P2S8,HDVPO 2MGISOIMG,Hard Disk 4;",
 	"P2-;",
 	"P2SC4,RAM,PRAM NVRAM;",
 	"P2R[21],Save NVRAM;",
@@ -131,7 +171,7 @@ localparam CONF_STR = {
 	"P4-;",
 	"P4O[41:40],Serial Port,IIgs Modem (S2),Super Serial S2,IIgs Printer S1;",
 	"h1P4O[42],SSC Speed,57.6K Turbo,Stock (19.2K);",
-	"P4O[37],Modem,USR Courier HST,Direct UART;",
+	"P4O[37],Modem,Direct UART,USR Courier HST;",
 	"h2P4O[39:38],Incoming Calls,Ring / ATA,Auto-Answer,Off;",
 	"P5,Sound & MIDI;",
 	"P5-;",
@@ -140,6 +180,9 @@ localparam CONF_STR = {
 	"h3P5O[52:51],Card Volume,100%,75%,50%,25%;",
 	"P5-;",
 	"P5O[58:56],MIDI Interface,Off,Apple MIDI (Modem S2),Apple MIDI (Printer S1),Passport MIDI (Slot 2),Passport MIDI (Slot 4);",
+	"h4P5O[64:63],MT32-pi Synth,Default,MT-32,SoundFont;",
+	"h4P5O[66:65],MT32-pi ROM,MT-32 Old,MT-32 New,CM-32L;",
+	"h4P5O[69:67],MT32-pi SoundFont,0,1,2,3,4,5,6,7;",
 	"-;",
 
 	"R0,Warm Reset;",
@@ -224,7 +267,8 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(9)) hps_io
 	// bit1: 1 = Super Serial S2 selected -> show SSC Speed option.
 	// bit2: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
 	// bit3: 1 = Sound Card enabled -> show Card Slot and Card Volume options.
-	.status_menumask({12'd0, status[49:48] != 2'd0, ~status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
+	// bit4: 1 = User Port is MT32-pi, mt32-pi detected & MIDI Interface enabled -> show MT32-pi Synth/ROM/SoundFont options.
+	.status_menumask({11'd0, (status[71:70] == 2'd0) && mt32_available && (midi_mode != 3'd0), status[49:48] != 2'd0, status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -265,11 +309,11 @@ wire [31:0] hps_uart_speed;
 // Serial & Modem OSD page (P4):
 //   status[41:40] Serial Port:    0 = IIgs Modem (S2), 1 = Super Serial S2, 2 = IIgs Printer S1
 //   status[42]    SSC Speed:      0 = 57.6K Turbo, 1 = Stock (19.2K / 115.2K ext)
-//   status[37]    Modem:          0 = USR Courier HST (yields only to Linux Console=2 / MIDI=3), 1 = Direct UART
+//   status[37]    Modem:          0 = Direct UART (default), 1 = USR Courier HST (yields to Console=2 / MIDI=3 / Printer=7)
 //   status[39:38] Incoming Calls: 0 = Ring / ATA, 1 = Auto-Answer, 2 = Off
 // Note: MiSTer Main user_io.cpp maps UART Mode 'Modem' (SetUARTMode(4)) to spi code 1 (same as PPP),
-// while Console = 2 and MIDI = 3. Keep USR HST enabled whenever mode != 2 and mode != 3.
-wire modem_enable        = ~status[37] && (hps_uart_mode != 8'd2 && hps_uart_mode != 8'd3);
+// while Console = 2, MIDI = 3, and Printer (mister_printerd) = 7. Auto-bypass USR HST for 2, 3, and 7.
+wire modem_enable        = status[37] && (hps_uart_mode != 8'd2 && hps_uart_mode != 8'd3 && hps_uart_mode != 8'd7);
 wire modem_listen_enable = (status[39:38] != 2'd2);
 wire modem_auto_answer   = (status[39:38] == 2'd1);
 
@@ -306,10 +350,61 @@ wire capslock_led;
 // Include ~locked to hold reset until PLL is stable (critical for FPGA)
 // Note: Ctrl+OpenApple+Reset (keyboard_cold_reset) asserts /RESET + Open-Apple ($C061)
 // without setting power-on CYAREG[6], matching real Apple IIgs hardware.
+// MGL delayed-mount boot race guard (<file delay="1" .../>):
+// Main_MiSTer starts MGL mount timers after uploading boot.rom (ioctl_download).
+// At delay="1" (1.0 s), the mount arrives right around the IIgs ROM's Slot 7 scan
+// (or well after it when accelerated), occasionally stranding the boot on
+// "Check startup device!". If the very first disk mount arrives within ~3.5 s of
+// initial ROM load, pulse a clean cold reset once the disk is mounted/ready.
+reg        ioctl_dl_prev   = 1'b0;
+reg        mgl_ever_disk   = 1'b0;
+reg        mgl_wait_woz    = 1'b0;
+reg [25:0] mgl_boot_win    = 26'd0;
+reg [13:0] mgl_reset_cnt   = 14'd0;
+wire       any_hdd_mnt_stb = (img_mounted[0] | img_mounted[1] | img_mounted[7] | img_mounted[8]) && (img_size != 64'd0);
+wire       any_flp_mnt_stb = (img_mounted[2] | img_mounted[3] | img_mounted[5] | img_mounted[6]) && (img_size != 64'd0);
+wire       any_woz_ready   = woz_ctrl_disk_mounted | woz_ctrl_525_disk_mounted | woz_ctrl_2_disk_mounted | woz_ctrl_525_2_disk_mounted;
+always @(posedge clk_sys) begin
+	if (RESET | ~locked) begin
+		ioctl_dl_prev <= 1'b0;
+		mgl_ever_disk <= 1'b0;
+		mgl_wait_woz  <= 1'b0;
+		mgl_boot_win  <= 26'd50_113_636; // ~3.5 s at 14.318 MHz
+		mgl_reset_cnt <= 14'd0;
+	end else begin
+		ioctl_dl_prev <= ioctl_download;
+		if (ioctl_dl_prev && !ioctl_download && !mgl_ever_disk)
+			mgl_boot_win <= 26'd50_113_636;
+		else if (mgl_boot_win != 26'd0)
+			mgl_boot_win <= mgl_boot_win - 26'd1;
+
+		if (mgl_reset_cnt != 14'd0)
+			mgl_reset_cnt <= mgl_reset_cnt - 14'd1;
+
+		if (!mgl_ever_disk && (any_hdd_mnt_stb || any_flp_mnt_stb)) begin
+			mgl_ever_disk <= 1'b1;
+			if (mgl_boot_win != 26'd0) begin
+				if (any_hdd_mnt_stb)
+					mgl_reset_cnt <= 14'h3FFF; // ~1.1 ms cold reset after HDD mount latches
+				else
+					mgl_wait_woz  <= 1'b1;
+			end
+		end else if (mgl_wait_woz) begin
+			if (any_woz_ready) begin
+				mgl_wait_woz  <= 1'b0;
+				mgl_reset_cnt <= 14'h3FFF;
+			end else if (mgl_boot_win == 26'd0) begin
+				mgl_wait_woz  <= 1'b0;
+			end
+		end
+	end
+end
+wire mgl_mount_reset = (mgl_reset_cnt != 14'd0);
+
 wire warm_reset_trigger = status[0] | keyboard_reset | nv_load_reset;
 // ioctl_download: hold the machine in cold reset while ROM is uploading so
 // CPU SDRAM traffic can't collide with the upload channel
-wire cold_reset_trigger = status[1] | rom_switch_reset | ioctl_download;
+wire cold_reset_trigger = status[1] | keyboard_cold_reset | rom_switch_reset | ioctl_download | mgl_mount_reset;
 wire reset = RESET | ~locked | warm_reset_trigger | cold_reset_trigger | buttons[1];
 
 // cold_reset is 1 for power-on (RESET/~locked) or explicit OSD cold reset or ROM switch, 0 for warm reset
@@ -407,7 +502,9 @@ wire osd_twgs_snd   = ~status[25];  // 0 = On (TWGS NVRAM config bit3)
 // Reference: Apple IIgs Hardware Reference Chapter 7 (Built-in I/O Ports) and Chapter 8 (Slot Register $C02D).
 // Note: Classic Apple II assigns Slot 1 = Printer, Slot 2 = Modem. Unlike Macintosh (where Ch A=Modem, Ch B=Printer),
 // Apple IIgs uses SCC Channel A for Slot 1 (Printer) and Channel B for Slot 2 (Modem).
-wire serial_port_printer = (status[41:40] == 2'd2);
+// In MiSTer UART Mode 7 (Printer -> mister_printerd), auto-route Z8530 Channel A (IIgs Printer Port S1)
+// unless the user explicitly selected Super Serial S2.
+wire serial_port_printer = (status[41:40] == 2'd2) || ((status[41:40] == 2'd0) && (hps_uart_mode == 8'd7));
 wire ssc_enable          = (status[41:40] == 2'd1);
 wire ssc_turbo           = ssc_enable & ~status[42];
 
@@ -503,11 +600,47 @@ wire [15:0] mt32_i2s_l, mt32_i2s_r;
 wire        mt32_available;
 wire        mt32_midi_rx;
 wire        midi_tx;
+wire  [1:0] snac_mode = status[71:70];
+wire        snac_en   = (snac_mode != 2'd0);
+wire  [6:0] mt32_user_out;
+assign      USER_OUT  = snac_en ? 7'h7F : mt32_user_out;
+
+// 2-FF synchronize active-low MiSTer DE-9 SNAC inputs (Pin1=Up[1], Pin2=Down[0], Pin3=Left[5],
+// Pin4=Right[3], Pin6=Fire1[2], Pin9=Fire2[6], Pin5=Fire3[4]) into clk_sys.
+reg  [6:0] snac_in_s1 = 7'h7F;
+reg  [6:0] snac_in_s2 = 7'h7F;
+always @(posedge clk_sys) begin
+	snac_in_s1 <= USER_IN;
+	snac_in_s2 <= snac_in_s1;
+end
+wire [6:0] snac_joy_bits = {
+	~snac_in_s2[4], // Fire 3 (Pin 5)
+	~snac_in_s2[6], // Fire 2 (Pin 9)
+	~snac_in_s2[2], // Fire 1 (Pin 6)
+	~snac_in_s2[1], // Up     (Pin 1)
+	~snac_in_s2[0], // Down   (Pin 2)
+	~snac_in_s2[5], // Left   (Pin 3)
+	~snac_in_s2[3]  // Right  (Pin 4)
+};
+wire [31:0] eff_joystick_0 = (snac_mode == 2'd1) ? (joystick_0 | {25'd0, snac_joy_bits}) : joystick_0;
+wire [31:0] eff_joystick_1 = (snac_mode == 2'd2) ? (joystick_1 | {25'd0, snac_joy_bits}) : joystick_1;
+
 wire  [2:0] midi_mode = status[58:56];
 wire        midi_hps_en = (midi_mode != 3'd0) && (hps_uart_mode == 8'd3);
-wire        midi_rx = mt32_midi_rx & (midi_hps_en ? UART_RXD : 1'b1);
+wire        midi_rx = (snac_en ? 1'b1 : mt32_midi_rx) & (midi_hps_en ? UART_RXD : 1'b1);
 wire        iigs_uart_txd;
 assign      UART_TXD = midi_hps_en ? midi_tx : iigs_uart_txd;
+
+reg  [1:0]  mt32_synth_prev = 2'd0;
+reg  [5:0]  mt32_def_rst_cnt = 6'd0;
+always @(posedge clk_sys) begin
+	mt32_synth_prev <= status[64:63];
+	if (status[64:63] == 2'd0 && mt32_synth_prev != 2'd0)
+		mt32_def_rst_cnt <= 6'd63;
+	else if (mt32_def_rst_cnt != 6'd0)
+		mt32_def_rst_cnt <= mt32_def_rst_cnt - 6'd1;
+end
+wire mt32_reset = cold_reset | (mt32_def_rst_cnt != 6'd0) | snac_en;
 
 mt32pi mt32pi_inst (
 	.CLK_AUDIO       (CLK_AUDIO),
@@ -515,17 +648,17 @@ mt32pi mt32pi_inst (
 	.CE_PIXEL        (CE_PIXEL),
 	.VGA_VS          (VGA_VS),
 	.VGA_DE          (VGA_DE),
-	.USER_IN         (USER_IN),
-	.USER_OUT        (USER_OUT),
-	.reset           (reset),
-	.midi_tx         ((midi_mode != 3'd0) ? midi_tx : 1'b1),
+	.USER_IN         (snac_en ? 7'h7F : USER_IN),
+	.USER_OUT        (mt32_user_out),
+	.reset           (mt32_reset),
+	.midi_tx         ((!snac_en && midi_mode != 3'd0) ? midi_tx : 1'b1),
 	.midi_rx         (mt32_midi_rx),
 	.mt32_i2s_r      (mt32_i2s_r),
 	.mt32_i2s_l      (mt32_i2s_l),
 	.mt32_available  (mt32_available),
-	.mt32_mode_req   (1'b0),
-	.mt32_rom_req    (2'd0),
-	.mt32_sf_req     (8'd0),
+	.mt32_mode_req   (status[64:63] == 2'd2),
+	.mt32_rom_req    (status[66:65]),
+	.mt32_sf_req     ({5'd0, status[69:67]}),
 	.mt32_mode       (),
 	.mt32_rom        (),
 	.mt32_sf         (),
@@ -535,10 +668,11 @@ mt32pi mt32pi_inst (
 	.mt32_lcd_update ()
 );
 
+wire mt32_aud_en = !snac_en && mt32_available && (midi_mode != 3'd0);
 wire signed [16:0] final_aud_l = $signed({iigs_audio_l[15], iigs_audio_l}) +
-                                 ((mt32_available && midi_mode != 3'd0) ? $signed({mt32_i2s_l[15], mt32_i2s_l}) : 17'sd0);
+                                 (mt32_aud_en ? $signed({mt32_i2s_l[15], mt32_i2s_l}) : 17'sd0);
 wire signed [16:0] final_aud_r = $signed({iigs_audio_r[15], iigs_audio_r}) +
-                                 ((mt32_available && midi_mode != 3'd0) ? $signed({mt32_i2s_r[15], mt32_i2s_r}) : 17'sd0);
+                                 (mt32_aud_en ? $signed({mt32_i2s_r[15], mt32_i2s_r}) : 17'sd0);
 assign AUDIO_L = (final_aud_l > 17'sd32767)  ? 16'h7FFF :
                  (final_aud_l < -17'sd32768) ? 16'h8000 : final_aud_l[15:0];
 assign AUDIO_R = (final_aud_r > 17'sd32767)  ? 16'h7FFF :
@@ -687,19 +821,21 @@ iigs iigs (
 	.nv_wr(nv_wr),
 	.nv_din(nv_din),
 	.nv_dout(nv_dout),
+	.nv_dirty_stb(nv_dirty_stb),
 	.mem_stall(mem_stall),
 
 	.FLOPPY_WP(1'b1),
 
 	// Joystick and paddle inputs
-	.joystick_0(joystick_0),
-	.joystick_1(joystick_1),
+	.joystick_0(eff_joystick_0),
+	.joystick_1(eff_joystick_1),
 	.joystick_l_analog_0(joystick_l_analog_0),
 	.joystick_l_analog_1(joystick_l_analog_1),
 	.paddle_0(paddle_0),
 	.paddle_1(paddle_1),
 	.paddle_2(paddle_2),
 	.paddle_3(paddle_3),
+	.paddle_2p_mode(status[62]),
 
 	.UART_TXD(iigs_uart_txd),
 	.UART_RXD(midi_hps_en ? 1'b1 : UART_RXD),
@@ -724,6 +860,7 @@ iigs iigs (
 	.midi_mode(midi_mode),
 	.midi_tx(midi_tx),
 	.midi_rx(midi_rx),
+	.adc_data(doc_adc_data),
 
 	// Keyboard-triggered reset outputs (Ctrl+F11, Ctrl+OpenApple+F11)
 	.keyboard_reset(keyboard_reset),
@@ -928,7 +1065,7 @@ sdram_burst sdram
 // higher clock steps (drive it into the CPU RDY at that point -- see vsim/sdram_accel/03).
 sdram_cache #(.LINES(8), .LINE_WORDS(8), .ADDR_W(24)) icache
 (
-	.clk(clk_sys), .reset(reset), .cache_off(cache_disable),
+	.clk(clk_sys), .reset(reset), .cache_off(cache_disable), .cpu_commit(phi2 & ~mem_stall),
 	.cpu_addr(cache_addr), .cpu_rd(cache_rd), .cpu_data(cache_data),
 	.cpu_ready(cache_ready), .cpu_stall(cache_stall),
 	.hit_now(cache_hit_now), .cpu_data_now(cache_data_now),
@@ -1040,9 +1177,12 @@ video_freak video_freak
 	.VIDEO_ARX(VIDEO_ARX),
 	.VIDEO_ARY(VIDEO_ARY),
 	.VGA_DE_IN(mix_de),
+	// Vertical crop at 1080p HDMI: both NTSC (240 lines: 19+200+21) and centered
+	// PAL (290 lines: 44+200+46) frame all 200 active lines inside a centered
+	// 216-line window for clean 5x integer scaling at 1080p.
 	.ARX((!ar) ? (vid_pal_v ? 12'd481 : 12'd13) : (ar - 1'd1)),
 	.ARY((!ar) ? (vid_pal_v ? 12'd372 : 12'd10) : 12'd0),
-	.CROP_SIZE(vcrop_en ? (vid_pal_v ? 12'd270 : 12'd216) : 12'd0),
+	.CROP_SIZE(vcrop_en ? 12'd216 : 12'd0),
 	.CROP_OFF(5'd0),
 	.SCALE({1'b0, scale})
 );
@@ -1235,9 +1375,15 @@ wire       bk_load_cmd = status[22];
 wire [8:0] nv_addr = sd_buff_addr[8:0];
 wire [7:0] nv_din  = sd_buff_dout;
 wire [7:0] nv_dout;
+wire       nv_dirty_stb;
 reg        bk_sd_rd, bk_sd_wr;
 reg        bk_state, bk_loading;
 reg        bk_mounted;      // slot-4 file currently mounted (nonzero size)
+reg [63:0] bk_img_size;     // mounted slot-4 file byte length
+wire       bk_valid_mount = bk_mounted && (bk_img_size >= (rom_select ? 64'd1024 : 64'd512));
+reg        nv_dirty;        // 1 = PRAM or TWGS X2444 written since last load/save
+reg [23:0] nv_idle_cnt;     // ~1.0s write-idle countdown before auto-save
+reg        nv_osd_prev;
 reg [15:0] nv_reset_cnt;    // stretched (~1ms) warm reset after a load
 wire       nv_load_reset = (nv_reset_cnt != 16'd0);
 wire       nv_wr = bk_state & bk_loading & sd_buff_wr & sd_ack[4];
@@ -1250,24 +1396,41 @@ always @(posedge clk_sys) begin
 	bk_old_ack     <= sd_ack[4];
 	bk_old_mounted <= img_mounted[4];
 	bk_old_rom     <= rom_select;
+	nv_osd_prev    <= osd_status_sync[1];
 	if (nv_reset_cnt != 16'd0) nv_reset_cnt <= nv_reset_cnt - 16'd1;
 
 	// img_mounted pulses on mount AND unmount; img_size==0 = unmount
-	if (~bk_old_mounted & img_mounted[4]) bk_mounted <= (img_size != 64'd0);
+	if (~bk_old_mounted & img_mounted[4]) begin
+		bk_mounted  <= (img_size != 64'd0);
+		bk_img_size <= img_size;
+		nv_dirty    <= 1'b0;
+		nv_idle_cnt <= 24'd0;
+	end else if (nv_dirty_stb) begin
+		nv_dirty    <= 1'b1;
+		nv_idle_cnt <= 24'd14_318_181; // ~1.0 s settle window
+	end else if (nv_idle_cnt != 24'd0) begin
+		nv_idle_cnt <= nv_idle_cnt - 24'd1;
+	end
 
 	if (~bk_old_ack & sd_ack[4]) {bk_sd_rd, bk_sd_wr} <= 2'b00;
 
 	if (!bk_state) begin
-		if ((~bk_old_load & bk_load_cmd) ||
-		    (~bk_old_mounted & img_mounted[4] && img_size != 64'd0) ||
-		    (bk_mounted && (rom_select != bk_old_rom))) begin
-			bk_state   <= 1'b1;
-			bk_loading <= 1'b1;
-			bk_sd_rd   <= 1'b1;
-		end else if (~bk_old_save & bk_save_cmd) begin
-			bk_state   <= 1'b1;
-			bk_loading <= 1'b0;
-			bk_sd_wr   <= 1'b1;
+		if ((bk_valid_mount && ~bk_old_load & bk_load_cmd) ||
+		    (~bk_old_mounted & img_mounted[4] && img_size >= (rom_select ? 64'd1024 : 64'd512)) ||
+		    (bk_mounted && (rom_select != bk_old_rom) && bk_img_size >= (rom_select ? 64'd1024 : 64'd512))) begin
+			bk_state    <= 1'b1;
+			bk_loading  <= 1'b1;
+			bk_sd_rd    <= 1'b1;
+			nv_dirty    <= 1'b0;
+			nv_idle_cnt <= 24'd0;
+		end else if (bk_valid_mount &&
+		             ((~bk_old_save & bk_save_cmd) ||
+		              (nv_dirty && ((nv_idle_cnt == 24'd1) || (osd_status_sync[1] && ~nv_osd_prev))))) begin
+			bk_state    <= 1'b1;
+			bk_loading  <= 1'b0;
+			bk_sd_wr    <= 1'b1;
+			nv_dirty    <= 1'b0;
+			nv_idle_cnt <= 24'd0;
 		end
 	end else if (bk_old_ack & ~sd_ack[4]) begin
 		bk_state   <= 1'b0;   // single 512-byte block per transfer
@@ -1554,11 +1717,13 @@ assign DISK_READY[1] = woz_ctrl_525_2_disk_mounted;
 assign DISK_READY[2] = woz_ctrl_disk_mounted;
 assign DISK_READY[3] = woz_ctrl_2_disk_mounted;
 
+wire woz_hw_reset = RESET | ~locked;
+
 woz_floppy_controller #(
 	.IS_35_INCH(1)
 ) woz_ctrl (
 	.clk(clk_sys),
-	.reset(reset),
+	.reset(woz_hw_reset),
 
 	// SD Block Device Interface (index 2)
 	.sd_lba(woz_sd_lba),
@@ -1622,7 +1787,7 @@ woz_floppy_controller #(
 	.IS_35_INCH(0)
 ) woz_ctrl_525 (
 	.clk(clk_sys),
-	.reset(reset),
+	.reset(woz_hw_reset),
 
 	// SD Block Device Interface (index 3)
 	.sd_lba(woz_sd_525_lba),
@@ -1687,7 +1852,7 @@ woz_floppy_controller #(
 	.IS_35_INCH(1)
 ) woz_ctrl_2 (
 	.clk(clk_sys),
-	.reset(reset),
+	.reset(woz_hw_reset),
 	.sd_lba(woz_sd_2_lba),
 	.sd_rd(woz_sd_2_rd),
 	.sd_wr(woz_sd_2_wr),
@@ -1734,7 +1899,7 @@ woz_floppy_controller #(
 	.IS_35_INCH(0)
 ) woz_ctrl_525_2 (
 	.clk(clk_sys),
-	.reset(reset),
+	.reset(woz_hw_reset),
 	.sd_lba(woz_sd_525_2_lba),
 	.sd_rd(woz_sd_525_2_rd),
 	.sd_wr(woz_sd_525_2_wr),

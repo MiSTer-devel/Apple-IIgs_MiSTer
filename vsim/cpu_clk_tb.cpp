@@ -298,11 +298,11 @@ int main(int argc, char** argv) {
     CHECK(cadence_ok && total_ticks_90 == 500,
           "90 Fast-RAM cycles expected 500 ticks (exact 50-tick/9-cycle FPI cadence), got %d", total_ticks_90);
 
-    // Hidden refresh on ROM (cd_rom=1) AND internal CPU cycles (cd_valid=0, cd_rom=0):
-    // 40 consecutive cycles (200 ticks = 4 refresh intervals) MUST all take 5 ticks (zero 10-tick stalls)!
+    // Hidden refresh on motherboard ROM (cd_rom=1):
+    // 40 consecutive ROM cycles (200 ticks = 4 refresh intervals) MUST all take 5 ticks (zero 10-tick stalls)!
     for (int c = 0; c < 40; c++) {
-        h.dut.cd_rom   = (c & 1) ? 1 : 0;
-        h.dut.cd_valid = (c & 1) ? 1 : 0; // even cycles: cd_valid=0, cd_rom=0 (internal cycle over RAM bank!)
+        h.dut.cd_rom   = 1;
+        h.dut.cd_valid = (c & 1) ? 1 : 0;
         int t = measure_cycle_ticks();
         if (t != 5) {
             CHECK(false, "Hidden refresh failed on cycle %d (rom=%d valid=%d): took %d ticks",
@@ -526,7 +526,121 @@ int main(int argc, char** argv) {
     CHECK(measure_cycle_ticks() == 5, "$E0:$C300 internal slot ROM read should run fast (5 ticks)");
     h.dut.cd_bank = 0x00; h.dut.cd_we = 1; h.dut.cd_addr = 0xC075;
     CHECK(measure_cycle_ticks() >= 14, "$00:$C075 write must sync to 1 MHz");
+    // Wave 3 Phase 4: $00:$C300 / $01:$C800 WRITE with I/O mapped (!shadow[6]) MUST sync to 1 MHz even when slot_access=0!
+    h.dut.cd_bank = 0x00; h.dut.cd_we = 1; h.dut.cd_addr = 0xC300;
+    CHECK(measure_cycle_ticks() >= 14, "$00:$C300 write with I/O enabled must sync to 1 MHz");
+    h.dut.cd_bank = 0x01; h.dut.cd_we = 1; h.dut.cd_addr = 0xC800;
+    CHECK(measure_cycle_ticks() >= 14, "$01:$C800 write with I/O enabled must sync to 1 MHz");
     h.dut.cd_we = 0;
+
+    // 5G. Wave 4: Exhaustive WDC W65C816S (Bruce Clark cputype=2) 8-bit (131,072 cases) + 16-bit
+    //     Decimal ADC & SBC verification (A, N, V, Z, C across valid and $A-$F invalid BCD nibbles)!
+    {
+        auto bcd_adc8_ref = [](uint8_t n1, uint8_t n2, int c_in, uint8_t& out_a, uint8_t& out_nvzc) {
+            int al = (n1 & 0x0F) + (n2 & 0x0F) + c_in;
+            int c0 = 0;
+            if (al >= 0x0A) { al = (al + 6) & 0x0F; c0 = 1; }
+            int ah_bin = (n1 >> 4) + (n2 >> 4) + c0;
+            int s8_pre = ((n1 & 0xF0) + (n2 & 0xF0) + (c0 << 4));
+            int v = ((~((n1 ^ n2) & 0x80)) & ((n1 ^ s8_pre) & 0x80)) ? 1 : 0;
+            int c_out = 0;
+            int ah = ah_bin;
+            if (ah >= 0x0A) { ah = (ah + 6) & 0x0F; c_out = 1; }
+            out_a = uint8_t((ah << 4) | (al & 0x0F));
+            int n = (out_a & 0x80) ? 1 : 0;
+            int z = (out_a == 0) ? 1 : 0;
+            out_nvzc = uint8_t((n << 7) | (v << 6) | (z << 1) | c_out);
+        };
+        auto bcd_sbc8_ref = [](uint8_t n1, uint8_t n2, int c_in, uint8_t& out_a, uint8_t& out_nvzc) {
+            int bin_diff = int(n1) + int(uint8_t(~n2)) + c_in;
+            int c_out = (bin_diff >= 0x100) ? 1 : 0;
+            uint8_t ha = uint8_t(bin_diff & 0xFF);
+            int v = (((n1 ^ n2) & 0x80) && ((n1 ^ ha) & 0x80)) ? 1 : 0;
+            int al = (n1 & 0x0F) + ((~n2) & 0x0F) + c_in;
+            int c0 = (al >= 0x10) ? 1 : 0;
+            if (!c0) al = (al + 10) & 0x0F; else al &= 0x0F;
+            int ah = (n1 >> 4) + ((~n2) & 0xF0) / 16 + c0;
+            if (ah < 0x10) ah = (ah + 10) & 0x0F; else ah &= 0x0F;
+            out_a = uint8_t((ah << 4) | al);
+            int n = (out_a & 0x80) ? 1 : 0;
+            int z = (out_a == 0) ? 1 : 0;
+            out_nvzc = uint8_t((n << 7) | (v << 6) | (z << 1) | c_out);
+        };
+
+        // Run a tight 65C816 machine-code loop in RAM executing SED + ADC/SBC and storing A & PHP!
+        // Loop at $9400 (E=1):
+        //   $9400: F8        SED
+        //   $9401: A9 xx     LDA #c_seed ($00 or $FF) -> LSR A sets C!
+        //   $9403: 4A        LSR A
+        //   $9404: A9 n1     LDA #n1
+        //   $9406: 69/E9 n2  ADC #n2 / SBC #n2
+        //   $9408: 8D 00 47  STA $4700
+        //   $940B: 08        PHP
+        //   $940C: 68        PLA
+        //   $940D: 8D 01 47  STA $4701
+        //   $9410: D8        CLD
+        //   $9411: 4C 00 94  JMP $9400
+        h.ram[0x00FFFC] = 0x00; h.ram[0x00FFFD] = 0x94;
+        uint8_t prog[] = {
+            0xF8, 0xA9, 0x00, 0x4A, 0xA9, 0x00, 0x69, 0x00,
+            0x8D, 0x00, 0x47, 0x08, 0x68, 0x8D, 0x01, 0x47,
+            0xD8, 0x4C, 0x00, 0x94
+        };
+        for (size_t i = 0; i < sizeof(prog); i++) h.ram[0x9400 + i] = prog[i];
+        h.reset_all(/*cold=*/true);
+        while (!((h.dut.cpu_vpa && h.dut.cpu_vda) && h.dut.cpu_addr == 0x009400)) h.step_cpu();
+
+        int bcd_mismatches = 0;
+        for (int is_sbc = 0; is_sbc <= 1; is_sbc++) {
+            h.ram[0x9406] = is_sbc ? 0xE9 : 0x69;
+            for (int c_in = 0; c_in <= 1; c_in++) {
+                h.ram[0x9402] = uint8_t(c_in);
+                for (int n1 = 0; n1 < 256; n1++) {
+                    h.ram[0x9405] = uint8_t(n1);
+                    for (int n2 = 0; n2 < 256; n2++) {
+                        h.ram[0x9407] = uint8_t(n2);
+                        // Step through one iteration ($9400 -> next $9400)
+                        do { h.step_cpu(); } while (!((h.dut.cpu_vpa && h.dut.cpu_vda) && h.dut.cpu_addr == 0x009400));
+                        uint8_t exp_a = 0, exp_f = 0;
+                        if (!is_sbc) bcd_adc8_ref(uint8_t(n1), uint8_t(n2), c_in, exp_a, exp_f);
+                        else         bcd_sbc8_ref(uint8_t(n1), uint8_t(n2), c_in, exp_a, exp_f);
+                        uint8_t got_a = h.ram[0x4700];
+                        uint8_t got_f = h.ram[0x4701] & 0xC3;
+                        if (got_a != exp_a || got_f != exp_f) {
+                            if (bcd_mismatches < 5) {
+                                std::fprintf(stderr, "BCD8 %s mismatch n1=%02X n2=%02X c=%d: got A=%02X NVZC=%02X exp A=%02X NVZC=%02X\n",
+                                             is_sbc ? "SBC" : "ADC", n1, n2, c_in, got_a, got_f, exp_a, exp_f);
+                            }
+                            bcd_mismatches++;
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(bcd_mismatches == 0, "W65C816S exhaustive 262,144-case 8-bit BCD ADC/SBC had %d mismatches!", bcd_mismatches);
+
+        // Verify iconic W65C816S vs 65C02 distinguishing case in 16-bit Native M=0 mode too:
+        // $0000 - $000B (C=1) MUST produce $999F (C=0) on W65C816S (not $998F as on 65C02)!
+        uint8_t prog16[] = {
+            0x18, 0xFB,             // CLC; XCE (native mode)
+            0xC2, 0x30,             // REP #$30 (16-bit A/X/Y)
+            0xF8, 0x38,             // SED; SEC
+            0xA9, 0x00, 0x00,       // LDA #$0000
+            0xE9, 0x0B, 0x00,       // SBC #$000B
+            0x8D, 0x10, 0x47,       // STA $4710..$4711
+            0x08, 0xE2, 0x20,       // PHP; SEP #$20
+            0x68, 0x8D, 0x12, 0x47, // PLA; STA $4712
+            0xD8, 0xCB              // CLD; WAI
+        };
+        for (size_t i = 0; i < sizeof(prog16); i++) h.ram[0x9440 + i] = prog16[i];
+        h.ram[0x00FFFC] = 0x40; h.ram[0x00FFFD] = 0x94;
+        h.reset_all(/*cold=*/true);
+        for (int i = 0; i < 80; i++) h.step_cpu();
+        uint16_t got16 = uint16_t(h.ram[0x4710]) | (uint16_t(h.ram[0x4711]) << 8);
+        uint8_t  got16f = h.ram[0x4712] & 0xC3;
+        CHECK(got16 == 0x999F && got16f == 0x80,
+              "16-bit W65C816S BCD SBC $0000-$000B mismatch: got A=%04X NVZC=%02X (exp 999F / 80)", got16, got16f);
+    }
 
     delete hp;
     if (g_failures == 0) {

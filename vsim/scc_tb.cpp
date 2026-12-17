@@ -236,7 +236,61 @@ static void test_handshake_irqs_and_rtxc() {
     }
     CHECK(midi_ok, "32-byte 31,250 bps Apple MIDI SysEx burst failed!");
 
-    std::printf("  PASS: 26LS30 HSKo, RTxC 115.2K, Apple MIDI 1MHz TRxC 31,250bps (+BRG), 64B FIFO & RR1[5] Overrun\n");
+    // 6. Wave 4: WR14[4] Local Loopback (TxD clamped high + WR5[1] RTS->CTS & WR5[7] DTR->DCD) + WR14[3] Auto-Echo!
+    dut->scc_ext_loop = 0;
+    scc_wr_reg(true,  11, 0x50); // BRG clock
+    scc_wr_reg(true,   4, 0x44); // x16, 8N1
+    scc_wr_reg(true,  12, 0x00); scc_wr_reg(true, 13, 0x00);
+    scc_wr_reg(true,  15, 0x00); // live RR0 status
+    scc_wr_reg(true,   3, 0xC1); // RX 8-bit enable
+    scc_wr_reg(true,   5, 0x68); // TX 8-bit enable, DTR(b7)=0, RTS(b1)=0
+    scc_wr_reg(true,  14, 0x11); // Local Loopback (b4=1) + BRG enable (b0=1)
+    for (int i = 0; i < 16; i++) tick();
+    // With WR5=$68 (DTR=0, RTS=0), internal loopback must report CTS=0 (b5=0) and DCD=0 (b3=0)!
+    CHECK((scc_rd_reg(true, 0) & 0x28) == 0x00,
+          "WR14[4] Local Loopback with WR5[7]=0,WR5[1]=0 must report CTS=0,DCD=0 (got RR0=%02X)",
+          scc_rd_reg(true, 0));
+    // Assert WR5[1]=1 (RTS) -> RR0[5] (CTS) MUST rise to 1 while DCD stays 0!
+    scc_wr_reg(true,   5, 0x6A);
+    tick(); tick();
+    CHECK((scc_rd_reg(true, 0) & 0x28) == 0x20,
+          "WR14[4] Local Loopback WR5[1]=1 must loop RTS->CTS (RR0[5]=1, got %02X)", scc_rd_reg(true, 0));
+    // Assert WR5[7]=1 (DTR) -> RR0[3] (DCD) MUST also rise to 1!
+    scc_wr_reg(true,   5, 0xEA);
+    tick(); tick();
+    CHECK((scc_rd_reg(true, 0) & 0x28) == 0x28,
+          "WR14[4] Local Loopback WR5[7]=1 must loop DTR->DCD (RR0[5,3]=1, got %02X)", scc_rd_reg(true, 0));
+    // Transmit 0xA5 in Local Loopback: external txd_a MUST remain clamped at 1'b1 (mark) on EVERY tick, while RX receives 0xA5!
+    bool txd_stayed_mark = true;
+    scc_wr(true, true, 0xA5);
+    for (int i = 0; i < 600; i++) {
+        tick();
+        if (dut->txd_a == 0) txd_stayed_mark = false;
+    }
+    CHECK(txd_stayed_mark, "External txd_a leaked low transition during WR14[4] Local Loopback!");
+    CHECK((scc_rd_reg(true, 0) & 0x01) == 0x01 && scc_rd(true, true) == 0xA5,
+          "WR14[4] Local Loopback failed to receive 0xA5 internally!");
+
+    // Now test WR14[3] Auto-Echo on Ch B with scc_ext_loop=1: Ch A transmits 0x5C -> Ch B receives 0x5C AND auto-echoes it onto txd_b -> Ch A RX receives 0x5C!
+    dut->scc_ext_loop = 1;
+    scc_wr_reg(true,  14, 0x01); // Ch A normal BRG
+    scc_wr_reg(false, 11, 0x50);
+    scc_wr_reg(false,  4, 0x44);
+    scc_wr_reg(false, 12, 0x00); scc_wr_reg(false, 13, 0x00);
+    scc_wr_reg(false,  3, 0xC1);
+    scc_wr_reg(false,  5, 0x68);
+    scc_wr_reg(false, 14, 0x09); // Ch B Auto-Echo (b3=1) + BRG enable (b0=1)!
+    for (int i = 0; i < 32; i++) tick();
+    while (scc_rd_reg(true,  0) & 0x01) (void)scc_rd(true,  true);
+    while (scc_rd_reg(false, 0) & 0x01) (void)scc_rd(false, true);
+    scc_wr(true, true, 0x5C);
+    for (int i = 0; i < 3500; i++) tick();
+    CHECK((scc_rd_reg(false, 0) & 0x01) == 0x01 && scc_rd(false, true) == 0x5C,
+          "WR14[3] Auto-Echo peer Ch B failed to receive 0x5C!");
+    CHECK((scc_rd_reg(true,  0) & 0x01) == 0x01 && scc_rd(true,  true) == 0x5C,
+          "WR14[3] Auto-Echo failed to echo 0x5C back onto txd_b -> Ch A RX!");
+
+    std::printf("  PASS: 26LS30 HSKo, RTxC 115.2K, Apple MIDI 31,250bps, 64B FIFO, WR14[4] Loopback & WR14[3] Auto-Echo\n");
 }
 
 int main(int argc, char **argv) {

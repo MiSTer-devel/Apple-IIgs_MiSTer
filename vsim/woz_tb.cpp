@@ -397,6 +397,64 @@ static void test_woz_controller() {
     }
     CHECK(stream_mismatches == 0, "35KB FLUX 2x8KB ping-pong had %d mismatches!", stream_mismatches);
 
+    // (d2) Wave 4: Real-sized (69-block >= 13-block) WOZ3 FLUX -> BITS Track Write Promotion!
+    //      Verify woz_wp == 0 on the 69-block FLUX track, writing promotes Track 0 in-place
+    //      (is_flux -> 0, TMAP[0] -> 0, FLUX[0] -> 0xFF while untouched FLUX[4] stays intact,
+    //       TRKS[0] -> 13 blocks / 51,200 bits, and header IEEE CRC-32 updates validly on flush)!
+    // Also tag FLUX[4] = 1 (a second untouched FLUX track) and trailing META bytes in the FLUX LBA
+    // before remounting so we prove untouched FLUX entries and trailing META bytes survive intact!
+    dut->woz_img_mounted = 0;
+    step_with_sd(); step_with_sd();
+    build_woz3_flux_image(kBigFlux);
+    const size_t flux_hdr_off = 1536u + 69u * 512u; // block 72 (start of FLUX chunk)
+    sd_disk[flux_hdr_off + 8 + 4] = 0x05;           // untouched FLUX[4] = TRKS[5]
+    sd_disk[flux_hdr_off + 200]   = 0x4D;           // 'M' trailing byte in same 512B LBA
+    sd_disk[flux_hdr_off + 201]   = 0x45;           // 'E'
+    sd_disk[flux_hdr_off + 511]   = 0x5A;           // last byte of FLUX LBA
+    dut->woz_img_size = sd_disk.size();
+    dut->woz_track_id = 0;
+    dut->woz_img_mounted = 1;
+    dut->woz_active = 1;
+    guard = 0;
+    while (!dut->woz_ready && guard < 400000) { step_with_sd(); guard++; }
+    CHECK(dut->woz_ready == 1 && dut->woz_is_flux == 1 && dut->woz_wp == 0,
+          "69-block WOZ3 FLUX track must be writable for FLUX->BITS promotion (is_flux=%d wp=%d)",
+          dut->woz_is_flux, dut->woz_wp);
+
+    write_trk_byte(0,    0xD5);
+    write_trk_byte(1,    0xAA);
+    write_trk_byte(2,    0x96);
+    write_trk_byte(6399, 0xDE);
+    for (int i = 0; i < 64; i++) step_with_sd();
+    CHECK(dut->woz_is_flux == 0, "Track 0 must switch woz_is_flux -> 0 immediately upon FLUX->BITS write!");
+
+    // Motor-off flush -> saves 13-block BITS track + LBA 0..2 (TMAP/TRKS) + LBA 72 (FLUX map) + IEEE CRC-32!
+    dut->woz_active = 0;
+    for (int i = 0; i < 64; i++) step_with_sd();
+    guard = 0;
+    while (dut->woz_busy && guard < 600000) { step_with_sd(); guard++; }
+    CHECK(dut->woz_busy == 0, "WOZ3 FLUX->BITS flush timed out!");
+
+    CHECK(sd_disk[88 + 0] == 0x00, "Promoted TMAP[0] must be 0x00 (got 0x%02X)", sd_disk[88 + 0]);
+    CHECK(sd_disk[flux_hdr_off + 8 + 0] == 0xFF, "Promoted FLUX[0] must be cleared to 0xFF (got 0x%02X)",
+          sd_disk[flux_hdr_off + 8 + 0]);
+    CHECK(sd_disk[flux_hdr_off + 8 + 4] == 0x05, "Untouched FLUX[4] was clobbered (got 0x%02X, exp 0x05)!",
+          sd_disk[flux_hdr_off + 8 + 4]);
+    CHECK(sd_disk[flux_hdr_off + 200] == 0x4D && sd_disk[flux_hdr_off + 201] == 0x45 && sd_disk[flux_hdr_off + 511] == 0x5A,
+          "Trailing bytes in FLUX chunk LBA were clobbered!");
+    CHECK(sd_disk[1536 + 0] == 0xD5 && sd_disk[1536 + 1] == 0xAA && sd_disk[1536 + 2] == 0x96 && sd_disk[1536 + 6399] == 0xDE,
+          "Promoted BITS payload missing from TRKS[0] blocks!");
+    uint32_t w3_crc = 0xFFFFFFFFu;
+    for (size_t i = 12; i < sd_disk.size(); i++) {
+        w3_crc ^= sd_disk[i];
+        for (int bit = 0; bit < 8; bit++)
+            w3_crc = (w3_crc & 1u) ? ((w3_crc >> 1) ^ 0xEDB88320u) : (w3_crc >> 1);
+    }
+    w3_crc ^= 0xFFFFFFFFu;
+    uint32_t got_w3_crc = uint32_t(sd_disk[8]) | (uint32_t(sd_disk[9]) << 8) |
+                          (uint32_t(sd_disk[10]) << 16) | (uint32_t(sd_disk[11]) << 24);
+    CHECK(got_w3_crc == w3_crc, "Promoted WOZ3 CRC-32 mismatch: got %08X exp %08X", got_w3_crc, w3_crc);
+
     // (e) Phase 3: Quarter-track TMAP cache hit (TMAP[0]=0, TMAP[1]=0) completes with ZERO SD reads!
     dut->woz_img_mounted = 0;
     step_with_sd(); step_with_sd();

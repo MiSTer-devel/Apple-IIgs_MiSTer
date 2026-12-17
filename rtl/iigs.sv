@@ -150,6 +150,7 @@ module iigs
    input              nv_wr,
    input  [7:0]       nv_din,
    output [7:0]       nv_dout,
+   output             nv_dirty_stb,
 
    // 1 = fast cycles are currently configured (by the OSD or by ZipGS
    // software). The FPGA top selects the CPU read datapath with this:
@@ -179,6 +180,7 @@ module iigs
    input [7:0]        paddle_1,
    input [7:0]        paddle_2,
    input [7:0]        paddle_3,
+   input              paddle_2p_mode,
 
  
    // HDD control (supports 4 SmartPort / Extended SmartPort units + 32-bit LBA)
@@ -288,6 +290,7 @@ module iigs
     input  [2:0]  midi_mode,
     output        midi_tx,
     input         midi_rx,
+    input  [7:0]  adc_data,
 
     // Sim-only: cross-wire SCC channel A<->B (TXD<->RXD) to emulate an
     // external serial loopback cable (for the diagnostic External Serial test).
@@ -1850,7 +1853,7 @@ wire        slow_a_lin  = bank[0] && (addr >= 16'h2000) && (addr < 16'hA000) && 
 wire [16:0] slow_a_addr = slow_a_lin ? {1'b1, 16'h2000 + {1'b0, slow_a_off[0], slow_a_off[14:1]}}
                                      : {bank[0], addr};
 wire [14:0] slow_b_off  = video_addr[14:0] - 15'h2000;
-wire        slow_b_lin  = video_addr[16] && (video_addr[15:0] >= 16'h2000) && (video_addr[15:0] < 16'hA000) && NEWVIDEO[7];
+wire        slow_b_lin  = video_addr[16] && (video_addr[15:0] >= 16'h2000) && (video_addr[15:0] < 16'hA000) && (NEWVIDEO[7] | video_addr[17]);
 wire [16:0] slow_b_addr = slow_b_lin ? {1'b1, 16'h2000 + {1'b0, slow_b_off[0], slow_b_off[14:1]}}
                                      : video_addr[16:0];
 
@@ -2409,6 +2412,8 @@ wire ready_out;
           .sys_reset_req(adb_sys_reset_req)          // ADB cmd $10 system reset
           );
 
+  wire prtc_dirty_stb, twgs_dirty_stb;
+  assign nv_dirty_stb = prtc_dirty_stb | twgs_dirty_stb;
   wire prtc_io_sel = io_valid & ((addr_bef[11:0] == 12'h033) | (addr_bef[11:0] == 12'h034));
   prtc prtc(
             .CLK_14M(CLK_14M),
@@ -2426,7 +2431,8 @@ wire ready_out;
             .bk_addr(nv_addr[7:0]),
             .bk_wr(nv_wr & nv_pram_sel),
             .bk_data(nv_din),
-            .bk_q(nv_pram_q)
+            .bk_q(nv_pram_q),
+            .pram_dirty_stb(prtc_dirty_stb)
             );
 
   // NVRAM backup block map (one 512-byte SD block, slot 4 in the top level):
@@ -2634,7 +2640,8 @@ wire ready_out;
             .irq(snd_irq),
             .busy(snd_busy),
             .speaker_state(speaker_state),
-            .audio_mode(audio_mode)
+            .audio_mode(audio_mode),
+            .adc_data(adc_data)
             );
 
   wire [2:0] phasor_slot    = phasor_slot_sel ? 3'd5 : 3'd4;
@@ -2786,6 +2793,7 @@ wire ready_out;
   end
 
   wire mdm_hps_txd, mdm_hps_rts_n, mdm_hps_dtr_n;
+  wire hps_uart_active = (hps_uart_mode != 8'd0);
 
   hayes_modem hayes_modem_inst (
       .clk            (CLK_14M),
@@ -2803,17 +2811,17 @@ wire ready_out;
       .scc_baud_div   (act_scc_div),
       .scc_uart_setup (act_scc_setup),
       .hps_txd        (mdm_hps_txd),
-      .hps_rxd        (UART_RXD),
+      .hps_rxd        (hps_uart_active ? UART_RXD : 1'b1),
       .hps_rts_n      (mdm_hps_rts_n),
-      .hps_cts_n      (uart_cts_sync[1]),
+      .hps_cts_n      (hps_uart_active ? uart_cts_sync[1] : 1'b0),
       .hps_dtr_n      (mdm_hps_dtr_n),
-      .hps_dsr_n      (UART_DSR),
-      .hps_uart_speed (hps_uart_speed)
+      .hps_dsr_n      (hps_uart_active ? UART_DSR : 1'b1),
+      .hps_uart_speed (hps_uart_active ? hps_uart_speed : 32'd0)
   );
 
-  assign UART_TXD = use_vmodem ? mdm_hps_txd   : act_scc_txd;
-  assign UART_RTS = use_vmodem ? mdm_hps_rts_n : act_uart_rts_n;
-  assign UART_DTR = use_vmodem ? mdm_hps_dtr_n : act_scc_dtr_n;
+  assign UART_TXD = hps_uart_active ? (use_vmodem ? mdm_hps_txd   : act_scc_txd)    : 1'b1;
+  assign UART_RTS = hps_uart_active ? (use_vmodem ? mdm_hps_rts_n : act_uart_rts_n) : 1'b1;
+  assign UART_DTR = hps_uart_active ? (use_vmodem ? mdm_hps_dtr_n : act_scc_dtr_n)  : 1'b1;
 
   // In Direct UART mode: when MiSTer UART Mode is None (0), keep CTS=0/DCD=1
   // so unconnected ports never stall ROM/GS/OS serial drivers.
@@ -2936,16 +2944,26 @@ wire ready_out;
     end
   end
 
-  // Priority per axis: D-pad digital [3:0] ([1]=Left,[0]=Right,[3]=Up,[2]=Down) -> analog stick -> paddle dial
+  // Priority per axis: D-pad digital [3:0] -> analog stick (with +-6 LSB resting deadzone when
+  // a USB spinner/paddle dial is active so minor thumbstick drift never locks out paddle_0..3) -> paddle dial
+  wire signed [7:0] ana0_x = $signed(joystick_l_analog_0[7:0]);
+  wire signed [7:0] ana0_y = $signed(joystick_l_analog_0[15:8]);
+  wire signed [7:0] ana1_x = $signed(joystick_l_analog_1[7:0]);
+  wire signed [7:0] ana1_y = $signed(joystick_l_analog_1[15:8]);
+  wire ana0_x_act = (ana0_x > 8'sd6) || (ana0_x < -8'sd6);
+  wire ana0_y_act = (ana0_y > 8'sd6) || (ana0_y < -8'sd6);
+  wire ana1_x_act = (ana1_x > 8'sd6) || (ana1_x < -8'sd6);
+  wire ana1_y_act = (ana1_y > 8'sd6) || (ana1_y < -8'sd6);
+
   wire [7:0] paddle_input[3:0];
   assign paddle_input[0] = joystick_0[1] ? 8'd0 : joystick_0[0] ? 8'd255 :
-                           (joystick_l_analog_0[7:0]  != 8'd0 || !paddle_dial_active[0]) ? (joystick_l_analog_0[7:0]  ^ 8'h80) : paddle_0;
+                           (ana0_x_act || !paddle_dial_active[0]) ? (joystick_l_analog_0[7:0]  ^ 8'h80) : paddle_0;
   assign paddle_input[1] = joystick_0[3] ? 8'd0 : joystick_0[2] ? 8'd255 :
-                           (joystick_l_analog_0[15:8] != 8'd0 || !paddle_dial_active[1]) ? (joystick_l_analog_0[15:8] ^ 8'h80) : paddle_1;
+                           (ana0_y_act || !paddle_dial_active[1]) ? (joystick_l_analog_0[15:8] ^ 8'h80) : paddle_1;
   assign paddle_input[2] = joystick_1[1] ? 8'd0 : joystick_1[0] ? 8'd255 :
-                           (joystick_l_analog_1[7:0]  != 8'd0 || !paddle_dial_active[2]) ? (joystick_l_analog_1[7:0]  ^ 8'h80) : paddle_2;
+                           (ana1_x_act || !paddle_dial_active[2]) ? (joystick_l_analog_1[7:0]  ^ 8'h80) : paddle_2;
   assign paddle_input[3] = joystick_1[3] ? 8'd0 : joystick_1[2] ? 8'd255 :
-                           (joystick_l_analog_1[15:8] != 8'd0 || !paddle_dial_active[3]) ? (joystick_l_analog_1[15:8] ^ 8'h80) : paddle_3;
+                           (ana1_y_act || !paddle_dial_active[3]) ? (joystick_l_analog_1[15:8] ^ 8'h80) : paddle_3;
 
   // Paddle timing simulation
   wire [3:0] paddle_timer_expired;
@@ -2978,10 +2996,12 @@ wire ready_out;
   // MiSTer joystick bits: [3:0]=directions, [31:4]=action buttons
   // $C061 (SW0), $C062 (SW1), $C063 (SW2) are active-high (1=pressed);
   // $C060 (SW3) is active-low on Apple IIgs hardware (0=pressed, 1=not pressed).
-  wire sw0   = joystick_0[4] | open_apple;                  // Open Apple / P1 Fire 1
-  wire sw1   = joystick_0[5] | closed_apple;                // Closed Apple / P1 Fire 2
-  wire sw2   = joystick_0[6] | joystick_1[4];               // P1 Fire 3 / P2 Fire 1
-  wire sw3_n = ~(joystick_0[7] | joystick_1[5]);            // P1 Fire 4 / P2 Fire 2 (inverted)
+  // In 2-Paddle mode (paddle_2p_mode=1), Player 2 primary fire (joystick_1[4]) maps to SW1 ($C062)
+  // alongside PDL1 ($C065) for classic 2-player paddle titles.
+  wire sw0   = joystick_0[4] | open_apple;                                         // Open Apple / P1 Fire 1
+  wire sw1   = joystick_0[5] | closed_apple | (paddle_2p_mode & joystick_1[4]);    // Closed Apple / P1 Fire 2 (/ P2 Paddle Fire)
+  wire sw2   = joystick_0[6] | (~paddle_2p_mode & joystick_1[4]);                  // P1 Fire 3 / P2 Joystick Fire 1
+  wire sw3_n = ~(joystick_0[7] | joystick_1[5]);                                   // P1 Fire 4 / P2 Fire 2 (inverted)
 
 // Raw MMU ROM decode (valid-gated rom_ce is assigned above)
 assign mmu_rom_ce = rom1_ce | rom2_ce | romc_ce | romd_ce | slot_internalrom_ce;
@@ -3228,7 +3248,8 @@ twgs_card twgs (
     .bk_addr(nv_addr[4:0]),
     .bk_wr(nv_wr & nv_twgs_sel),
     .bk_data(nv_din),
-    .bk_q(nv_twgs_q)
+    .bk_q(nv_twgs_q),
+    .nv_dirty_stb(twgs_dirty_stb)
 );
 
 // Slot-ROM ($Cn00-$CnFF) timing when accelerated. Slots run at 1 MHz by
@@ -3289,16 +3310,17 @@ wire acc_spkr  = phi2 && io_valid && (addr_bef[7:0] == 8'h30);   // $C030 speake
 wire acc_ptrig = phi2 && io_valid && (addr_bef[7:0] == 8'h70);   // $C070 paddle trigger (NOT $C071-$C07F IRQ ROM!)
 wire acc_pdl   = phi2 && io_valid && (addr_bef[7:2] == 6'h19);   // $C064-$C067 paddle read
 wire acc_ctr   = phi2 && io_valid && (addr_bef[7:1] == 7'h17);   // $C02E/$C02F video counter
-reg [15:0] beep_holdoff;
+reg [19:0] beep_holdoff;
 reg [15:0] pdl_holdoff;
 reg [15:0] counter_holdoff;
 reg [19:0] slot_holdoff;
 always @(posedge CLK_14M) begin
   // Writing any $C058-$C05F on ZipGS cancels any temporary delay currently in progress
-  // (Zip Technology Oct 1990 register spec & MAME PR #15387 physical ZipGSX verification).
-  if (reset || zip_wr_stb)        beep_holdoff <= 16'd0;
-  else if (acc_spkr)              beep_holdoff <= 16'd28636;   // 2 ms @ 14.318 MHz
-  else if (beep_holdoff != 16'd0) beep_holdoff <= beep_holdoff - 16'd1;
+  // (Zip Technology Oct 1990 register spec & MAME PR #15387 physical ZipGSX verification:
+  // ZipGS shares a ~52.0 ms monostable timer for speaker and slot delays).
+  if (reset || zip_wr_stb)        beep_holdoff <= 20'd0;
+  else if (acc_spkr)              beep_holdoff <= 20'd744545;  // 52.0 ms @ 14.318 MHz
+  else if (beep_holdoff != 20'd0) beep_holdoff <= beep_holdoff - 20'd1;
 
   if (reset || zip_wr_stb)        pdl_holdoff <= 16'd0;
   else if (acc_ptrig | acc_pdl)   pdl_holdoff <= 16'd57272;    // 4 ms (full paddle scan)
@@ -3323,7 +3345,7 @@ end
 wire eff_spkr_en = twgs_present | zip_spkr_delay_en;
 wire eff_pdl_en  = twgs_present | zip_pdl_delay_en;
 wire eff_ctr_en  = twgs_present | zip_ctr_delay_en;
-wire io_slow_holdoff = (eff_spkr_en && beep_holdoff    != 16'd0) ||
+wire io_slow_holdoff = (eff_spkr_en && beep_holdoff    != 20'd0) ||
                        (eff_pdl_en  && pdl_holdoff     != 16'd0) ||
                        (eff_ctr_en  && counter_holdoff != 16'd0) ||
                        (!twgs_present && slot_holdoff  != 20'd0);
@@ -3401,7 +3423,7 @@ clock_divider clk_div_inst (
     .IO(IO),
     .we(we),
     .valid(valid),
-    .is_rom_access(~fastram_ce),
+    .is_rom_access(rom_ce),
     .rom_select(rom_select),
     .pal_mode(C02BVAL[4]),
     .reset(reset),

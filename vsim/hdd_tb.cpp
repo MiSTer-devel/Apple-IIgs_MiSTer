@@ -241,8 +241,8 @@ struct HddHarness {
 };
 
 static int g_pass = 0;
-#define CHECK(cond, msg) do { \
-    if (!(cond)) { fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); return 1; } \
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL [%s:%d]: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); return 1; } \
 } while (0)
 
 int main(int argc, char** argv) {
@@ -532,6 +532,56 @@ int main(int argc, char** argv) {
     CHECK(r.err == 0x00, "INIT returns $00 OK");
 
     printf("PASS 5: Full SmartPort & ProDOS error / write-protect / bounds matrix\n");
+    g_pass++;
+
+    // -------------------------------------------------------------------------
+    // Group 6: Wave 3 Phase 4 — Hot-Swap disk_switched Latch & 16-bit SmartPort DMAREG ($C037)
+    // -------------------------------------------------------------------------
+    // (a) Remount Unit 0 (SmartPort unit 1) -> STATUS code $00 reports disk_switched (bit 0 = 1) ONCE, then clears!
+    h.dut.img_readonly = 0;
+    h.dut.img_size = 2000ULL * 512ULL;
+    h.dut.img_mounted = 0x01;
+    h.tick(false);
+    h.dut.img_mounted = 0x00;
+    h.tick(false);
+
+    h.mem_write(0x00, 0x3100, 0x20);
+    h.mem_write(0x00, 0x3101, 0x00); // Std SmartPort STATUS ($00)
+    h.mem_write(0x00, 0x3102, 0x00);
+    h.mem_write(0x00, 0x3103, 0x32); // parm list at $3200
+    h.mem_write(0x00, 0x3200, 0x03);
+    h.mem_write(0x00, 0x3201, 0x01); // unit 1
+    h.mem_write(0x00, 0x3202, 0x00);
+    h.mem_write(0x00, 0x3203, 0x34); // status buf at $3400
+    h.mem_write(0x00, 0x3204, 0x00); // code $00
+    r = h.smartport_call(0x00, 0x3100);
+    CHECK(r.err == 0x00 && (h.mem_read(0x00, 0x3400) & 0x01) == 0x01,
+          "Hot-swap remount must assert SmartPort disk_switched bit 0 (got %02X)", h.mem_read(0x00, 0x3400));
+    r = h.smartport_call(0x00, 0x3100);
+    CHECK(r.err == 0x00 && (h.mem_read(0x00, 0x3400) & 0x01) == 0x00,
+          "Second SmartPort STATUS must see disk_switched cleared (got %02X)", h.mem_read(0x00, 0x3400));
+
+    // (b) Standard 16-bit SmartPort READ_BLOCK ($01) with DMAREG ($C037) = $03 writes sector + reads parm list in Bank $03!
+    h.dmareg = 0x03;
+    // Inline header right after JSR $C70D still lives in caller PBR ($E0:$3101..$3103)!
+    h.mem_write(0xE0, 0x3101, 0x01); // Std READ_BLOCK ($01)
+    h.mem_write(0xE0, 0x3102, 0x00);
+    h.mem_write(0xE0, 0x3103, 0x32); // parm list at $03:3200 (via DMAREG=$03!)
+    h.mem_write(0x03, 0x3200, 0x03);
+    h.mem_write(0x03, 0x3201, 0x01); // unit 1
+    h.mem_write(0x03, 0x3202, 0x00);
+    h.mem_write(0x03, 0x3203, 0x40); // data buffer at $03:4000 (via DMAREG=$03!)
+    h.mem_write(0x03, 0x3204, 0x07); // LBA 7
+    h.mem_write(0x03, 0x3205, 0x00);
+    h.mem_write(0x03, 0x3206, 0x00);
+    r = h.smartport_call(0xE0, 0x3100);
+    const auto& exp7 = h.sector_ref(0, 7);
+    CHECK(r.err == 0x00 && h.mem_read(0x03, 0x4000) == exp7[0] && h.mem_read(0x03, 0x41FF) == exp7[511],
+          "Std 16-bit SmartPort READ_BLOCK failed to honor DMAREG=$03 (err=%02X b0=%02X exp=%02X)",
+          r.err, h.mem_read(0x03, 0x4000), exp7[0]);
+    h.dmareg = 0x00;
+
+    printf("PASS 6: Hot-swap disk_switched latch & Standard 16-bit SmartPort DMAREG ($C037) routing\n");
     g_pass++;
 
     printf("\nALL %d HDD / EXTENDED SMARTPORT UNIT TEST GROUPS PASSED!\n", g_pass);

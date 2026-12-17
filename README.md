@@ -32,7 +32,7 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
     - On HDMI, leave Scandoubler Fx at None for the biggest integer picture: the scaler sees the doubled 480 lines, so V-Integer at 1080p drops from 4× to 2×, and Vertical crop is off.
     - Vertical crop works on 1080p HDMI. NTSC keeps 216 of the 240 lines, so V-Integer goes from 4× to 5× and only border is removed. PAL keeps 270 of 290 lines (3× to 4×), because 216 lines would cut the picture.
 - **Audio Subsystem**:
-  - Accurate emulation of the Ensoniq ES5503 Digital Oscillator Chip (DOC) with 32 oscillators, 64KB dedicated wave RAM, Apple IIgs analog DAC soft-knee volume curve, and SoundGLU `$C03C` RC master volume control.
+  - Accurate emulation of the Ensoniq ES5503 Digital Oscillator Chip (DOC) with 32 oscillators, 64KB dedicated wave RAM, Apple IIgs analog DAC soft-knee volume curve, ES5503 `$E2` (`A/D`) live 8-bit audio digitizer input via the DE10-Nano `LTC2308` ADC, and SoundGLU `$C03C` RC master volume control.
   - Per-round sample-and-hold mixer keeps voice loudness uniform across all `$E1` active-oscillator counts, paired with an AC-coupled `$C030` Apple II speaker circuit.
   - OSD → System → Audio Output: **Auto (Stereo/Mono)** (plays mono titles centered on both channels and switches automatically to stereo when `CA0` stereo voices play), **Stereo Card** (strict `CA0` left/right routing), or **Mono (Stock IIgs)**.
   - OSD → Sound & MIDI:
@@ -41,9 +41,10 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
 - **Input, Networking & Peripherals**:
   - Apple Desktop Bus (ADB) controller simulation supporting keyboard, mouse, GEOS/raw-ADB mouse & keyboard SRQ modes, and ROM 01/03 KeyGLU protocol.
   - Caps Lock LED feedback to physical/host keyboard LEDs.
-  - Two-player game port support across all four axes (`PDL0–PDL3`) and four switch inputs (`SW0–SW2` active-high at `$C061–$C063`, `SW3` active-low at `$C060`), supporting digital D-pads, analog sticks, and paddle dials (Fire 1–4 / A|P, B, Y, X layouts).
-  - Built-in IIgs Modem & Printer serial ports (up to 115,200 baud), an optional Slot 2 Apple Super Serial Card (SSC with `$C800` `Ctrl-A` command ROM), and an emulated USRobotics Courier HST Telnet modem.
+  - Two-player game port support across all four axes (`PDL0–PDL3`) and four switch inputs (`SW0–SW2` active-high at `$C061–$C063`, `SW3` active-low at `$C060`), supporting digital D-pads, analog sticks, paddle dials (Fire 1–4 / A|P, B, Y, X layouts), and hardware DE-9 SNAC digital joysticks (**OSD → System → User Port**).
+  - Built-in IIgs Modem & Printer serial ports (up to 115,200 baud, including Z8530 `WR14` local loopback & auto-echo and automatic `mister_printerd` routing), an optional Slot 2 Apple Super Serial Card (SSC with `$C800` `Ctrl-A` command ROM), and an M10K-backed USRobotics Courier HST Dual Standard Telnet modem.
   - **Uthernet II** W5100 Ethernet card selectable across **Slots 1–5** (**OSD → System → Uthernet II**).
+  - Automatic NVRAM persistence for the 256-byte PRTC PRAM and 64-byte TransWarp GS Xicor X2444 SRAM/EEPROM whenever modified.
 - **System Configuration**:
   - Dynamically selectable ROM versions (ROM Version 1 vs. ROM Version 3) via the OSD menu, triggering a clean automatic cold reset on change.
   - Warm Reset (F11 / Ctrl+Reset) and Cold Reset (Ctrl+OpenApple+Reset) support.
@@ -59,6 +60,7 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
   * **`.hdv`**: Raw ProDOS hard drive images.
   * **`.po`**: ProDOS-ordered disk images.
   * **`.2mg`**: 2IMG disk images (including >32 MB SmartPort/HFS/ProDOS volumes and locked/read-only `.2mg` files).
+  * **`.iso` / `.img`**: Read-only optical CD-ROM / raw block images and Apple Partition Map (APM) multi-partition images (with companion `Main_MiSTer` auto-mounting additional HFS/ProDOS partitions across free Slot 7 units).
 * **Key Features**:
   * Implements both the classic ProDOS block entrypoint (`$C70A`) and the Apple IIgs **SmartPort / Extended SmartPort** protocol (`$C70D`), supporting up to **4 mounted volumes**, **32-bit block addressing** (>32 MB volumes), and **24-bit cross-bank DMA** across all RAM banks.
   * Auto-boots on startup through the system's expansion slot boot ROM scan sequence (`$C700–$C7FF`), and hides the card signature cleanly when no hard disk is mounted.
@@ -67,8 +69,8 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
 ### 2. 3.5" Floppy Drives (Slot 5)
 * **OSD Mapping**: `S2` (**WOZ 3.5 D1**) and `S5` (**WOZ 3.5 D2**).
 * **Supported File Formats**:
-  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2; recommended for maximum accuracy and copy-protected titles).
-  * **`.po`** / **`.2mg`**: ProDOS-ordered and 2IMG disk images (Drive 1 `S2`, converted to WOZ in RAM by MiSTer Main).
+  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2, including WOZ 2.1/3 `FLUX`-to-`BITS` write promotion; recommended for maximum accuracy and copy-protected titles).
+  * **`.po` / `.2mg` / `.dsk` / `.dc42`**: ProDOS-ordered, 2IMG, and 800K DiskCopy 4.2 disk images (Drive 1 `S2` and Drive 2 `S5`, converted to WOZ in RAM by MiSTer Main with per-track write-back and `.dc42` header checksum updates).
 * **Key Features**:
   * Full read, write, and in-core disk formatting support (including formatting blank/unmapped WOZ1 & WOZ2 tracks, automatic IEEE `CRC-32` header updates, and pre-swap dirty-track flushing when opening the OSD).
   * Emulates the Apple 3.5" drive's internal microcontroller, supporting the SmartPort protocol over the IWM bus (using registers `$C0EC`/`$C0ED` and REQ/BSY handshaking).
@@ -80,8 +82,8 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
 ### 3. 5.25" Floppy Drives (Slot 6)
 * **OSD Mapping**: `S3` (**WOZ 5.25 D1**) and `S6` (**WOZ 5.25 D2**).
 * **Supported File Formats**:
-  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2; supports complex copy-protection, half-tracking, and weak bits).
-  * **`.dsk` / `.do` / `.po` / `.nib` / `.2mg`**: Sector-level and nibble disk images (Drive 1 `S3`, converted to WOZ in RAM by MiSTer Main).
+  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2, including WOZ 2.1/3 `FLUX`-to-`BITS` write promotion; supports complex copy-protection, half-tracking, and weak bits).
+  * **`.dsk` / `.do` / `.po` / `.nib` / `.2mg`**: Sector-level and nibble disk images (Drive 1 `S3` and Drive 2 `S6`, converted to WOZ in RAM by MiSTer Main with per-track write-back).
 * **Key Features**:
   * Full read, write, and in-core disk formatting support (including formatting blank/unmapped WOZ1 & WOZ2 tracks, automatic IEEE `CRC-32` header updates, and pre-swap dirty-track flushing when opening the OSD).
   * Emulates head positioning, stepper motor phase transitions, and track writes using block RAM (BRAM).
@@ -96,13 +98,13 @@ Serial port selection and virtual modem options live under **OSD → Serial & Mo
   - **IIgs Modem (S2)** / **IIgs Printer S1** — the IIgs's built-in serial ports (300–115,200 baud).
   - **Super Serial S2** — an Apple Super Serial Card (SSC) in Slot 2 (including both the `$C200` slot ROM and the 2 KB `$C800–$CFFE` `Ctrl-A` command ROM), with **SSC Speed** set to either **57.6K Turbo** (scales 19.2K to 57.6K while keeping `4'h0` 115.2K intact) or **Stock (19.2K)**. Useful for 8-bit Apple II terminal and BBS software (GBBS Pro, ASCII Express, older ProTERM setups) that expects a Slot 2 Super Serial Card rather than the built-in IIgs port, or when you want simultaneous hardware RTS/CTS flow control and DTR hangup/busy-out (the built-in IIgs port shares a single handshake pin for both).
 - **Modem**:
-  - **USR Courier HST** — connects the selected serial port to an emulated USRobotics Courier HST Telnet modem through MiSTer's `MidiLink` service.
-  - **Direct UART** — routes the selected serial port straight to MiSTer's `/dev/ttyS1` UART (for printing, null-modem cables, or an external hardware modem).
+  - **Direct UART** *(default)* — routes the selected serial port straight to MiSTer's `/dev/ttyS1` UART (so `PR#2`, raw `MidiLink`/tty setups, null-modem cables, `mister_printerd`, and external hardware modems work out of the box; kept isolated from Linux when MiSTer `UART Mode` is `None`).
+  - **USR Courier HST** — connects the selected serial port to a full M10K-backed USRobotics Courier HST Dual Standard Telnet modem (`S00–S44` registers, `Sr.b=n` bit commands, warm-reset-persistent `&W0`/`&W1`/`Y0`/`Y1` NVRAM profiles, `&F0–&F2` templates, 4-slot `&Z0–&Z3` hostname/number phonebook with `ATDSn`/`ATDL`, `ATI0–ATI11`/`AT&V`/`AT$`/`AT&$`/`ATS$`/`ATD$` screens, `&H`/`&I` hardware RTS/CTS & software XON/XOFF flow control, `&N0–&N14` speeds up to `16800/ARQ/HST`, and `&T` loopback/self-test modes) through MiSTer's `MidiLink` service (returns `NO DIAL TONE` if `UART Mode` is `None`).
 - **Incoming Calls**: **Ring / ATA**, **Auto-Answer**, or **Off** when using the virtual modem.
 
 ### Calling a Telnet BBS on MiSTer
 1. In MiSTer's system menu (press **F12**, then right arrow to the Linux/system side), set **UART Mode** to **Modem**.
-2. In the Apple IIgs core menu, open **Serial & Modem** and leave **Modem** set to **USR Courier HST**.
+2. In the Apple IIgs core menu, open **Serial & Modem** and set **Modem** to **USR Courier HST**.
 3. In your terminal program (for example, ProTERM 3.1 with *Apple IIgs Modem Port (57.6K)* or *Apple Super Serial Card — Slot 2*, and modem *USRobotics Courier HST*), dial with `ATDT host:port`.
    - For older Apple II dialers that don't allow `:`, you can also use `*` or `-` (e.g. `bbs.example.com*23`, `192*168*1*10*6502`, or `010-000-002-015-2323`), or 1–3 digit `MidiLink.DIR` speed-dial numbers (`ATDT 1`).
 

@@ -169,7 +169,12 @@ C_SRC = \
 
 VOUT = obj_dir/Vemu.cpp
 
-all: $(EXE)
+all: chr.mem $(EXE)
+
+chr.mem: gen_chr.py
+	python3 gen_chr.py
+	cp chr_iigs.mem chr.mem
+	@[ -f ../chr.mem ] || cp chr_iigs.mem ../chr.mem
 
 $(VOUT): $(V_SRC)  Makefile
 	$V -cc $(V_OPT) -LDFLAGS "$(LDFLAGS) " -exe  --Mdir ./obj_dir $(V_DEFINE) $(V_INC) $(TOP) -CFLAGS "$(CFLAGS)" $(V_SRC) $(C_SRC)
@@ -202,7 +207,7 @@ cputest:
 	./obj_dir_cpu/Vcpu_tb
 
 # Standalone VGC + Mega II video & floating-bus hardware accuracy unit test.
-vgctest:
+vgctest: chr.mem
 	$V -cc --exe --top-module vgc_top --Mdir ./obj_dir_vgc -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/vgc_top.sv ../rtl/video_timing.v ../rtl/video_geom.sv ../rtl/dpram.sv ../rtl/rom.v ../rtl/vgc.v vgc_tb.cpp -o Vvgc_tb
 	(cd obj_dir_vgc; make -f Vvgc_top.mk)
 	./obj_dir_vgc/Vvgc_tb

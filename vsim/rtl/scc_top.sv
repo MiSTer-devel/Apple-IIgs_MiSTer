@@ -18,11 +18,15 @@ module scc_top (
     output wire        rts_b,
     output wire        dtr_a,
     output wire        dtr_b,
+    output wire        txd_a,
+    output wire        txd_b,
     output wire [23:0] baud_divid_a,
     output wire [23:0] baud_divid_b
 );
 
     wire scc_txd_a, scc_txd_b;
+    assign txd_a = scc_txd_a;
+    assign txd_b = scc_txd_b;
     wire scc_rxd_a = scc_ext_loop ? scc_txd_b : 1'b1;
     wire scc_rxd_b = scc_ext_loop ? scc_txd_a : 1'b1;
 
