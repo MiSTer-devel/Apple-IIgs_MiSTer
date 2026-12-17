@@ -20,7 +20,8 @@
 
 module woz_floppy_controller #(
     parameter IS_35_INCH = 0,
-    parameter BRAM_ADDR_WIDTH = 14  // 16KB per buffer (bitstream <=10KB; >16KB FLUX streams via 2x8KB ping-pong)
+    parameter BRAM_ADDR_WIDTH = 14, // 16KB per buffer (bitstream <=10KB; >16KB FLUX streams via 2x8KB ping-pong)
+    parameter [13:0] EASY_FMT_MIN_BYTES = 14'd4096 // Multi-sector format threshold (~5.5+ 3.5" sectors; single sector is ~730B)
 ) (
     input             clk,
     input             reset,
@@ -85,6 +86,7 @@ module woz_floppy_controller #(
     // 32 = the 4us standard for 5.25"; a handful of titles master at 28/29/34.
     // 0 when absent (WOZ1 has no such field) -- consumers treat 0 as "standard".
     output wire [7:0] optimal_bit_timing,
+    output wire       easy_woz_disk,
 
     // DEBUG: running sum of all sd_buff bytes received during track loads
     // (S_READ_TRACK). Reset at each load start. Compared between sim (golden)
@@ -253,12 +255,30 @@ module woz_floppy_controller #(
                                               ? {flux_rd_h1_s1, bit_addr[12:0]}
                                               : raw_addr_b[BRAM_ADDR_WIDTH-1:0];
 
+    // Independent Port-A GAP4 orphan-sector wipe for stock Main_MiSTer easy-WOZ 3.5" formats:
+    // Stock Main_MiSTer's a2_po_to_woz35() pads tracks ~750B longer than GS/OS's physical track
+    // format stream and scans linearly from bit 0 for D5 AA AD without checking D5 AA 96 headers.
+    // Wiping the untouched tail gap [last_addr+1 .. start_addr-1] to 0xFF via idle Port A (114.55 MHz,
+    // ~6.5 us per side, independent of HDSEL switches on Port B) eliminates orphaned pre-format sectors.
+    reg        s0_wr_open = 1'b0, s1_wr_open = 1'b0;
+    reg [13:0] s0_start_addr = 14'd0, s0_last_addr = 14'd0, s0_bytes_touched = 14'd0;
+    reg [13:0] s1_start_addr = 14'd0, s1_last_addr = 14'd0, s1_bytes_touched = 14'd0;
+    reg [11:0] s0_idle_cnt = 12'd0, s1_idle_cnt = 12'd0;
+    reg        wipe0_active = 1'b0, wipe1_active = 1'b0;
+    reg [13:0] wipe0_addr = 14'd0, wipe0_stop = 14'd0, wipe0_max = 14'd0, wipe0_guard = 14'd0;
+    reg [13:0] wipe1_addr = 14'd0, wipe1_stop = 14'd0, wipe1_max = 14'd0, wipe1_guard = 14'd0;
+    wire       wipe0_run = (IS_35_INCH != 0) && wipe0_active && (state == S_IDLE) && !track_load_we;
+    wire       wipe1_run = (IS_35_INCH != 0) && wipe1_active && (state == S_IDLE) && !track_load_we;
+    wire       ez_wipe_busy = (IS_35_INCH != 0) && (wipe0_active || wipe1_active ||
+                              (easy_woz_disk && ((s0_wr_open && (s0_bytes_touched >= EASY_FMT_MIN_BYTES)) ||
+                                                 (s1_wr_open && (s1_bytes_touched >= EASY_FMT_MIN_BYTES)))));
+
     // Dual port RAM for Track Data (Side 0) — used by both 3.5" and 5.25"
     bram #(.width_a(8), .widthad_a(BRAM_ADDR_WIDTH)) track_ram_side0 (
         .clock_a(clk),
-        .address_a(bram_addr_a),
-        .wren_a(track_load_we && (!IS_35_INCH || (track_load_side == 1'b0))),
-        .data_a(track_load_data),
+        .address_a(wipe0_run ? wipe0_addr : bram_addr_a),
+        .wren_a((track_load_we && (!IS_35_INCH || (track_load_side == 1'b0))) || wipe0_run),
+        .data_a(wipe0_run ? 8'hFF : track_load_data),
         .q_a(track_ram_dout0),
 
         .clock_b(clk),
@@ -273,9 +293,9 @@ module woz_floppy_controller #(
         if (IS_35_INCH) begin : gen_side1_ram
             bram #(.width_a(8), .widthad_a(BRAM_ADDR_WIDTH)) track_ram_side1 (
                 .clock_a(clk),
-                .address_a(bram_addr_a),
-                .wren_a(track_load_we && (track_load_side == 1'b1)),
-                .data_a(track_load_data),
+                .address_a(wipe1_run ? wipe1_addr : bram_addr_a),
+                .wren_a((track_load_we && (track_load_side == 1'b1)) || wipe1_run),
+                .data_a(wipe1_run ? 8'hFF : track_load_data),
                 .q_a(track_ram_dout1),
 
                 .clock_b(clk),
@@ -427,6 +447,7 @@ module woz_floppy_controller #(
                                     (has_free_trks && ({16'd0, next_free_block} + {16'd0, alloc_zone_blks} <= {16'd0, woz2_alloc_blk_lim})));
     assign disk_write_protected = woz_valid && ((info_wp != 8'd0) || latched_readonly || (selected_is_flux && !sel_flux_prom_ok));
     assign optimal_bit_timing   = woz_valid ? info_bit_timing : 8'd0;
+    assign easy_woz_disk        = (IS_35_INCH != 0) && woz_valid && !is_woz_v1 && is_easy_woz;
 
     // WOZ Parsing
     reg [10:0] meta_read_addr;
@@ -540,6 +561,7 @@ module woz_floppy_controller #(
     reg  [7:0] info_disk_type;
     reg  [7:0] info_wp;           // INFO byte 2: write-protected (1=WP, 0=writable)
     reg  [7:0] info_bit_timing;
+    reg        is_easy_woz;       // 1 = "MiSTer ... easy-WOZ" synthesized buffer from Main_MiSTer
 
     // WOZ v3 FLUX support
     reg [15:0] info_flux_block;      // Starting block for flux data in TRKS (INFO offset 46-47)
@@ -726,6 +748,9 @@ module woz_floppy_controller #(
 	            info_disk_type <= 8'd0;
 	            info_wp <= 8'd0;
 	            info_bit_timing <= 8'd0;
+	            is_easy_woz <= 1'b0;
+	            s0_wr_open <= 1'b0; s1_wr_open <= 1'b0;
+	            wipe0_active <= 1'b0; wipe1_active <= 1'b0;
 	            info_flux_block <= 16'd0;
 	            have_flux <= 1'b0;
 	            pending_is_flux <= 1'b0;
@@ -877,6 +902,7 @@ module woz_floppy_controller #(
 	                info_disk_type <= 8'd0;
 	                info_wp <= 8'd0;
 	                info_bit_timing <= 8'd0;
+	                is_easy_woz <= 1'b0;
 	                info_flux_block <= 16'd0;
 	                have_flux <= 1'b0;
 	                pending_is_flux <= 1'b0;
@@ -927,6 +953,8 @@ module woz_floppy_controller #(
 	                flux_size_side1 <= 32'd0;
 	                state <= S_INIT;
 	                scan_failed <= 1'b0;
+	                s0_wr_open <= 1'b0; s1_wr_open <= 1'b0;
+	                wipe0_active <= 1'b0; wipe1_active <= 1'b0;
 	            end
 	            prev_mounted <= img_mounted;
             
@@ -936,6 +964,105 @@ module woz_floppy_controller #(
                 dirty_flush_timer <= DIRTY_FLUSH_DELAY;
             else if (dirty_flush_timer != 24'd0)
                 dirty_flush_timer <= dirty_flush_timer - 24'd1;
+
+            if (IS_35_INCH) begin : blk_ez_wipe
+                reg [13:0] max_b0, next_b0, next_w0;
+                reg [13:0] max_b1, next_b1, next_w1;
+                max_b0  = (bit_count_side0 > 32'd0) ? 14'((bit_count_side0 - 32'd1) >> 3) : 14'd0;
+                next_b0 = (s0_last_addr >= max_b0)  ? 14'd0 : (s0_last_addr + 14'd1);
+                next_w0 = (wipe0_addr >= wipe0_max) ? 14'd0 : (wipe0_addr + 14'd1);
+                max_b1  = (bit_count_side1 > 32'd0) ? 14'((bit_count_side1 - 32'd1) >> 3) : 14'd0;
+                next_b1 = (s1_last_addr >= max_b1)  ? 14'd0 : (s1_last_addr + 14'd1);
+                next_w1 = (wipe1_addr >= wipe1_max) ? 14'd0 : (wipe1_addr + 14'd1);
+
+                if (track_load_we && (track_load_side == 1'b0)) begin
+                    s0_wr_open   <= 1'b0;
+                    wipe0_active <= 1'b0;
+                end else if (mapped_bit_we && (track_id[0] == 1'b0)) begin
+                    wipe0_active <= 1'b0;
+                    s0_idle_cnt  <= 12'd0;
+                    if (!s0_wr_open) begin
+                        s0_wr_open       <= 1'b1;
+                        s0_start_addr    <= bit_wr_addr[13:0];
+                        s0_last_addr     <= bit_wr_addr[13:0];
+                        s0_bytes_touched <= 14'd1;
+                    end else if (bit_wr_addr[13:0] != s0_last_addr) begin
+                        s0_last_addr <= bit_wr_addr[13:0];
+                        if (s0_bytes_touched != 14'h3FFF)
+                            s0_bytes_touched <= s0_bytes_touched + 14'd1;
+                    end
+                end else begin
+                    if (s0_wr_open) begin
+                        if ((s0_idle_cnt >= 12'd2048) || !active || flush_req ||
+                            (track_id[7:1] != current_track_id_side0[7:1])) begin
+                            s0_wr_open <= 1'b0;
+                            if (easy_woz_disk && !is_flux_side0 && (bit_count_side0 > 32'd64) &&
+                                (s0_bytes_touched >= EASY_FMT_MIN_BYTES) &&
+                                (s0_bytes_touched <= max_b0) && (next_b0 != s0_start_addr)) begin
+                                wipe0_active <= 1'b1;
+                                wipe0_addr   <= next_b0;
+                                wipe0_stop   <= s0_start_addr;
+                                wipe0_max    <= max_b0;
+                                wipe0_guard  <= max_b0;
+                            end
+                        end else begin
+                            s0_idle_cnt <= s0_idle_cnt + 12'd1;
+                        end
+                    end
+                    if (wipe0_run) begin
+                        if ((next_w0 == wipe0_stop) || (wipe0_guard == 14'd0))
+                            wipe0_active <= 1'b0;
+                        else begin
+                            wipe0_addr  <= next_w0;
+                            wipe0_guard <= wipe0_guard - 14'd1;
+                        end
+                    end
+                end
+
+                if (track_load_we && (track_load_side == 1'b1)) begin
+                    s1_wr_open   <= 1'b0;
+                    wipe1_active <= 1'b0;
+                end else if (mapped_bit_we && (track_id[0] == 1'b1)) begin
+                    wipe1_active <= 1'b0;
+                    s1_idle_cnt  <= 12'd0;
+                    if (!s1_wr_open) begin
+                        s1_wr_open       <= 1'b1;
+                        s1_start_addr    <= bit_wr_addr[13:0];
+                        s1_last_addr     <= bit_wr_addr[13:0];
+                        s1_bytes_touched <= 14'd1;
+                    end else if (bit_wr_addr[13:0] != s1_last_addr) begin
+                        s1_last_addr <= bit_wr_addr[13:0];
+                        if (s1_bytes_touched != 14'h3FFF)
+                            s1_bytes_touched <= s1_bytes_touched + 14'd1;
+                    end
+                end else begin
+                    if (s1_wr_open) begin
+                        if ((s1_idle_cnt >= 12'd2048) || !active || flush_req ||
+                            (track_id[7:1] != current_track_id_side1[7:1])) begin
+                            s1_wr_open <= 1'b0;
+                            if (easy_woz_disk && !is_flux_side1 && (bit_count_side1 > 32'd64) &&
+                                (s1_bytes_touched >= EASY_FMT_MIN_BYTES) &&
+                                (s1_bytes_touched <= max_b1) && (next_b1 != s1_start_addr)) begin
+                                wipe1_active <= 1'b1;
+                                wipe1_addr   <= next_b1;
+                                wipe1_stop   <= s1_start_addr;
+                                wipe1_max    <= max_b1;
+                                wipe1_guard  <= max_b1;
+                            end
+                        end else begin
+                            s1_idle_cnt <= s1_idle_cnt + 12'd1;
+                        end
+                    end
+                    if (wipe1_run) begin
+                        if ((next_w1 == wipe1_stop) || (wipe1_guard == 14'd0))
+                            wipe1_active <= 1'b0;
+                        else begin
+                            wipe1_addr  <= next_w1;
+                            wipe1_guard <= wipe1_guard - 14'd1;
+                        end
+                    end
+                end
+            end
 
             // Background 19-clock micro-sequencer committing newly formatted TMAP/TRKS into meta_ram
             if ((meta_upd_step != 5'd0) && (state != S_SCAN_WOZ) && !saving_meta_active && (state != S_CALC_CRC)) begin
@@ -1289,12 +1416,12 @@ module woz_floppy_controller #(
 	                end
                 
                 S_IDLE: begin
-                    busy <= (meta_upd_step != 5'd0);
+                    busy <= (meta_upd_step != 5'd0) || ez_wipe_busy;
                     prev_active <= active;
 
                     // Flush dirty tracks & metadata on motor-off (!active), OSD pre-swap flush_req,
                     // or 500ms write-idle timeout (once meta_upd_step has finished updating meta_ram).
-                    if ((meta_upd_step == 5'd0) && !mapped_bit_we && woz_valid &&
+                    if ((meta_upd_step == 5'd0) && !ez_wipe_busy && !mapped_bit_we && woz_valid &&
                         (!active || flush_req || (dirty_flush_timer == 24'd1) || (dirty_flush_timer == 24'd0)) &&
                         (dirty_side0 || dirty_side1)) begin
                         busy <= 1'b1;
@@ -1395,7 +1522,7 @@ module woz_floppy_controller #(
 
                         // Only start loading if track is not cached AND head has settled
                         // This prevents thrashing during fast seeks (boot)
-                        if ((state == S_IDLE) && (meta_upd_step == 5'd0) && track_id_in_map && !both_sides_cached && (settle_counter >= SETTLE_THRESHOLD)) begin
+                        if ((state == S_IDLE) && (meta_upd_step == 5'd0) && !ez_wipe_busy && track_id_in_map && !both_sides_cached && (settle_counter >= SETTLE_THRESHOLD)) begin
                             $display("WOZ_SETTLE: Settled after %0d cycles, starting load for physical track %0d",
                                      settle_counter, requested_physical);
                             // Physical track change - need to load both sides
@@ -2282,9 +2409,27 @@ module woz_floppy_controller #(
 	                                         info_version <= b;
 	                                         have_info <= 1'b1;
 	                                         is_woz_v1_r <= (b == 8'd1);
+	                                         is_easy_woz <= (b == 8'd2);
 	                                     end
 	                                     if (chunk_index == 32'd1) info_disk_type <= b;
 	                                     if (chunk_index == 32'd2)  info_wp <= b;
+	                                     case (chunk_index)
+	                                         32'd5:  if (b != "M") is_easy_woz <= 1'b0;
+	                                         32'd6:  if (b != "i") is_easy_woz <= 1'b0;
+	                                         32'd7:  if (b != "S") is_easy_woz <= 1'b0;
+	                                         32'd8:  if (b != "T") is_easy_woz <= 1'b0;
+	                                         32'd9:  if (b != "e") is_easy_woz <= 1'b0;
+	                                         32'd10: if (b != "r") is_easy_woz <= 1'b0;
+	                                         32'd17: if (b != "e") is_easy_woz <= 1'b0;
+	                                         32'd18: if (b != "a") is_easy_woz <= 1'b0;
+	                                         32'd19: if (b != "s") is_easy_woz <= 1'b0;
+	                                         32'd20: if (b != "y") is_easy_woz <= 1'b0;
+	                                         32'd21: if (b != "-") is_easy_woz <= 1'b0;
+	                                         32'd22: if (b != "W") is_easy_woz <= 1'b0;
+	                                         32'd23: if (b != "O") is_easy_woz <= 1'b0;
+	                                         32'd24: if (b != "Z") is_easy_woz <= 1'b0;
+	                                         default: ;
+	                                     endcase
 	                                     if (chunk_index == 32'd39) info_bit_timing <= b;
 	                                     if (chunk_index == 32'd44) info_largest_trk[7:0] <= b;
 	                                     if (chunk_index == 32'd45) info_largest_trk[15:8] <= b;

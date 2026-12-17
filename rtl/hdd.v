@@ -100,14 +100,52 @@ module hdd(
     reg [7:0]  reg_block_2;
     reg [7:0]  reg_block_3;
 
-    assign sector = {reg_block_3, reg_block_2, reg_block_h, reg_block_l};
+    wire [31:0] req_sector = {reg_block_3, reg_block_2, reg_block_h, reg_block_l};
 
-    // Per-unit mount state, write-protect flag, hot-swap disk_switched latch, and 32-bit block count
+    // Per-unit mount state, write-protect flag, hot-swap disk_switched latch,
+    // physical SD backing index, LBA partition offset, and 32-bit block count
     reg [3:0]  hdd_mounted      = 4'b0000;
     reg [3:0]  hdd_ever_mounted = 4'b0000;
     reg [3:0]  hdd_switched     = 4'b0000;
     reg [3:0]  hdd_protect      = 4'b0000;
+    reg [3:0]  hdd_is_child     = 4'b0000;
+    reg [1:0]  hdd_phys_sd[0:3];
+    reg [31:0] hdd_lba_base[0:3];
     reg [31:0] hdd_blocks[0:3];
+    reg [31:0] hdd_raw_blocks[0:3];
+    reg [3:0]  apm_scan_pend    = 4'b0000;
+
+    initial begin
+        hdd_phys_sd[0]    = 2'd0;  hdd_phys_sd[1]    = 2'd1;
+        hdd_phys_sd[2]    = 2'd2;  hdd_phys_sd[3]    = 2'd3;
+        hdd_lba_base[0]   = 32'd0; hdd_lba_base[1]   = 32'd0;
+        hdd_lba_base[2]   = 32'd0; hdd_lba_base[3]   = 32'd0;
+        hdd_blocks[0]     = 32'd0; hdd_blocks[1]     = 32'd0;
+        hdd_blocks[2]     = 32'd0; hdd_blocks[3]     = 32'd0;
+        hdd_raw_blocks[0] = 32'd0; hdd_raw_blocks[1] = 32'd0;
+        hdd_raw_blocks[2] = 32'd0; hdd_raw_blocks[3] = 32'd0;
+    end
+
+    // Mount-time APM / ISO-9660 scanner state
+    reg        apm_active     = 1'b0;
+    reg [1:0]  apm_unit       = 2'd0;
+    reg [31:0] apm_lba        = 32'd0;
+    reg [1:0]  apm_phase      = 2'd0;
+    reg [1:0]  apm_scale_sh   = 2'd0;
+    reg        apm_tried_512  = 1'b0;
+    reg        apm_saw_ack    = 1'b0;
+    reg [6:0]  apm_idx        = 7'd1;
+    reg [6:0]  apm_max_idx    = 7'd1;
+    reg [2:0]  apm_ncand      = 3'd0;
+    reg [2:0]  apm_nprodos    = 3'd0;
+    reg [31:0] apm_cand_start[0:3];
+    reg [31:0] apm_cand_cnt[0:3];
+    reg        apm_commit_stb = 1'b0;
+    reg        apm_iso_ro_stb = 1'b0;
+    reg        apm_done_stb   = 1'b0;
+
+    wire [1:0] active_lba_unit = (dma_state == ST_IDLE) ? prodos_unit : dma_unit;
+    assign sector = apm_active ? apm_lba : (hdd_lba_base[active_lba_unit] + req_sector);
 
     wire sp_clr_switched = (!RESET) && (
         (dma_state == ST_SP_RESP && phi0 && ((sp_idx + 5'd1) == sp_resp_len) && (sp_unit != 8'h00) && (sp_code == 8'h00)) ||
@@ -115,15 +153,61 @@ module hdd(
          (sp_cmd_base == 6'd1 || sp_cmd_base == 6'd2 || sp_cmd_base == 6'd3 || sp_cmd_base == 6'd5))
     );
 
-    integer mi;
+    integer mi, ci;
+    reg [2:0] apm_alloc_idx;
     always @(posedge CLK_14M) begin
         if (sp_clr_switched)
             hdd_switched[sp_u] <= 1'b0;
+
+        if (apm_done_stb)
+            apm_scan_pend[apm_unit] <= 1'b0;
+
+        if (apm_iso_ro_stb)
+            hdd_protect[apm_unit] <= 1'b1;
+
+        if (apm_commit_stb && (apm_ncand != 3'd0) && hdd_mounted[apm_unit]) begin
+            hdd_protect[apm_unit]  <= 1'b1;
+            hdd_lba_base[apm_unit] <= apm_cand_start[0];
+            hdd_blocks[apm_unit]   <= apm_cand_cnt[0];
+            apm_alloc_idx = 3'd1;
+            for (ci = 0; ci < 4; ci = ci + 1) begin
+                if ((ci[1:0] != apm_unit) && !hdd_mounted[ci] && (apm_alloc_idx < apm_ncand)) begin
+                    hdd_mounted[ci]      <= 1'b1;
+                    hdd_protect[ci]      <= 1'b1;
+                    hdd_is_child[ci]     <= 1'b1;
+                    hdd_phys_sd[ci]      <= apm_unit;
+                    hdd_lba_base[ci]     <= apm_cand_start[apm_alloc_idx[1:0]];
+                    hdd_blocks[ci]       <= apm_cand_cnt[apm_alloc_idx[1:0]];
+                    if (hdd_ever_mounted[ci])
+                        hdd_switched[ci] <= 1'b1;
+                    hdd_ever_mounted[ci] <= 1'b1;
+                    apm_alloc_idx = apm_alloc_idx + 3'd1;
+                end
+            end
+        end
+
         for (mi = 0; mi < 4; mi = mi + 1) begin
             if (img_mounted[mi]) begin
+                for (ci = 0; ci < 4; ci = ci + 1) begin
+                    if ((ci != mi) && hdd_is_child[ci] && (hdd_phys_sd[ci] == mi[1:0])) begin
+                        hdd_mounted[ci]  <= 1'b0;
+                        hdd_protect[ci]  <= 1'b0;
+                        hdd_is_child[ci] <= 1'b0;
+                        hdd_phys_sd[ci]  <= ci[1:0];
+                        hdd_lba_base[ci] <= 32'd0;
+                        hdd_blocks[ci]   <= 32'd0;
+                        if (hdd_ever_mounted[ci])
+                            hdd_switched[ci] <= 1'b1;
+                    end
+                end
                 hdd_mounted[mi]      <= (img_size[63:9] != 55'd0);
                 hdd_protect[mi]      <= img_readonly;
+                hdd_is_child[mi]     <= 1'b0;
+                hdd_phys_sd[mi]      <= mi[1:0];
+                hdd_lba_base[mi]     <= 32'd0;
                 hdd_blocks[mi]       <= (|img_size[63:41]) ? 32'hFFFF_FFFF : img_size[40:9];
+                hdd_raw_blocks[mi]   <= (|img_size[63:41]) ? 32'hFFFF_FFFF : img_size[40:9];
+                apm_scan_pend[mi]    <= (img_size[63:10] != 54'd0);
                 if (hdd_ever_mounted[mi])
                     hdd_switched[mi] <= 1'b1;
                 hdd_ever_mounted[mi] <= 1'b1;
@@ -143,7 +227,7 @@ module hdd(
                                 (|hdd_blocks[prodos_unit][31:16]) ? 16'hFFFF :
                                 hdd_blocks[prodos_unit][15:0];
 
-    wire prodos_blk_ok = (sector < hdd_blocks[prodos_unit]);
+    wire prodos_blk_ok = (req_sector < hdd_blocks[prodos_unit]);
 
     reg [7:0] prodos_exec_err;
     always @(*) begin
@@ -188,7 +272,9 @@ module hdd(
         ST_SP_PARM_PRE = 4'd10,
         ST_SP_PARM     = 4'd11,
         ST_SP_EXEC     = 4'd12,
-        ST_SP_RESP     = 4'd13;
+        ST_SP_RESP     = 4'd13,
+        ST_APM_ACK     = 4'd14,
+        ST_APM_EVAL    = 4'd15;
 
     reg [3:0]  dma_state;
     reg [1:0]  dma_unit;
@@ -333,9 +419,99 @@ module hdd(
     end
 
     wire a2_ram_we = (dma_state == ST_WR_A2);
+    wire [1:0] dma_phys_sd = hdd_phys_sd[dma_unit];
+
+    // In-flight APM / ISO-9660 sector byte snooper (zero extra BRAM)
+    reg [7:0]  snoop_b0, snoop_b1, snoop_b2, snoop_b3;
+    reg [31:0] snoop_map_cnt;
+    reg [31:0] snoop_pstart;
+    reg [31:0] snoop_pcnt;
+    reg        snoop_prodos_ok;
+    reg        snoop_hfs_ok;
+    reg        snoop_cd001_ok;
+
+    wire [7:0] ram_di_up = (ram_di >= "a" && ram_di <= "z") ? (ram_di - 8'h20) : ram_di;
+    wire [3:0] ptype_off = hps_ram_addr[3:0]; // valid for hps_ram_addr 48..60 (9'h030..9'h03C)
+    reg  [7:0] exp_prodos_ch;
+    reg  [7:0] exp_hfs_ch;
+    always @(*) begin
+        case (ptype_off)
+            4'd0:  begin exp_prodos_ch = "A"; exp_hfs_ch = "A"; end
+            4'd1:  begin exp_prodos_ch = "P"; exp_hfs_ch = "P"; end
+            4'd2:  begin exp_prodos_ch = "P"; exp_hfs_ch = "P"; end
+            4'd3:  begin exp_prodos_ch = "L"; exp_hfs_ch = "L"; end
+            4'd4:  begin exp_prodos_ch = "E"; exp_hfs_ch = "E"; end
+            4'd5:  begin exp_prodos_ch = "_"; exp_hfs_ch = "_"; end
+            4'd6:  begin exp_prodos_ch = "P"; exp_hfs_ch = "H"; end
+            4'd7:  begin exp_prodos_ch = "R"; exp_hfs_ch = "F"; end
+            4'd8:  begin exp_prodos_ch = "O"; exp_hfs_ch = "S"; end
+            4'd9:  begin exp_prodos_ch = "D"; exp_hfs_ch = 8'h00; end
+            4'd10: begin exp_prodos_ch = "O"; exp_hfs_ch = 8'h00; end
+            4'd11: begin exp_prodos_ch = "S"; exp_hfs_ch = 8'h00; end
+            default: begin exp_prodos_ch = 8'h00; exp_hfs_ch = 8'h00; end
+        endcase
+    end
+
+    wire [1:0] apm_pick_u = apm_scan_pend[0] ? 2'd0 :
+                            apm_scan_pend[1] ? 2'd1 :
+                            apm_scan_pend[2] ? 2'd2 : 2'd3;
+    wire [1:0] er_scale_sh = ({snoop_b0, snoop_b1} != 16'h4552) ? 2'd0 :
+                             ({snoop_b2, snoop_b3} == 16'h0800) ? 2'd2 :
+                             ({snoop_b2, snoop_b3} == 16'h0400) ? 2'd1 : 2'd0;
+    wire [33:0] apm_scaled_start = {2'b00, snoop_pstart} << apm_scale_sh;
+    wire [33:0] apm_scaled_cnt   = {2'b00, snoop_pcnt}   << apm_scale_sh;
+    wire        apm_part_fit     = (snoop_pcnt != 32'd0) &&
+                                   (apm_scaled_start[33:32] == 2'b00) &&
+                                   (apm_scaled_cnt[33:32] == 2'b00) &&
+                                   ((apm_scaled_start + apm_scaled_cnt) <= {2'b00, hdd_raw_blocks[apm_unit]});
+    wire        apm_entry_valid  = ({snoop_b0, snoop_b1} == 16'h504D) &&
+                                   (snoop_prodos_ok || snoop_hfs_ok) && apm_part_fit;
+    wire [31:0] apm_next_lba     = ({25'd0, apm_idx + 7'd1} << apm_scale_sh);
 
     // Unified synchronous control & DMA engine
     always @(posedge CLK_14M) begin
+        apm_commit_stb <= 1'b0;
+        apm_iso_ro_stb <= 1'b0;
+        apm_done_stb   <= 1'b0;
+
+        if (apm_active && ram_we) begin
+            case (hps_ram_addr)
+                9'd0: begin
+                    snoop_b0        <= ram_di;
+                    snoop_prodos_ok <= 1'b1;
+                    snoop_hfs_ok    <= 1'b1;
+                    snoop_cd001_ok  <= (ram_di == 8'h01);
+                end
+                9'd1:  begin snoop_b1 <= ram_di; if (ram_di != "C") snoop_cd001_ok <= 1'b0; end
+                9'd2:  begin snoop_b2 <= ram_di; if (ram_di != "D") snoop_cd001_ok <= 1'b0; end
+                9'd3:  begin snoop_b3 <= ram_di; if (ram_di != "0") snoop_cd001_ok <= 1'b0; end
+                9'd4:  begin snoop_map_cnt[31:24] <= ram_di; if (ram_di != "0") snoop_cd001_ok <= 1'b0; end
+                9'd5:  begin snoop_map_cnt[23:16] <= ram_di; if (ram_di != "1") snoop_cd001_ok <= 1'b0; end
+                9'd6:  snoop_map_cnt[15:8]  <= ram_di;
+                9'd7:  snoop_map_cnt[7:0]   <= ram_di;
+                9'd8:  snoop_pstart[31:24]  <= ram_di;
+                9'd9:  snoop_pstart[23:16]  <= ram_di;
+                9'd10: snoop_pstart[15:8]   <= ram_di;
+                9'd11: snoop_pstart[7:0]    <= ram_di;
+                9'd12: snoop_pcnt[31:24]    <= ram_di;
+                9'd13: snoop_pcnt[23:16]    <= ram_di;
+                9'd14: snoop_pcnt[15:8]     <= ram_di;
+                9'd15: snoop_pcnt[7:0]      <= ram_di;
+                default: begin
+                    if (hps_ram_addr >= 9'd48 && hps_ram_addr <= 9'd59) begin
+                        if (ram_di_up != exp_prodos_ch) snoop_prodos_ok <= 1'b0;
+                    end else if (hps_ram_addr == 9'd60) begin
+                        if (ram_di != 8'h00 && ram_di != 8'h20) snoop_prodos_ok <= 1'b0;
+                    end
+                    if (hps_ram_addr >= 9'd48 && hps_ram_addr <= 9'd56) begin
+                        if (ram_di_up != exp_hfs_ch) snoop_hfs_ok <= 1'b0;
+                    end else if (hps_ram_addr == 9'd57) begin
+                        if (ram_di != 8'h00 && ram_di != 8'h20) snoop_hfs_ok <= 1'b0;
+                    end
+                end
+            endcase
+        end
+
         if (RESET) begin
             dma_state      <= ST_IDLE;
             dma_unit       <= 2'd0;
@@ -344,6 +520,8 @@ module hdd(
             sd_wr          <= 4'b0000;
             DMA            <= 1'b0;
             DMA_WE         <= 1'b0;
+            apm_active     <= 1'b0;
+            apm_saw_ack    <= 1'b0;
             sp_mode_active <= 1'b0;
             sp_dma_bank    <= 8'h00;
             sp_dma_addr    <= 16'h0000;
@@ -372,7 +550,35 @@ module hdd(
         end else begin
             case (dma_state)
                 ST_IDLE: begin
-                    if (phi0 && DEVICE_SELECT) begin
+                    if (apm_done_stb) begin
+                        DMA <= 1'b0;
+                    end else if ((apm_scan_pend != 4'b0000) && (sd_ack == 4'b0000)) begin
+                        if (!hdd_mounted[apm_pick_u]) begin
+                            apm_unit     <= apm_pick_u;
+                            apm_done_stb <= 1'b1;
+                        end else begin
+                            apm_unit        <= apm_pick_u;
+                            apm_active      <= 1'b1;
+                            apm_phase       <= 2'd0;
+                            apm_lba         <= 32'd0;
+                            apm_scale_sh    <= 2'd0;
+                            apm_tried_512   <= 1'b0;
+                            apm_saw_ack     <= 1'b0;
+                            apm_idx         <= 7'd1;
+                            apm_max_idx     <= 7'd1;
+                            apm_ncand       <= 3'd0;
+                            apm_nprodos     <= 3'd0;
+                            snoop_b0        <= 8'h00;
+                            snoop_b1        <= 8'h00;
+                            snoop_prodos_ok <= 1'b0;
+                            snoop_hfs_ok    <= 1'b0;
+                            snoop_cd001_ok  <= 1'b0;
+                            DMA             <= (IO_SELECT || DEVICE_SELECT);
+                            DMA_WE          <= 1'b0;
+                            sd_rd[apm_pick_u] <= 1'b1;
+                            dma_state       <= ST_APM_ACK;
+                        end
+                    end else if (phi0 && DEVICE_SELECT) begin
                         if (RD) begin
                             if (A[3:0] == 4'h0) begin
                                 if (prodos_exec_err == ERR_OK) begin
@@ -382,7 +588,7 @@ module hdd(
                                         a2_ram_addr    <= 9'd0;
                                         DMA            <= 1'b1;
                                         DMA_WE         <= 1'b0;
-                                        sd_rd[prodos_unit] <= 1'b1;
+                                        sd_rd[hdd_phys_sd[prodos_unit]] <= 1'b1;
                                         reg_status     <= 8'h80;
                                         dma_state      <= ST_RD_ACK;
                                     end else if (reg_command == PRODOS_COMMAND_WRITE) begin
@@ -438,14 +644,14 @@ module hdd(
 
                 // --- Sector Read: HPS -> sector_ram -> Apple IIgs RAM ---
                 ST_RD_ACK: begin
-                    if (sd_ack[dma_unit]) begin
-                        sd_rd[dma_unit] <= 1'b0;
-                        a2_ram_addr     <= 9'd0;
-                        dma_state       <= ST_RD_HPS;
+                    if (sd_ack[dma_phys_sd]) begin
+                        sd_rd[dma_phys_sd] <= 1'b0;
+                        a2_ram_addr        <= 9'd0;
+                        dma_state          <= ST_RD_HPS;
                     end
                 end
                 ST_RD_HPS: begin
-                    if (!sd_ack[dma_unit] && phi0) begin
+                    if (!sd_ack[dma_phys_sd] && phi0) begin
                         a2_ram_addr <= 9'd0;
                         DMA_WE      <= 1'b1;
                         dma_state   <= ST_RD_A2;
@@ -475,19 +681,19 @@ module hdd(
                     if (phi0) begin
                         a2_ram_addr <= a2_ram_addr + 9'd1;
                         if (a2_ram_addr == 9'd511) begin
-                            sd_wr[dma_unit] <= 1'b1;
-                            dma_state       <= ST_WR_ACK;
+                            sd_wr[dma_phys_sd] <= 1'b1;
+                            dma_state          <= ST_WR_ACK;
                         end
                     end
                 end
                 ST_WR_ACK: begin
-                    if (sd_ack[dma_unit]) begin
-                        sd_wr[dma_unit] <= 1'b0;
-                        dma_state       <= ST_WR_HPS;
+                    if (sd_ack[dma_phys_sd]) begin
+                        sd_wr[dma_phys_sd] <= 1'b0;
+                        dma_state          <= ST_WR_HPS;
                     end
                 end
                 ST_WR_HPS: begin
-                    if (!sd_ack[dma_unit] && phi0) begin
+                    if (!sd_ack[dma_phys_sd] && phi0) begin
                         DMA            <= 1'b0;
                         sp_mode_active <= 1'b0;
                         reg_status     <= 8'h00;
@@ -664,7 +870,7 @@ module hdd(
                                 if (!sp_u_mounted) begin
                                     sp_err <= ERR_OFFLINE; reg_status <= 8'h01;
                                     DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
-                                end else if (sector >= hdd_blocks[sp_u]) begin
+                                end else if (req_sector >= hdd_blocks[sp_u]) begin
                                     sp_err <= ERR_BADBLOCK; reg_status <= 8'h01;
                                     DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
                                 end else begin
@@ -673,7 +879,7 @@ module hdd(
                                     sp_dma_addr    <= sp_buf_ptr;
                                     a2_ram_addr    <= 9'd0;
                                     sp_cnt         <= 16'h0200;
-                                    sd_rd[sp_u]    <= 1'b1;
+                                    sd_rd[hdd_phys_sd[sp_u]] <= 1'b1;
                                     dma_state      <= ST_RD_ACK;
                                 end
                             end
@@ -684,7 +890,7 @@ module hdd(
                                 end else if (sp_u_protect) begin
                                     sp_err <= PRODOS_STATUS_PROTECT; reg_status <= 8'h01;
                                     DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
-                                end else if (sector >= hdd_blocks[sp_u]) begin
+                                end else if (req_sector >= hdd_blocks[sp_u]) begin
                                     sp_err <= ERR_BADBLOCK; reg_status <= 8'h01;
                                     DMA <= 1'b0; sp_mode_active <= 1'b0; dma_state <= ST_IDLE;
                                 end else begin
@@ -741,6 +947,116 @@ module hdd(
                                 {sp_dma_bank, sp_dma_addr} <= {sp_dma_bank, sp_dma_addr} + 24'd1;
                             else
                                 sp_dma_addr <= sp_dma_addr + 16'd1;
+                        end
+                    end
+                end
+
+                // --- Mount-Time Apple Partition Map (APM) & ISO-9660 Probe ---
+                ST_APM_ACK: begin
+                    if (IO_SELECT || DEVICE_SELECT)
+                        DMA <= 1'b1;
+                    if (sd_ack[apm_unit]) begin
+                        sd_rd[apm_unit] <= 1'b0;
+                        apm_saw_ack     <= 1'b1;
+                    end else if (apm_saw_ack) begin
+                        apm_saw_ack <= 1'b0;
+                        dma_state   <= ST_APM_EVAL;
+                    end
+                end
+
+                ST_APM_EVAL: begin
+                    if (IO_SELECT || DEVICE_SELECT)
+                        DMA <= 1'b1;
+                    if (img_mounted[apm_unit]) begin
+                        // Aborted by an immediate remount/unmount on the same slot
+                        apm_active <= 1'b0;
+                        DMA        <= 1'b0;
+                        dma_state  <= ST_IDLE;
+                    end else if (apm_phase == 2'd0) begin
+                        // LBA 0 ("ER" optional Driver Descriptor Map)
+                        apm_scale_sh <= er_scale_sh;
+                        if ((32'd1 << er_scale_sh) < hdd_raw_blocks[apm_unit]) begin
+                            apm_lba         <= (32'd1 << er_scale_sh);
+                            apm_phase       <= 2'd2;
+                            sd_rd[apm_unit] <= 1'b1;
+                            dma_state       <= ST_APM_ACK;
+                        end else begin
+                            apm_done_stb <= 1'b1;
+                            apm_active   <= 1'b0;
+                            dma_state    <= ST_IDLE;
+                        end
+                    end else if (apm_phase == 2'd1) begin
+                        // LBA 64 ISO-9660 Primary Volume Descriptor ("\x01CD001")
+                        if (snoop_cd001_ok)
+                            apm_iso_ro_stb <= 1'b1;
+                        apm_done_stb <= 1'b1;
+                        apm_active   <= 1'b0;
+                        dma_state    <= ST_IDLE;
+                    end else if (apm_phase == 2'd2 &&
+                                 !(({snoop_b0, snoop_b1} == 16'h504D) &&
+                                   (snoop_map_cnt != 32'd0) && (snoop_map_cnt <= 32'd4096))) begin
+                        // Entry 1 did not match "PM": retry at 512B LBA 1 if ER block size > 512,
+                        // otherwise check ISO-9660 PVD at LBA 64.
+                        if ((apm_scale_sh != 2'd0) && !apm_tried_512) begin
+                            apm_scale_sh    <= 2'd0;
+                            apm_tried_512   <= 1'b1;
+                            apm_lba         <= 32'd1;
+                            sd_rd[apm_unit] <= 1'b1;
+                            dma_state       <= ST_APM_ACK;
+                        end else if (hdd_raw_blocks[apm_unit] > 32'd64) begin
+                            apm_phase       <= 2'd1;
+                            apm_lba         <= 32'd64;
+                            sd_rd[apm_unit] <= 1'b1;
+                            dma_state       <= ST_APM_ACK;
+                        end else begin
+                            apm_done_stb <= 1'b1;
+                            apm_active   <= 1'b0;
+                            dma_state    <= ST_IDLE;
+                        end
+                    end else begin
+                        // Valid APM entry 1 (apm_phase == 2'd2) or entry 2..N (apm_phase == 2'd3)
+                        if (apm_phase == 2'd2)
+                            apm_max_idx <= (snoop_map_cnt > 32'd64) ? 7'd64 : snoop_map_cnt[6:0];
+
+                        if (apm_entry_valid) begin
+                            if (snoop_prodos_ok && (apm_nprodos < 3'd4)) begin
+                                if (apm_nprodos <= 3'd2) begin
+                                    apm_cand_start[3] <= apm_cand_start[2];
+                                    apm_cand_cnt[3]   <= apm_cand_cnt[2];
+                                end
+                                if (apm_nprodos <= 3'd1) begin
+                                    apm_cand_start[2] <= apm_cand_start[1];
+                                    apm_cand_cnt[2]   <= apm_cand_cnt[1];
+                                end
+                                if (apm_nprodos == 3'd0) begin
+                                    apm_cand_start[1] <= apm_cand_start[0];
+                                    apm_cand_cnt[1]   <= apm_cand_cnt[0];
+                                end
+                                apm_cand_start[apm_nprodos[1:0]] <= apm_scaled_start[31:0];
+                                apm_cand_cnt[apm_nprodos[1:0]]   <= apm_scaled_cnt[31:0];
+                                apm_nprodos <= apm_nprodos + 3'd1;
+                                if (apm_ncand < 3'd4)
+                                    apm_ncand <= apm_ncand + 3'd1;
+                            end else if (snoop_hfs_ok && (apm_ncand < 3'd4)) begin
+                                apm_cand_start[apm_ncand[1:0]] <= apm_scaled_start[31:0];
+                                apm_cand_cnt[apm_ncand[1:0]]   <= apm_scaled_cnt[31:0];
+                                apm_ncand <= apm_ncand + 3'd1;
+                            end
+                        end
+
+                        if (({snoop_b0, snoop_b1} != 16'h504D) ||
+                            (apm_idx >= ((apm_phase == 2'd2) ? ((snoop_map_cnt > 32'd64) ? 7'd64 : snoop_map_cnt[6:0]) : apm_max_idx)) ||
+                            (apm_next_lba >= hdd_raw_blocks[apm_unit])) begin
+                            apm_commit_stb <= 1'b1;
+                            apm_done_stb   <= 1'b1;
+                            apm_active     <= 1'b0;
+                            dma_state      <= ST_IDLE;
+                        end else begin
+                            apm_idx         <= apm_idx + 7'd1;
+                            apm_phase       <= 2'd3;
+                            apm_lba         <= apm_next_lba;
+                            sd_rd[apm_unit] <= 1'b1;
+                            dma_state       <= ST_APM_ACK;
                         end
                     end
                 end

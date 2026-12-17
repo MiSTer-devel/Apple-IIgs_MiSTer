@@ -96,6 +96,7 @@ module iwm_flux (
     // Drive type selection
     input  wire        IS_35_INCH,      // 1 = 3.5" drive, 0 = 5.25" drive
     input  wire [7:0]  OPTIMAL_BIT_TIMING, // WOZ INFO byte 39 for the 5.25" disk (0 = standard)
+    input  wire        EASY_WOZ_35,     // 1 = Main_MiSTer synthesized 3.5" easy-WOZ (populate D5 AA AD spare byte)
 
     // Per-drive status sensing (computed by flux_drive, muxed by iwm_woz)
     input  wire        SENSE_BIT,       // Status sense from selected drive
@@ -500,6 +501,47 @@ module iwm_flux (
     reg [7:0]  prolog_last1;  // Most recent completed byte (for prolog detection)
     reg [7:0]  prolog_last2;  // Second most recent completed byte
 
+    // Stock Main_MiSTer easy-WOZ 3.5" writeback compatibility shim:
+    // Stock Main_MiSTer's a2_woz35_decode_track reads the logical sector index from the
+    // spare GCR byte immediately following D5 AA AD, whereas GS/OS formatters write 0xFF.
+    // Gated strictly on EASY_WOZ_35 (native .woz files are 100% untouched), capture the
+    // 6-and-2 GCR sector byte at +2 after D5 AA 96 (from either read headers or format
+    // headers) and substitute it on the single spare byte immediately after D5 AA AD.
+    reg [1:0]  ez_rd_hdr_step;
+    reg [2:0]  ez_wr_step;
+    reg [7:0]  ez_sec_gcr;
+    reg        ez_sec_valid;
+    wire [7:0] eff_write_data = (EASY_WOZ_35 && IS_35_INCH && is_async &&
+                                 (ez_wr_step == 3'd5) && ez_sec_valid &&
+                                 (current_write_data == 8'hFF))
+                                ? ez_sec_gcr : current_write_data;
+
+    task automatic advance_ez_wr_byte(input [7:0] wb);
+        begin
+            if (!IS_35_INCH || !is_async) begin
+                ez_wr_step <= 3'd0;
+            end else begin
+                case (ez_wr_step)
+                    3'd1: ez_wr_step <= (wb == 8'hAA) ? 3'd2 : ((wb == 8'hD5) ? 3'd1 : 3'd0);
+                    3'd2: ez_wr_step <= (wb == 8'h96) ? 3'd3 :
+                                        (wb == 8'hAD) ? 3'd5 :
+                                        (wb == 8'hD5) ? 3'd1 : 3'd0;
+                    3'd3: ez_wr_step <= 3'd4; // address track byte
+                    3'd4: begin               // address sector GCR byte
+                        ez_sec_gcr   <= wb;
+                        ez_sec_valid <= wb[7];
+                        ez_wr_step   <= 3'd0;
+                    end
+                    3'd5: begin               // D5 AA AD spare byte consumed
+                        ez_wr_step   <= 3'd0;
+                        ez_sec_valid <= 1'b0;
+                    end
+                    default: ez_wr_step <= (wb == 8'hD5) ? 3'd1 : 3'd0;
+                endcase
+            end
+        end
+    endtask
+
 `ifdef DEBUG_VERBOSE
     reg [31:0] debug_cycle;
     reg [31:0] sp_write_log_cnt;  // SmartPort write debug log counter
@@ -653,6 +695,10 @@ module iwm_flux (
             prev_byte_completing_dbg <= 1'b0;
             prolog_last1 <= 8'h00;
             prolog_last2 <= 8'h00;
+            ez_rd_hdr_step <= 2'd0;
+            ez_wr_step     <= 3'd0;
+            ez_sec_gcr     <= 8'h96;
+            ez_sec_valid   <= 1'b0;
 `ifdef DEBUG_VERBOSE
             debug_cycle    <= 32'd0;
             byte_counter   <= 32'd0;
@@ -1043,7 +1089,8 @@ module iwm_flux (
                             FLUX_WRITE_STROBE <= 1'b0;
                         end else if (m_rw_mode && write_byte_available) begin
                             // Write mode: CPU has written new data - load m_wsh and start shifting
-                            m_wsh <= current_write_data;
+                            m_wsh <= eff_write_data;
+                            advance_ez_wr_byte(current_write_data);
                             write_data_gen <= current_write_gen;
                             m_whd <= m_whd | 8'hC0;  // Byte consumed + no underrun (bits 7,6)
                             write_underrun_cnt <= WRITE_UNDERRUN_DELAY_7M;
@@ -1188,6 +1235,17 @@ module iwm_flux (
                                         // D5 AA AD can cause the next byte after AD to be sampled
                                         // twice or one bit late, which shows up in the logs as
                                         // AD/9x garbage immediately after a valid data prologue.
+                                    end
+                                    if (IS_35_INCH) begin
+                                        if (prolog_last2 == 8'hD5 && prolog_last1 == 8'hAA && shifted_rsh == 8'h96)
+                                            ez_rd_hdr_step <= 2'd1;
+                                        else if (ez_rd_hdr_step == 2'd1)
+                                            ez_rd_hdr_step <= 2'd2;
+                                        else if (ez_rd_hdr_step == 2'd2) begin
+                                            ez_sec_gcr     <= shifted_rsh;
+                                            ez_sec_valid   <= 1'b1;
+                                            ez_rd_hdr_step <= 2'd0;
+                                        end
                                     end
                                     prolog_last2 <= prolog_last1;
                                     prolog_last1 <= shifted_rsh;
@@ -1480,6 +1538,17 @@ module iwm_flux (
                                         // twice or one bit late, which shows up in the logs as
                                         // AD/9x garbage immediately after a valid data prologue.
                                     end
+                                    if (IS_35_INCH) begin
+                                        if (prolog_last2 == 8'hD5 && prolog_last1 == 8'hAA && shifted_rsh == 8'h96)
+                                            ez_rd_hdr_step <= 2'd1;
+                                        else if (ez_rd_hdr_step == 2'd1)
+                                            ez_rd_hdr_step <= 2'd2;
+                                        else if (ez_rd_hdr_step == 2'd2) begin
+                                            ez_sec_gcr     <= shifted_rsh;
+                                            ez_sec_valid   <= 1'b1;
+                                            ez_rd_hdr_step <= 2'd0;
+                                        end
+                                    end
                                     prolog_last2 <= prolog_last1;
                                     prolog_last1 <= shifted_rsh;
 `ifdef DEBUG_VERBOSE
@@ -1712,6 +1781,7 @@ module iwm_flux (
                         // Force return to S_IDLE so read state machine can start.
                         if (!m_rw_mode) begin
                             rw_state <= S_IDLE;
+                            ez_wr_step <= 3'd0;
                             FLUX_WRITE_STROBE <= 1'b0;
                             FLUX_WRITE <= 1'b0;
                         end else if (window_counter == 6'd1) begin
@@ -1731,6 +1801,7 @@ module iwm_flux (
                     SW_WINDOW_END: begin
                         if (!m_rw_mode) begin
                             rw_state <= S_IDLE;
+                            ez_wr_step <= 3'd0;
                             FLUX_WRITE_STROBE <= 1'b0;
                             FLUX_WRITE <= 1'b0;
                         end else if (window_counter == 6'd1) begin
@@ -1778,8 +1849,10 @@ module iwm_flux (
                                 write_underrun_cnt <= WRITE_UNDERRUN_DELAY_7M;
                                 // In sync mode, m_wsh was loaded directly by CPU write.
                                 // In async mode, reload from data buffer at byte boundary.
-                                if (is_async)
-                                    m_wsh <= current_write_data;
+                                if (is_async) begin
+                                    m_wsh <= eff_write_data;
+                                    advance_ez_wr_byte(current_write_data);
+                                end
                                 rw_state <= SW_WINDOW_MIDDLE;
                                 load_half_window();
                                 FLUX_WRITE_STROBE <= 1'b0;
@@ -1799,11 +1872,13 @@ module iwm_flux (
                     SW_UNDERRUN: begin
                         if (!m_rw_mode) begin
                             rw_state <= S_IDLE;
+                            ez_wr_step <= 3'd0;
                             FLUX_WRITE_STROBE <= 1'b0;
                             FLUX_WRITE <= 1'b0;
                         end else if (write_byte_available && restart_after_underrun) begin
                             // CPU wrote new data while in underrun - restart shifting
-                            m_wsh <= current_write_data;
+                            m_wsh <= eff_write_data;
+                            advance_ez_wr_byte(current_write_data);
                             write_data_gen <= current_write_gen;
                             write_bit_count <= 3'd0;
                             rw_state <= SW_WINDOW_MIDDLE;

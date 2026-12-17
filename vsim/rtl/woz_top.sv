@@ -129,6 +129,7 @@ module woz_top (
         .disk_type_mismatch(),
         .disk_write_protected(woz_wp),
         .optimal_bit_timing(),
+        .easy_woz_disk(),
         .dbg_load_sum(),
         .dbg_load_bytes(),
         .dbg_load_blocks()

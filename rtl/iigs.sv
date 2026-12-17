@@ -209,6 +209,7 @@ module iigs
    input  [31:0]      WOZ_TRACK3_FLUX_SIZE, // Size in bytes of flux data (when IS_FLUX)
    input  [31:0]      WOZ_TRACK3_FLUX_TOTAL_TICKS, // Sum of FLUX bytes for timing normalization
    input              WOZ_TRACK3_WP,        // Write-protected flag from WOZ INFO chunk
+   input              WOZ_TRACK3_EASY,      // Main_MiSTer synthesized 3.5" easy-WOZ
    output [7:0]       WOZ_TRACK3_BIT_DATA_IN, // Write byte to BRAM
    output             WOZ_TRACK3_BIT_WE,      // Write enable
    output [15:0]      WOZ_TRACK3_BIT_WR_ADDR, // Write address (latched)
@@ -226,6 +227,7 @@ module iigs
    input  [31:0]      WOZ_TRACK4_FLUX_SIZE,
    input  [31:0]      WOZ_TRACK4_FLUX_TOTAL_TICKS,
    input              WOZ_TRACK4_WP,
+   input              WOZ_TRACK4_EASY,
    output [7:0]       WOZ_TRACK4_BIT_DATA_IN,
    output             WOZ_TRACK4_BIT_WE,
    output [15:0]      WOZ_TRACK4_BIT_WR_ADDR,
@@ -2479,6 +2481,7 @@ wire ready_out;
       .WOZ_TRACK3_FLUX_SIZE(WOZ_TRACK3_FLUX_SIZE),
       .WOZ_TRACK3_FLUX_TOTAL_TICKS(WOZ_TRACK3_FLUX_TOTAL_TICKS),
       .WOZ_TRACK3_WP(WOZ_TRACK3_WP),
+      .WOZ_TRACK3_EASY(WOZ_TRACK3_EASY),
       .WOZ_TRACK3_BIT_DATA_IN(WOZ_TRACK3_BIT_DATA_IN),
       .WOZ_TRACK3_BIT_WE(WOZ_TRACK3_BIT_WE),
       .WOZ_TRACK3_BIT_WR_ADDR(WOZ_TRACK3_BIT_WR_ADDR),
@@ -2495,6 +2498,7 @@ wire ready_out;
       .WOZ_TRACK4_FLUX_SIZE(WOZ_TRACK4_FLUX_SIZE),
       .WOZ_TRACK4_FLUX_TOTAL_TICKS(WOZ_TRACK4_FLUX_TOTAL_TICKS),
       .WOZ_TRACK4_WP(WOZ_TRACK4_WP),
+      .WOZ_TRACK4_EASY(WOZ_TRACK4_EASY),
       .WOZ_TRACK4_BIT_DATA_IN(WOZ_TRACK4_BIT_DATA_IN),
       .WOZ_TRACK4_BIT_WE(WOZ_TRACK4_BIT_WE),
       .WOZ_TRACK4_BIT_WR_ADDR(WOZ_TRACK4_BIT_WR_ADDR),

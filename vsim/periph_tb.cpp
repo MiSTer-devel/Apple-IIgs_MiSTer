@@ -1603,7 +1603,142 @@ static void test_iwm_flux_and_woz_format() {
     pulse_phase(cur_ph, false);
     iwm_bus_rd(0x08); // Motor OFF
 
-    std::printf("  PASS: IWM odd/even decode, latch_hold_cnt, 5.25\" PLL, Track 35-39 seek & WOZ1/WOZ2 format + CRC32\n");
+    // ------------------------------------------------------------------------
+    // (g) Stock Main_MiSTer easy-WOZ 3.5" D5 AA AD Spare-Byte GCR Sector Shim
+    //     vs Native .woz Bit-Exact 0xFF Preservation
+    // ------------------------------------------------------------------------
+    struct SpareWipeRes { uint8_t s5; uint8_t s6; size_t aa_left; };
+    auto run_35_spare_byte_test = [&](bool easy_creator) -> SpareWipeRes {
+        dut->woz35_img_mounted = 0;
+        dut->reset = 1;
+        for (int i = 0; i < 8; i++) tick();
+        dut->reset = 0;
+        for (int i = 0; i < 8; i++) tick();
+
+        build_blank_woz2_image(sd_disk35, /*is_35=*/true, /*data_blocks=*/24, /*with_meta_tail=*/false);
+        std::memset(&sd_disk35[20 + 5], ' ', 32);
+        const char* cr = easy_creator ? "MiSTer IIgs easy-WOZ 3.5" : "Applesauce v1.88        ";
+        std::memcpy(&sd_disk35[20 + 5], cr, 24);
+        // Map Track 0 Side 0 (TMAP[0] = 0) to 20-block 78,684-bit track (matching stock a2_po_to_woz35)
+        sd_disk35[88 + 0] = 0;
+        sd_disk35[256 + 0] = 3; sd_disk35[256 + 1] = 0;    // start_block = 3
+        sd_disk35[256 + 2] = 20; sd_disk35[256 + 3] = 0;   // block_count = 20
+        uint32_t bc = 78684u;
+        sd_disk35[256 + 4] = bc & 0xFFu; sd_disk35[256 + 5] = (bc >> 8) & 0xFFu;
+        sd_disk35[256 + 6] = (bc >> 16) & 0xFFu; sd_disk35[256 + 7] = (bc >> 24) & 0xFFu;
+        std::memset(&sd_disk35[3 * 512], 0x00, 20 * 512);
+        uint32_t c32 = calc_ieee_crc32(&sd_disk35[12], sd_disk35.size() - 12);
+        sd_disk35[8] = c32 & 0xFFu; sd_disk35[9] = (c32 >> 8) & 0xFFu;
+        sd_disk35[10] = (c32 >> 16) & 0xFFu; sd_disk35[11] = (c32 >> 24) & 0xFFu;
+
+        dut->woz35_img_size = sd_disk35.size();
+        dut->woz35_img_readonly = 0;
+        dut->woz35_img_mounted = 1;
+        int g = 0;
+        while (!dut->woz35_ready && g < 300000) { step_with_sd(); g++; }
+        CHECK(dut->woz35_ready == 1, "3.5\" spare-byte test disk failed to mount");
+
+        // Select 3.5" Drive 1 Side 0 (HDSEL=0 -> $C031=0x40) and start Sony motor
+        dut->iwm_disk35 = 0x40;
+        iwm_bus_rd(0x0A);
+        iwm_bus_rd(0x08);
+        iwm_bus_rd(0x0D);
+        iwm_bus_wr(0x0F, 0x0F);
+        iwm_bus_rd(0x00); iwm_bus_rd(0x03); iwm_bus_rd(0x04);
+        iwm_bus_rd(0x07); iwm_bus_rd(0x06);
+        iwm_bus_rd(0x09);
+        g = 0;
+        while (g < 3000000) {
+            step_with_sd();
+            g++;
+            if ((g & 0x3FFF) == 0) {
+                dut->iwm_disk35 = 0xC0;
+                iwm_bus_rd(0x03); iwm_bus_rd(0x00); iwm_bus_rd(0x05);
+                iwm_bus_rd(0x0D);
+                if ((iwm_bus_rd(0x0E) & 0x80) == 0) break;
+            }
+        }
+        CHECK(g < 3000000, "Sony 3.5\" drive failed to reach /READY in spare-byte test");
+
+        // Multi-sector GS/OS format pass (>= 2 D5 AA 96 headers in one Q7=1 pass):
+        //   Sector 5 (gcr6(5) = 0x9E) + D5 AA AD 0xFF + 96 97 DE AA
+        //   Sector 6 (gcr6(6) = 0x9F) + D5 AA AD 0xFF + 9A 9B DE AA
+        const uint8_t stream[] = {
+            0xFF, 0x3F, 0xCF, 0xF3, 0xFC, 0xFF,
+            0xD5, 0xAA, 0x96, 0x96, 0x9E, 0x96, 0xB6, 0xA8, 0xDE, 0xAA,
+            0xFF, 0x3F, 0xCF, 0xF3, 0xFC, 0xFF,
+            0xD5, 0xAA, 0xAD, 0xFF, 0x96, 0x97, 0xDE, 0xAA,
+            0xFF, 0x3F, 0xCF, 0xF3, 0xFC, 0xFF,
+            0xD5, 0xAA, 0x96, 0x96, 0x9F, 0x96, 0xB6, 0xA9, 0xDE, 0xAA,
+            0xFF, 0x3F, 0xCF, 0xF3, 0xFC, 0xFF,
+            0xD5, 0xAA, 0xAD, 0xFF, 0x9A, 0x9B, 0xDE, 0xAA, 0xFF
+        };
+        dut->iwm_disk35 = 0x40;
+        iwm_bus_rd(0x0D);            // Q6 = 1
+        iwm_bus_wr(0x0F, stream[0]); // Q7 = 1, first write byte
+        for (size_t k = 1; k < sizeof(stream); k++) {
+            int pg = 0;
+            while (((iwm_bus_rd(0x0C) & 0x80) == 0) && pg < 2000) pg++;
+            CHECK(pg < 2000, "3.5\" spare-byte write handshake timeout");
+            iwm_bus_wr(0x0D, stream[k]);
+        }
+        for (int i = 0; i < 800; i++) step_with_sd();
+        iwm_bus_rd(0x0E); // exit write mode on Side 0
+        iwm_bus_rd(0x0C);
+        // Immediately flip HDSEL=1 (Side 1) and enter write mode on Side 1 (matching ROM03 AD3.5
+        // cylinder formatter!) to prove Side 0's Port-A GAP4 wipe completes independently of Side 1!
+        dut->iwm_disk35 = 0xC0;
+        iwm_bus_rd(0x0D);
+        iwm_bus_wr(0x0F, 0xFF);
+        for (int i = 0; i < 400; i++) step_with_sd();
+        iwm_bus_rd(0x0E);
+        iwm_bus_rd(0x0C);
+        for (int i = 0; i < 14000; i++) step_with_sd();
+
+        dut->woz35_flush_req = 1;
+        step_with_sd(); step_with_sd();
+        g = 0;
+        while (dut->woz35_busy && g < 500000) { step_with_sd(); g++; }
+        dut->woz35_flush_req = 0;
+        CHECK(!dut->woz35_busy, "3.5\" spare-byte flush timed out");
+
+        SpareWipeRes res = {0, 0, 0};
+        uint32_t trk_bytes = (bc + 7u) >> 3;
+        for (uint32_t i = 0; i < trk_bytes; i++) {
+            if (sd_disk35[3 * 512 + i] == 0x00) res.aa_left++;
+        }
+
+        // Frame MSB=1 bytes (with wrap) from flushed Track 0 just like frame_track()
+        std::vector<uint8_t> framed;
+        uint8_t acc = 0;
+        for (uint32_t bit = 0; bit < bc + 8192u; bit++) {
+            uint32_t bi = (bit >= bc) ? (bit - bc) : bit;
+            uint8_t b = (sd_disk35[3 * 512 + (bi >> 3)] >> (7 - (bi & 7))) & 1u;
+            acc = uint8_t((acc << 1) | b);
+            if (acc & 0x80u) {
+                framed.push_back(acc);
+                acc = 0;
+            }
+        }
+        for (size_t i = 0; i + 6 < framed.size(); i++) {
+            if (framed[i] == 0xD5 && framed[i + 1] == 0xAA && framed[i + 2] == 0xAD) {
+                if (framed[i + 4] == 0x96 && framed[i + 5] == 0x97 && res.s5 == 0) res.s5 = framed[i + 3];
+                if (framed[i + 4] == 0x9A && framed[i + 5] == 0x9B && res.s6 == 0) res.s6 = framed[i + 3];
+            }
+        }
+        return res;
+    };
+
+    auto ez_res = run_35_spare_byte_test(/*easy_creator=*/true);
+    CHECK(ez_res.s5 == 0x9E && ez_res.s6 == 0x9F && ez_res.aa_left == 0,
+          "easy-WOZ 3.5\" shim/GAP4-wipe failed: s5=%02X(exp 9E) s6=%02X(exp 9F) stale_AA=%zu(exp 0)",
+          ez_res.s5, ez_res.s6, ez_res.aa_left);
+    auto nat_res = run_35_spare_byte_test(/*easy_creator=*/false);
+    CHECK(nat_res.s5 == 0xFF && nat_res.s6 == 0xFF && nat_res.aa_left > 9700,
+          "Native .woz 3.5\" must preserve 0xFF spare bytes & untouched tail: s5=%02X s6=%02X AA=%zu",
+          nat_res.s5, nat_res.s6, nat_res.aa_left);
+
+    std::printf("  PASS: IWM odd/even decode, latch_hold_cnt, 5.25\" PLL, Track 35-39 seek, WOZ1/WOZ2 format & easy-WOZ 3.5\" shim\n");
 }
 
 int main(int argc, char** argv) {

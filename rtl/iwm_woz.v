@@ -67,6 +67,7 @@ module iwm_woz (
     input  [31:0]   WOZ_TRACK3_FLUX_SIZE,      // Size in bytes of flux data (when IS_FLUX)
     input  [31:0]   WOZ_TRACK3_FLUX_TOTAL_TICKS, // Sum of FLUX bytes for timing normalization
     input           WOZ_TRACK3_WP,             // Write-protected (from WOZ INFO chunk)
+    input           WOZ_TRACK3_EASY,           // Main_MiSTer synthesized 3.5" easy-WOZ
 
     // WOZ Track bit interface for 5.25" drive 1
     output [5:0]    WOZ_TRACK1,
@@ -100,6 +101,7 @@ module iwm_woz (
     input  [31:0]   WOZ_TRACK4_FLUX_SIZE,
     input  [31:0]   WOZ_TRACK4_FLUX_TOTAL_TICKS,
     input           WOZ_TRACK4_WP,
+    input           WOZ_TRACK4_EASY,
     output [7:0]    WOZ_TRACK4_BIT_DATA_IN,
     output          WOZ_TRACK4_BIT_WE,
     output [15:0]   WOZ_TRACK4_BIT_WR_ADDR,
@@ -1364,6 +1366,7 @@ module iwm_woz (
         .DISK_MOUNTED(disk_mounted),
         .IS_35_INCH(flux_is_35_inch),
         .OPTIMAL_BIT_TIMING(drive_sel ? WOZ_525_2_BIT_TIMING : WOZ_525_BIT_TIMING),
+        .EASY_WOZ_35(flux_is_35_inch && (drive_sel ? WOZ_TRACK4_EASY : WOZ_TRACK3_EASY)),
         .SENSE_BIT(current_sense_final),
         .LATCHED_SENSE_REG(immediate_latched_sense_reg),  // Use immediate for same-cycle visibility
         .DISKREG_SEL(diskreg_sel),

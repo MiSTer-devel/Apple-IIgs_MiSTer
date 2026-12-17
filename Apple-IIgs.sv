@@ -724,6 +724,7 @@ iigs iigs (
 	.WOZ_TRACK3_FLUX_SIZE(WOZ_TRACK3_FLUX_SIZE),
 	.WOZ_TRACK3_FLUX_TOTAL_TICKS(WOZ_TRACK3_FLUX_TOTAL_TICKS),
 	.WOZ_TRACK3_WP(WOZ_TRACK3_WP),
+	.WOZ_TRACK3_EASY(WOZ_TRACK3_EASY),
 	.WOZ_TRACK3_READY(WOZ_TRACK3_READY),
 	.WOZ_TRACK3_DATA_VALID(WOZ_TRACK3_DATA_VALID),
 	.WOZ_TRACK3_BIT_DATA_IN(WOZ_TRACK3_BIT_DATA_IN),
@@ -740,6 +741,7 @@ iigs iigs (
 	.WOZ_TRACK4_FLUX_SIZE(WOZ_TRACK4_FLUX_SIZE),
 	.WOZ_TRACK4_FLUX_TOTAL_TICKS(WOZ_TRACK4_FLUX_TOTAL_TICKS),
 	.WOZ_TRACK4_WP(WOZ_TRACK4_WP),
+	.WOZ_TRACK4_EASY(WOZ_TRACK4_EASY),
 	.WOZ_TRACK4_READY(WOZ_TRACK4_READY),
 	.WOZ_TRACK4_DATA_VALID(WOZ_TRACK4_DATA_VALID),
 	.WOZ_TRACK4_BIT_DATA_IN(WOZ_TRACK4_BIT_DATA_IN),
@@ -1475,6 +1477,7 @@ wire        WOZ_TRACK3_IS_FLUX;
 wire [31:0] WOZ_TRACK3_FLUX_SIZE;
 wire [31:0] WOZ_TRACK3_FLUX_TOTAL_TICKS;
 wire        WOZ_TRACK3_WP;
+wire        WOZ_TRACK3_EASY;
 wire        WOZ_TRACK3_READY;
 wire        WOZ_TRACK3_DATA_VALID;
 wire [7:0]  WOZ_TRACK3_BIT_DATA_IN;  // Write byte from IWM to BRAM
@@ -1527,6 +1530,7 @@ wire        WOZ_TRACK4_IS_FLUX;
 wire [31:0] WOZ_TRACK4_FLUX_SIZE;
 wire [31:0] WOZ_TRACK4_FLUX_TOTAL_TICKS;
 wire        WOZ_TRACK4_WP;
+wire        WOZ_TRACK4_EASY;
 wire        WOZ_TRACK4_READY;
 wire        WOZ_TRACK4_DATA_VALID;
 wire [7:0]  WOZ_TRACK4_BIT_DATA_IN;
@@ -1775,6 +1779,7 @@ woz_floppy_controller #(
 
 	// Write-protect flag from WOZ INFO chunk
 	.disk_write_protected(WOZ_TRACK3_WP),
+	.easy_woz_disk(WOZ_TRACK3_EASY),
 	.dbg_load_sum(),
 	.dbg_load_bytes(),
 	.dbg_load_blocks()
@@ -1840,6 +1845,7 @@ woz_floppy_controller #(
 	// Write-protect flag from WOZ INFO chunk
 	.disk_write_protected(WOZ_TRACK1_WP),
 	.optimal_bit_timing(WOZ_525_BIT_TIMING),
+	.easy_woz_disk(),
 	.dbg_load_sum(),
 	.dbg_load_bytes(),
 	.dbg_load_blocks()
@@ -1887,6 +1893,7 @@ woz_floppy_controller #(
 	.disk_type_mismatch(),
 	.disk_write_protected(WOZ_TRACK4_WP),
 	.optimal_bit_timing(),
+	.easy_woz_disk(WOZ_TRACK4_EASY),
 	.dbg_load_sum(),
 	.dbg_load_bytes(),
 	.dbg_load_blocks()
@@ -1934,6 +1941,7 @@ woz_floppy_controller #(
 	.disk_type_mismatch(),
 	.disk_write_protected(WOZ_TRACK2_WP),
 	.optimal_bit_timing(WOZ_525_2_BIT_TIMING),
+	.easy_woz_disk(),
 	.dbg_load_sum(),
 	.dbg_load_bytes(),
 	.dbg_load_blocks()

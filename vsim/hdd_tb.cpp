@@ -178,6 +178,7 @@ struct HddHarness {
         tick(false);
         dut.img_mounted = 0;
         tick(false);
+        if (dut.DMA) run_dma_to_idle();
     }
 
     uint8_t read_rom(uint8_t off) {
@@ -186,6 +187,12 @@ struct HddHarness {
         dut.RD = 1;
         dut.A = 0xC700 | off;
         for (int t = 0; t < 4; t++) tick(false, true);
+        if (dut.DMA) {
+            dut.IO_SELECT = 0;
+            run_dma_to_idle();
+            dut.IO_SELECT = 1;
+            for (int t = 0; t < 4; t++) tick(false, true);
+        }
         dut.eval();
         uint8_t v = dut.D_OUT;
         tick(true, true);
@@ -199,6 +206,12 @@ struct HddHarness {
         dut.RD = 1;
         dut.A = 0xC0F0 | (reg & 0xF);
         for (int t = 0; t < 4; t++) tick(false, true);
+        if (dut.DMA) {
+            dut.DEVICE_SELECT = 0;
+            run_dma_to_idle();
+            dut.DEVICE_SELECT = 1;
+            for (int t = 0; t < 4; t++) tick(false, true);
+        }
         dut.eval();
         uint8_t v = dut.D_OUT;
         tick(true, true);
@@ -214,6 +227,13 @@ struct HddHarness {
         dut.A = 0xC0F0 | (reg & 0xF);
         dut.D_IN = val;
         for (int t = 0; t < 4; t++) tick(false, true);
+        if (dut.DMA) {
+            dut.DEVICE_SELECT = 0;
+            run_dma_to_idle();
+            dut.DEVICE_SELECT = 1;
+            dut.D_IN = val;
+            for (int t = 0; t < 4; t++) tick(false, true);
+        }
         tick(true, true);
         dut.DEVICE_SELECT = 0;
         if (dut.DMA) run_dma_to_idle();
@@ -582,6 +602,145 @@ int main(int argc, char** argv) {
     h.dmareg = 0x00;
 
     printf("PASS 6: Hot-swap disk_switched latch & Standard 16-bit SmartPort DMAREG ($C037) routing\n");
+    g_pass++;
+
+    // -------------------------------------------------------------------------
+    // Group 7: Hardware Apple Partition Map (APM) Multi-Partition CD-ROM & ISO-9660 Scanner
+    // -------------------------------------------------------------------------
+    for (int u = 0; u < 4; u++) h.mount_unit(u, 0);
+    h.disk.clear();
+
+    auto write_be32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+        b[off + 0] = (v >> 24) & 0xFF;
+        b[off + 1] = (v >> 16) & 0xFF;
+        b[off + 2] = (v >> 8)  & 0xFF;
+        b[off + 3] = v & 0xFF;
+    };
+    auto make_pm_entry = [&](uint32_t lba512, uint32_t map_cnt, uint32_t pstart, uint32_t pcnt,
+                             const char* pname, const char* ptype) {
+        auto& s = h.sector_ref(0, lba512);
+        std::fill(s.begin(), s.end(), 0);
+        s[0] = 'P'; s[1] = 'M';
+        write_be32(s, 4,  map_cnt);
+        write_be32(s, 8,  pstart);
+        write_be32(s, 12, pcnt);
+        std::strncpy(reinterpret_cast<char*>(&s[16]), pname, 32);
+        std::strncpy(reinterpret_cast<char*>(&s[48]), ptype, 32);
+    };
+
+    // (a) 2048-byte block ("ER" sbBlkSize=0x0800 -> 4x 512B scale) multi-partition CD-ROM on Unit 0:
+    //     Entry 1 (LBA 4):  Apple_partition_map
+    //     Entry 2 (LBA 8):  Apple_HFS    start=10  (LBA 40)   cnt=200 (800  512B blks)
+    //     Entry 3 (LBA 12): Apple_ProDOS start=250 (LBA 1000) cnt=300 (1200 512B blks)
+    //     Entry 4 (LBA 16): Apple_PRODOS start=600 (LBA 2400) cnt=150 (600  512B blks)
+    {
+        auto& er = h.sector_ref(0, 0);
+        std::fill(er.begin(), er.end(), 0);
+        er[0] = 'E'; er[1] = 'R';
+        er[2] = 0x08; er[3] = 0x00; // 2048-byte logical blocks
+        write_be32(er, 4, 1000);
+        make_pm_entry(4,  4, 1,   4,   "Apple",       "Apple_partition_map");
+        make_pm_entry(8,  4, 10,  200, "Mac_HFS",     "Apple_HFS");
+        make_pm_entry(12, 4, 250, 300, "GO_ProDOS_1", "Apple_ProDOS");
+        make_pm_entry(16, 4, 600, 150, "GO_ProDOS_2", "Apple_PRODOS");
+    }
+    // Mount with img_readonly=0: hardware APM scanner must still force read-only ($FC) on parent + children!
+    h.mount_unit(0, 4000ULL * 512ULL, /*ro=*/false);
+
+    auto check_sp_status = [&](uint8_t sp_unit, uint8_t& out_stat, uint32_t& out_blks) -> uint8_t {
+        h.mem_write(0x00, 0x3100, 0x20);
+        h.mem_write(0x00, 0x3101, 0x40); // Ext STATUS ($40)
+        h.mem_write(0x00, 0x3102, 0x00);
+        h.mem_write(0x00, 0x3103, 0x32);
+        h.mem_write(0x00, 0x3104, 0x00);
+        h.mem_write(0x00, 0x3105, 0x00);
+        h.mem_write(0x00, 0x3200, 0x03);
+        h.mem_write(0x00, 0x3201, sp_unit);
+        h.mem_write(0x00, 0x3202, 0x00);
+        h.mem_write(0x00, 0x3203, 0x34);
+        h.mem_write(0x00, 0x3204, 0x00);
+        h.mem_write(0x00, 0x3205, 0x00);
+        h.mem_write(0x00, 0x3206, 0x00); // code $00
+        auto sr = h.smartport_call(0x00, 0x3100);
+        out_stat = h.mem_read(0x00, 0x3400);
+        out_blks = (uint32_t)h.mem_read(0x00, 0x3401) |
+                   ((uint32_t)h.mem_read(0x00, 0x3402) << 8) |
+                   ((uint32_t)h.mem_read(0x00, 0x3403) << 16) |
+                   ((uint32_t)h.mem_read(0x00, 0x3404) << 24);
+        return sr.err;
+    };
+
+    uint8_t st1 = 0, st2 = 0, st3 = 0, st4 = 0;
+    uint32_t bk1 = 0, bk2 = 0, bk3 = 0, bk4 = 0;
+    CHECK(check_sp_status(1, st1, bk1) == 0x00 && (st1 & 0xFE) == 0xFC && bk1 == 1200,
+          "APM Unit 1 expected ProDOS_1 (RO $FC, 1200 blks), got stat=%02X blks=%u", st1, bk1);
+    CHECK(check_sp_status(2, st2, bk2) == 0x00 && (st2 & 0xFE) == 0xFC && bk2 == 600,
+          "APM Unit 2 (virtual child) expected ProDOS_2 (RO $FC, 600 blks), got stat=%02X blks=%u", st2, bk2);
+    CHECK(check_sp_status(3, st3, bk3) == 0x00 && (st3 & 0xFE) == 0xFC && bk3 == 800,
+          "APM Unit 3 (virtual child) expected HFS (RO $FC, 800 blks), got stat=%02X blks=%u", st3, bk3);
+    CHECK(check_sp_status(4, st4, bk4) == 0x28,
+          "APM Unit 4 (> sp_num_devices=3) expected $28 NODRIVE");
+
+    // Verify SmartPort READ_BLOCK across parent (Unit 1) and virtual children (Units 2 & 3)
+    // all route to physical SD 0 with their respective 512B LBA offsets (1000, 2400, 40)!
+    auto sp_read_u = [&](uint8_t sp_unit, uint32_t lba) -> uint8_t {
+        h.mem_write(0x00, 0x3101, 0x01); // Std READ_BLOCK ($01)
+        h.mem_write(0x00, 0x3102, 0x00);
+        h.mem_write(0x00, 0x3103, 0x32);
+        h.mem_write(0x00, 0x3200, 0x03);
+        h.mem_write(0x00, 0x3201, sp_unit);
+        h.mem_write(0x00, 0x3202, 0x00);
+        h.mem_write(0x00, 0x3203, 0x42); // buf $00:4200
+        h.mem_write(0x00, 0x3204, lba & 0xFF);
+        h.mem_write(0x00, 0x3205, (lba >> 8) & 0xFF);
+        h.mem_write(0x00, 0x3206, (lba >> 16) & 0xFF);
+        return h.smartport_call(0x00, 0x3100).err;
+    };
+    uint32_t rd1_before = h.sd_rd_count[1], rd2_before = h.sd_rd_count[2];
+    const auto& exp_u1 = h.sector_ref(0, 1000 + 5);
+    const auto& exp_u2 = h.sector_ref(0, 2400 + 9);
+    const auto& exp_u3 = h.sector_ref(0, 40 + 3);
+    CHECK(sp_read_u(1, 5) == 0x00 && h.mem_read(0x00, 0x4200) == exp_u1[0] && h.mem_read(0x00, 0x43FF) == exp_u1[511],
+          "APM Unit 1 LBA 5 failed to map to physical SD 0 LBA 1005");
+    CHECK(sp_read_u(2, 9) == 0x00 && h.mem_read(0x00, 0x4200) == exp_u2[0] && h.mem_read(0x00, 0x43FF) == exp_u2[511],
+          "APM child Unit 2 LBA 9 failed to map to physical SD 0 LBA 2409");
+    CHECK(sp_read_u(3, 3) == 0x00 && h.mem_read(0x00, 0x4200) == exp_u3[0] && h.mem_read(0x00, 0x43FF) == exp_u3[511],
+          "APM child Unit 3 LBA 3 failed to map to physical SD 0 LBA 43");
+    CHECK(h.sd_rd_count[1] == rd1_before && h.sd_rd_count[2] == rd2_before,
+          "Virtual child reads leaked sd_rd onto physical SD 1/2!");
+
+    // Verify partition boundary enforcement & read-only lock on virtual child Unit 2
+    CHECK(sp_read_u(2, 600) == 0x2D, "APM child Unit 2 out-of-range LBA 600 must return $2D BADBLOCK");
+    h.mem_write(0x00, 0x3101, 0x02); // Std WRITE_BLOCK ($02)
+    h.mem_write(0x00, 0x3201, 0x02); // Unit 2
+    h.mem_write(0x00, 0x3204, 0x00);
+    h.mem_write(0x00, 0x3205, 0x00);
+    h.mem_write(0x00, 0x3206, 0x00);
+    CHECK(h.smartport_call(0x00, 0x3100).err == 0x2B, "APM child Unit 2 WRITE_BLOCK must return $2B NOWRITE");
+
+    // Mount real 500-block RW image on Unit 3 (SmartPort Unit 4), then unmount parent Unit 0:
+    // Units 1..3 must go offline ($E8) while Unit 4 stays online RW ($F8, 500 blocks)!
+    h.mount_unit(3, 500ULL * 512ULL, /*ro=*/false);
+    h.mount_unit(0, 0);
+    CHECK(check_sp_status(1, st1, bk1) == 0x00 && (st1 & 0xFE) == 0xE8 && bk1 == 0, "Unmounted APM parent Unit 1 not offline");
+    CHECK(check_sp_status(2, st2, bk2) == 0x00 && (st2 & 0xFE) == 0xE8 && bk2 == 0, "Detached APM child Unit 2 not offline");
+    CHECK(check_sp_status(3, st3, bk3) == 0x00 && (st3 & 0xFE) == 0xE8 && bk3 == 0, "Detached APM child Unit 3 not offline");
+    CHECK(check_sp_status(4, st4, bk4) == 0x00 && (st4 & 0xFE) == 0xF8 && bk4 == 500, "Unrelated real Unit 4 disturbed by parent unmount");
+
+    // (b) Pure ISO-9660 image ("\x01CD001" at LBA 64, non-APM) mounted with ro=false -> auto-locked RO ($FC)!
+    h.mount_unit(3, 0);
+    h.disk.clear();
+    {
+        auto& pvd = h.sector_ref(0, 64);
+        pvd[0] = 0x01; pvd[1] = 'C'; pvd[2] = 'D'; pvd[3] = '0'; pvd[4] = '0'; pvd[5] = '1';
+    }
+    h.mount_unit(0, 200ULL * 512ULL, /*ro=*/false);
+    CHECK(check_sp_status(1, st1, bk1) == 0x00 && (st1 & 0xFE) == 0xFC && bk1 == 200,
+          "ISO-9660 PVD image must auto-lock read-only ($FC, 200 blks), got stat=%02X blks=%u", st1, bk1);
+    CHECK(check_sp_status(2, st2, bk2) == 0x28,
+          "ISO-9660 non-APM image must not create virtual child units (sp_num_devices=1)");
+
+    printf("PASS 7: Hardware APM 2048B/512B multi-partition virtual child routing & ISO-9660 read-only lock\n");
     g_pass++;
 
     printf("\nALL %d HDD / EXTENDED SMARTPORT UNIT TEST GROUPS PASSED!\n", g_pass);

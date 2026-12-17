@@ -261,6 +261,7 @@ module periph_top (
         .disk_type_mismatch(),
         .disk_write_protected(woz_wp),
         .optimal_bit_timing(),
+        .easy_woz_disk(),
         .dbg_load_sum(),
         .dbg_load_bytes(),
         .dbg_load_blocks()
@@ -270,13 +271,14 @@ module periph_top (
     wire [31:0] woz35_bit_count, woz35_flux_size, woz35_flux_total_ticks;
     wire [7:0]  woz35_bit_data, woz35_bit_data_in;
     wire [15:0] woz35_bit_addr, woz35_bit_wr_addr;
-    wire        woz35_bit_we, woz35_load_complete, woz35_is_flux, woz35_data_valid, woz35_wp;
+    wire        woz35_bit_we, woz35_load_complete, woz35_is_flux, woz35_data_valid, woz35_wp, woz35_easy;
     wire        floppy35_motor_on;
     reg         woz35_stable_side_r;
     always @(posedge clk) woz35_stable_side_r <= iwm_35_stable_side;
 
     woz_floppy_controller #(
-        .IS_35_INCH(1)
+        .IS_35_INCH(1),
+        .EASY_FMT_MIN_BYTES(14'd32)
     ) dut_woz35 (
         .clk(clk),
         .reset(reset),
@@ -314,6 +316,7 @@ module periph_top (
         .disk_type_mismatch(),
         .disk_write_protected(woz35_wp),
         .optimal_bit_timing(),
+        .easy_woz_disk(woz35_easy),
         .dbg_load_sum(),
         .dbg_load_bytes(),
         .dbg_load_blocks()
@@ -348,6 +351,7 @@ module periph_top (
         .WOZ_TRACK3_FLUX_SIZE(woz35_flux_size),
         .WOZ_TRACK3_FLUX_TOTAL_TICKS(woz35_flux_total_ticks),
         .WOZ_TRACK3_WP(woz35_wp),
+        .WOZ_TRACK3_EASY(woz35_easy),
         .WOZ_TRACK3_BIT_DATA_IN(woz35_bit_data_in),
         .WOZ_TRACK3_BIT_WE(woz35_bit_we),
         .WOZ_TRACK3_BIT_WR_ADDR(woz35_bit_wr_addr),
@@ -378,6 +382,7 @@ module periph_top (
         .WOZ_TRACK4_FLUX_SIZE(32'd0),
         .WOZ_TRACK4_FLUX_TOTAL_TICKS(32'd0),
         .WOZ_TRACK4_WP(1'b1),
+        .WOZ_TRACK4_EASY(1'b0),
         .WOZ_TRACK4_BIT_DATA_IN(),
         .WOZ_TRACK4_BIT_WE(),
         .WOZ_TRACK4_BIT_WR_ADDR(),
@@ -435,6 +440,7 @@ module periph_top (
         .DISK_MOUNTED(1'b1),
         .IS_35_INCH(probe_is35),
         .OPTIMAL_BIT_TIMING(8'd32),
+        .EASY_WOZ_35(1'b0),
         .SENSE_BIT(1'b0),
         .LATCHED_SENSE_REG(3'd0),
         .DISKREG_SEL(1'b0),
