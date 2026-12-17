@@ -103,7 +103,7 @@ reg [31:0] data;
 reg [7:0] cmd;
 reg [3:0] cmd_len;
 reg [15:0] cmd_timeout;  // Timeout counter for stuck commands
-reg [71:0] cmd_data;
+reg [63:0] cmd_data;
 reg [3:0] initial_cmd_len;
 reg cmd_response_ready;  // Flag indicating command completed with response
 reg strobe_prev;  // Previous strobe value for edge detection
@@ -144,37 +144,29 @@ reg [7:0] device_data_pending [15:0];    // Pending data count per device
 
 // Keyboard FIFO and management
 parameter MAX_KBD_BUF = 8;
-reg [7:0] kbd_fifo [MAX_KBD_BUF-1:0];    // Keyboard FIFO buffer
+(* ramstyle = "MLAB, no_rw_check" *) reg [7:0] kbd_fifo [0:MAX_KBD_BUF-1]; // Keyboard FIFO buffer
 reg [3:0] kbd_fifo_head;                 // FIFO head pointer
 reg [3:0] kbd_fifo_tail;                 // FIFO tail pointer
 reg [3:0] kbd_fifo_count;                // Number of keys in FIFO
+wire [7:0] kfifo_next_char = kbd_fifo[(kbd_fifo_tail[2:0] + 3'd1)];
 reg kbd_strobe;                          // Keyboard strobe bit
 
-// Any-key-down ($C010 bit 7, GLU register 5), following the ADB
-// microcontroller firmware (see threefivefixes doc/adb_firmware/README.md):
-// the firmware sets AKD when it delivers a key and clears it once no key is
-// waiting and the release condition holds. ROM 3 (M50741) clears when the
-// most recently pressed character key is released; ROM 01 (M50740) only
-// when no character key is held at all.
-reg [127:0] akd_held;                    // ADB keycodes of character keys held (ROM 01 rule)
+// Any-key-down ($C010 bit 7, GLU register 5):
+// ROM 3 clears when most recently pressed character key is released;
+// ROM 01 clears when no character key is held (tracked via generation-tagged 128x16 M10K + 7-bit count).
+reg   [6:0] akd_held_cnt = 7'd0;
+reg         del_33_held  = 1'b0;
 reg   [6:0] akd_last_key;                // last character key pressed (ROM 3 rule)
 reg         akd_last_released;           // ...and it has been released
 
-// ADB-side 1-deep staging buffer for Register 0 events. When a press
-// arrives and the host hasn't yet read the previous event
-// (device_data_pending[2] still 1), subsequent press/release events land
-// here and get promoted to device_registers[2][0] as soon as the host
-// drains. Without this, a fast tap (press immediately followed by
-// release, before the test's next TALK R0) would overwrite the press with
-// the release and the diag keyboard test would see an unexpected release
-// and flag "key stuck in down position".
-// ADB-side 16-entry circular FIFO for Register 0 make/break events so 3+ key
-// rollover in raw-SRQ games (Wolf3D, Out of This World, Rastan) never drops
-// break codes or leaves stuck keys.
-reg [7:0] kbd_r0_fifo [0:15];
+// ADB-side 16-entry circular FIFO for Register 0 make/break events (single write port -> MLAB)
+(* ramstyle = "MLAB, no_rw_check" *) reg [7:0] kbd_r0_fifo [0:15];
+reg       caps_rel_pending = 1'b0;
 reg [3:0] kbd_r0_head;
 reg [3:0] kbd_r0_tail;
 reg [4:0] kbd_r0_cnt;
+wire [7:0] r0_ev0_w = kbd_r0_fifo[kbd_r0_tail];
+wire [7:0] r0_ev1_w = (kbd_r0_cnt >= 5'd2) ? kbd_r0_fifo[kbd_r0_tail + 4'd1] : 8'hFF;
 
 // Modifier key tracking for selftest override and keyboard processing
 reg pwr_init_done = 1'b0; // One-time power-on zeroing; modifiers survive warm/kbd resets
@@ -203,6 +195,10 @@ endfunction
 
 wire signed [6:0] mouse_emit_x = clamp_adb7(mouse_acc_x);
 wire signed [6:0] mouse_emit_y = clamp_adb7(mouse_acc_y);
+wire signed [10:0] mouse_rem_x_w = mouse_acc_x - $signed({{4{mouse_emit_x[6]}}, mouse_emit_x});
+wire signed [10:0] mouse_rem_y_w = mouse_acc_y - $signed({{4{mouse_emit_y[6]}}, mouse_emit_y});
+wire signed [6:0]  mouse_rem_clamp_x = clamp_adb7(mouse_rem_x_w);
+wire signed [6:0]  mouse_rem_clamp_y = clamp_adb7(mouse_rem_y_w);
 reg mouse_btn0 = 1'b0;
 reg mouse_btn1 = 1'b0;
 reg [7:0] c024_y_latch = 8'h80;
@@ -665,6 +661,27 @@ always @(posedge CLK_14M) begin
   ascii_rom_out <= adb_ascii_rom[{caps_lock_state, ctrl_down, shift_down, ascii_rom_key}];
 end
 
+// Generation-tagged 128x16 M10K tracking held character keys for ROM 01 AKD count
+(* ramstyle = "M10K, no_rw_check" *) reg [15:0] akd_held_tag [0:127];
+reg [15:0] akd_gen = 16'd1;
+reg [15:0] akd_tag_q;
+reg        akd_we;
+reg [6:0]  akd_waddr;
+reg [15:0] akd_wdata;
+reg        p2_akd_byp_en;
+reg        p2_akd_byp_held;
+integer akd_init_i;
+initial begin
+  for (akd_init_i = 0; akd_init_i < 128; akd_init_i = akd_init_i + 1)
+    akd_held_tag[akd_init_i] = 16'd0;
+end
+always @(posedge CLK_14M) begin
+  if (akd_we)
+    akd_held_tag[akd_waddr] <= akd_wdata;
+  akd_tag_q <= akd_held_tag[p1_apple_key[6:0]];
+end
+wire p2_key_was_held = p2_akd_byp_en ? p2_akd_byp_held : (akd_tag_q == akd_gen);
+
 // VBL-based timing conversion functions (matching GSplus exactly)
 function [7:0] delay_to_vbl_count;
   input [2:0] delay_setting;  // ADB delay setting (0-7)
@@ -717,8 +734,8 @@ reg [7:0] dout_comb_reg;
 assign dout_comb = dout_comb_reg;
 
 always @(*) begin
-  // Default to registered dout
-  dout_comb_reg = dout;
+  // Default to 8'h00 (registered dout port is unused; combinational readback covers all ADB registers)
+  dout_comb_reg = 8'h00;
 
   // Override for specific addresses that need combinational response
   casez (addr)
@@ -777,7 +794,7 @@ always @(*) begin
             end
           end
           DATA: dout_comb_reg = data[7:0];
-          default: dout_comb_reg = dout;
+          default: dout_comb_reg = 8'h00;
         endcase
 `ifdef DEBUG_VERBOSE
         if (strobe && cmd_response_ready)
@@ -797,13 +814,18 @@ always @(*) begin
       end
     end
     default: begin
-      // Use registered dout for other addresses
-      dout_comb_reg = dout;
+      dout_comb_reg = 8'h00;
     end
   endcase
 end
 
-always @(posedge CLK_14M) begin
+always @(posedge CLK_14M) begin : blk_adb_main
+  reg       r0_we_b, kfifo_we_b;
+  reg [7:0] r0_wdata_b, kfifo_wdata_b;
+  r0_we_b       = 1'b0;
+  r0_wdata_b    = 8'h00;
+  kfifo_we_b    = 1'b0;
+  kfifo_wdata_b = 8'h00;
 
   // Stretch command $10 (resetSys) warm reset across >= 2 1MHz CPU cycles
   if (cold_reset)
@@ -840,7 +862,7 @@ always @(posedge CLK_14M) begin
     // Initialize command processing registers
     cmd <= 8'd0;
     cmd_len <= 4'd0;
-    cmd_data <= 72'd0;
+    cmd_data <= 64'd0;
     initial_cmd_len <= 4'd0;
     cmd12_b0 <= 8'h00;
     cmd12_b1 <= 8'h00;
@@ -971,7 +993,14 @@ always @(posedge CLK_14M) begin
     
     // Keyboard status outputs (character latch & AKD clear on reset; modifiers preserved above)
     akd <= 1'b0;
-    akd_held <= 128'd0;
+    akd_gen <= (akd_gen == 16'hFFFF) ? 16'd1 : (akd_gen + 16'd1);
+    akd_held_cnt <= 7'd0;
+    del_33_held <= 1'b0;
+    akd_we <= 1'b0;
+    akd_waddr <= 7'd0;
+    akd_wdata <= 16'd0;
+    p2_akd_byp_en <= 1'b0;
+    p2_akd_byp_held <= 1'b0;
     akd_last_key <= 7'd0;
     akd_last_released <= 1'b1;
     K <= 8'd0;
@@ -1003,17 +1032,12 @@ always @(posedge CLK_14M) begin
     kbd_fifo_tail <= 4'd0;
     kbd_fifo_count <= 4'd0;
     kbd_strobe <= 1'b0;
-    for (int i = 0; i < MAX_KBD_BUF; i++) begin
-      kbd_fifo[i] <= 8'h00;
-    end
 
     // ADB R0 16-entry FIFO
     kbd_r0_head <= 4'd0;
     kbd_r0_tail <= 4'd0;
     kbd_r0_cnt  <= 5'd0;
-    for (int i = 0; i < 16; i++) begin
-      kbd_r0_fifo[i] <= 8'h00;
-    end
+    caps_rel_pending <= 1'b0;
     kbd_srq_pending <= 1'b0;
     mouse_srq_pending <= 1'b0;
     desk_mgr_pending <= 1'b0;
@@ -1049,6 +1073,7 @@ always @(posedge CLK_14M) begin
   end else begin
     // Default RAM control signals (override when needed)
     ram_wen <= 1'b0;
+    akd_we <= 1'b0;
     p1_valid <= 1'b0;
     p2_valid <= 1'b0;
     
@@ -1075,7 +1100,7 @@ always @(posedge CLK_14M) begin
     // Any-key-down release. Runs every clock; a key press in the same cycle
     // is handled below and wins (later non-blocking assignment).
     if (akd && kbd_fifo_count <= 4'd1 &&
-        (rom_select ? (akd_held == 128'd0) : akd_last_released))
+        (rom_select ? (akd_held_cnt == 7'd0) : akd_last_released))
       akd <= 1'b0;
 
     // Release forced selftest modifiers cleanly if selftest_override drops after reset
@@ -1104,20 +1129,14 @@ always @(posedge CLK_14M) begin
         caps_lock_state <= ~caps_lock_state;
         capslock <= ~caps_lock_state;
         mod_latch <= 1'b1;
-        if (kbd_r0_cnt <= 5'd14) begin
-          kbd_r0_fifo[kbd_r0_head]        <= 8'h39; // press (bit7=0)
-          kbd_r0_fifo[kbd_r0_head + 4'd1] <= 8'hB9; // release (bit7=1)
-          kbd_r0_head <= kbd_r0_head + 4'd2;
-          kbd_r0_cnt  <= kbd_r0_cnt + 5'd2;
-          device_data_pending[2] <= 8'h01;
-        end else if (kbd_r0_cnt == 5'd15) begin
-          kbd_r0_fifo[kbd_r0_head] <= 8'h39;
+        if (kbd_r0_cnt < 5'd16) begin
+          r0_we_b    = 1'b1;
+          r0_wdata_b = 8'h39; // press (bit7=0); release 0xB9 queued next cycle
           kbd_r0_head <= kbd_r0_head + 4'd1;
-          kbd_r0_cnt  <= 5'd16;
+          kbd_r0_cnt  <= kbd_r0_cnt + 5'd1;
+          caps_rel_pending <= (kbd_r0_cnt <= 5'd14);
           device_data_pending[2] <= 8'h01;
         end
-        // If both slots full, the tap is dropped silently; the test
-        // accepts the next one after the host drains via TALK R0.
         if (kbd_autopoll_active)
           valid_kbd <= 1'b1;
         else if (srq_enable[kbd_dev_addr])
@@ -1251,14 +1270,28 @@ always @(posedge CLK_14M) begin
       end
     end
 
-    // Stage 1: ps2_rom_out (p1_apple_key) is valid; adb_ascii_rom reads {mods, p1_apple_key} on this posedge.
+    // Stage 1: ps2_rom_out (p1_apple_key) is valid; adb_ascii_rom and akd_held_tag read on this posedge.
     if (p1_valid) begin
-      p2_valid     <= (p1_apple_key != 8'h7F) && (!p1_is_mod || p1_mod_emit_r0);
-      p2_scancode  <= p1_scancode;
-      p2_down      <= p1_down;
-      p2_apple_key <= p1_apple_key;
-      p2_ctrl_down <= ctrl_down;
-      p2_cmd_down  <= cmd_down;
+      p2_valid        <= (p1_apple_key != 8'h7F) && (!p1_is_mod || p1_mod_emit_r0);
+      p2_scancode     <= p1_scancode;
+      p2_down         <= p1_down;
+      p2_apple_key    <= p1_apple_key;
+      p2_ctrl_down    <= ctrl_down;
+      p2_cmd_down     <= cmd_down;
+      p2_akd_byp_en   <= akd_we && (akd_waddr == p1_apple_key[6:0]);
+      p2_akd_byp_held <= (akd_wdata == akd_gen);
+    end
+
+    // Deferred 2nd half (0xB9 release) of Caps Lock press+release R0 pair
+    if (caps_rel_pending && !p2_valid && !(ps2_key[10] != ps2_key_toggle_prev && ps2_key[8:0] == 9'h058 && ps2_key[9])) begin
+      caps_rel_pending <= 1'b0;
+      if (kbd_r0_cnt < 5'd16) begin
+        r0_we_b    = 1'b1;
+        r0_wdata_b = 8'hB9;
+        kbd_r0_head <= kbd_r0_head + 4'd1;
+        kbd_r0_cnt  <= kbd_r0_cnt + 5'd1;
+        device_data_pending[2] <= 8'h01;
+      end
     end
 
     // Stage 2: ascii_rom_out is valid; commit FIFO / K / AKD / R0 / repeat state.
@@ -1267,16 +1300,9 @@ always @(posedge CLK_14M) begin
 `ifdef DEBUG_VERBOSE
         $display("ADB: PS2 KEY DOWN: PS2=%03h Apple=%02h", p2_scancode, p2_apple_key);
 `endif
-        // Special Apple IIgs microcontroller combos intercepted BEFORE $C000/FIFO:
-        //   1. Ctrl-Command-Esc    -> Desk Manager ($C026 bit 5 = 0x20, NO ESC in $C000!)
-        //   2. Ctrl-Command-Delete -> Flush Buffer ($C026 bit 4 = 0x10, flushes FIFO/K!)
         if (p2_apple_key == 8'h35 && p2_ctrl_down && p2_cmd_down) begin
           desk_mgr_pending <= 1'b1;
           deskmgr_esc_held <= 1'b1;
-`ifdef DEBUG_DESKMGR
-          $display("DESKMGR: Esc down ctrl=%0d cmd=%0d shift=%0d data_int=%0d -> intercepted",
-                   p2_ctrl_down, p2_cmd_down, shift_down, data_int);
-`endif
         end else if ((p2_apple_key == 8'h33 || p2_apple_key == 8'h75) && p2_ctrl_down && p2_cmd_down) begin
           flush_kbd_pending <= 1'b1;
           flush_del_held <= 1'b1;
@@ -1294,12 +1320,18 @@ always @(posedge CLK_14M) begin
           valid_kbd <= 1'b0;
           akd <= 1'b0;
         end else begin
-          // Track physical held state for TALK Kbd R2 Delete bit in both modes
-          if (ascii_rom_out != 8'hFF)
-            akd_held[p2_apple_key[6:0]] <= 1'b1;
+          // Track physical held state for ROM 01 AKD count and TALK Kbd R2 Delete bit
+          if (ascii_rom_out != 8'hFF) begin
+            akd_we    <= 1'b1;
+            akd_waddr <= p2_apple_key[6:0];
+            akd_wdata <= akd_gen;
+            if (!p2_key_was_held)
+              akd_held_cnt <= akd_held_cnt + 7'd1;
+            if (p2_apple_key[6:0] == 7'h33)
+              del_33_held <= 1'b1;
+          end
 
           if (kbd_autopoll_active) begin
-            // Character key down in autopoll mode: update $C000/FIFO/AKD/$C025/$C027[3]
             if (ascii_rom_out != 8'hFF) begin
               akd <= 1'b1;
               akd_last_key <= p2_apple_key[6:0];
@@ -1308,40 +1340,34 @@ always @(posedge CLK_14M) begin
               valid_kbd <= 1'b1;
             end
 
-            // Only ASCII keys auto-repeat (matches the IIe $C000 repeat path).
             if (is_repeatable_key(p2_apple_key) && ascii_rom_out != 8'hFF) begin
               ps2_key_held <= 1'b1;
-              held_ps2_key <= p2_scancode;       // Store PS/2 scancode
-              held_apple_key <= p2_apple_key;    // Cache ADB keycode for 0-ROM repeat
-              held_iie_char <= ascii_rom_out;    // Store ASCII for repeat
+              held_ps2_key <= p2_scancode;
+              held_apple_key <= p2_apple_key;
+              held_iie_char <= ascii_rom_out;
               repeat_vbl_target <= hz60_count + {8'd0, repeat_delay_vbl};
             end
 
-            // Only populate the IIe keyboard FIFO / K register for keys
-            // that produce an ASCII character. Bit 7 of each FIFO entry carries
-            // the keypad flag ($C025[4]) so queued keys retain their keypad bit.
             if (ascii_rom_out != 8'hFF &&
                 kbd_fifo_count < MAX_KBD_BUF[3:0]) begin
-              kbd_fifo[kbd_fifo_head[2:0]] <= {is_keypad_key(p2_apple_key[6:0]), ascii_rom_out[6:0]};
-              kbd_fifo_head <= (kbd_fifo_head + 4'd1) & 4'd7;  // MAX_KBD_BUF-1 mask
+              kfifo_we_b    = 1'b1;
+              kfifo_wdata_b = {is_keypad_key(p2_apple_key[6:0]), ascii_rom_out[6:0]};
+              kbd_fifo_head <= (kbd_fifo_head + 4'd1) & 4'd7;
               kbd_fifo_count <= kbd_fifo_count + 4'd1;
 
-`ifdef DEBUG_ADB
-              $display("ADB: Setting K register: PS2=%03h Apple=%02h ASCII=%02h", p2_scancode, p2_apple_key, ascii_rom_out);
-`endif
               if (kbd_fifo_count == 4'd0) begin
-                K <= {1'b1, ascii_rom_out[6:0]};  // Set strobe bit + 7-bit ASCII
+                K <= {1'b1, ascii_rom_out[6:0]};
                 keypad_mod <= is_keypad_key(p2_apple_key[6:0]);
                 kbd_strobe <= 1'b1;
               end
             end
           end else if (srq_enable[kbd_dev_addr]) begin
-            // Raise keyboard SRQ for raw-event consumers (autopoll off & device SRQ enabled).
             kbd_srq_pending <= 1'b1;
           end
 
           if (kbd_r0_cnt < 5'd16) begin
-            kbd_r0_fifo[kbd_r0_head] <= {1'b0, p2_apple_key[6:0]};
+            r0_we_b    = 1'b1;
+            r0_wdata_b = {1'b0, p2_apple_key[6:0]};
             kbd_r0_head <= kbd_r0_head + 4'd1;
             kbd_r0_cnt  <= kbd_r0_cnt + 5'd1;
             device_data_pending[2] <= 8'h01;
@@ -1349,17 +1375,13 @@ always @(posedge CLK_14M) begin
         end
       end else begin
         // Key released
-`ifdef DEBUG_VERBOSE
-        $display("ADB: PS2 KEY UP: PS2=%03h (held=%03h held_flag=%0d)", p2_scancode, held_ps2_key, ps2_key_held);
-`endif
-        // Stop repeat if this was the held PS/2 key
         if (ps2_key_held && (p2_scancode == held_ps2_key)) begin
           ps2_key_held <= 1'b0;
           held_ps2_key <= 9'd0;
           held_apple_key <= 8'h7F;
           held_iie_char <= 8'd0;
           repeat_vbl_target <= 16'd0;
-          c025[3] <= 1'b0;  // Clear repeat function flag
+          c025[3] <= 1'b0;
         end
 
         if (p2_apple_key == 8'h35 && deskmgr_esc_held) begin
@@ -1368,47 +1390,43 @@ always @(posedge CLK_14M) begin
           flush_del_held <= 1'b0;
         end else begin
           if (kbd_r0_cnt < 5'd16) begin
-            kbd_r0_fifo[kbd_r0_head] <= {1'b1, p2_apple_key[6:0]};
+            r0_we_b    = 1'b1;
+            r0_wdata_b = {1'b1, p2_apple_key[6:0]};
             kbd_r0_head <= kbd_r0_head + 4'd1;
             kbd_r0_cnt  <= kbd_r0_cnt + 5'd1;
             device_data_pending[2] <= 8'h01;
           end
           if (!kbd_autopoll_active && srq_enable[kbd_dev_addr]) kbd_srq_pending <= 1'b1;
 
-          akd_held[p2_apple_key[6:0]] <= 1'b0;
+          akd_we    <= 1'b1;
+          akd_waddr <= p2_apple_key[6:0];
+          akd_wdata <= 16'd0;
+          if (p2_key_was_held && (akd_held_cnt != 7'd0))
+            akd_held_cnt <= akd_held_cnt - 7'd1;
+          if (p2_apple_key[6:0] == 7'h33)
+            del_33_held <= 1'b0;
           if (p2_apple_key[6:0] == akd_last_key)
             akd_last_released <= 1'b1;
         end
       end
     end
     
-    // Key repeat. Gate only on the ADB-side event register having been
-    // drained (device_data_pending[2] == 0) and on the VBL-count-based
-    // target time having been reached. We deliberately DO NOT gate on
-    // kbd_fifo_count here — the FIFO is consumed by the IIe $C000/$C010
-    // path, and a test that reads only the ADB TALK R0 path (e.g. the diag
-    // ADB keyboard test) wouldn't drain it, which would otherwise wedge
-    // repeat forever. We also use `>=` (with modulo-16 wraparound) rather
-    // than `==` so a missed cycle doesn't cost a full 60Hz-counter
-    // rollover. `repeat_delay_vbl == 0` means "no repeat" per ADB config.
-    // ADB key auto-repeat (autopoll-on / IIe $C000 path only). Suppressed when
-    // keyboard autopoll is OFF: SRQ raw-event consumers track held state from
-    // clean down/up transitions, and the byte-order fix already lets a single
-    // held "down" register (its key-state slot stays set until the up event).
-    if (ps2_key_held && !reset_key_down && kbd_autopoll_active &&
+    // ADB key auto-repeat (autopoll-on / IIe $C000 path only)
+    if (!p2_valid && !caps_rel_pending && !(ps2_key[10] != ps2_key_toggle_prev && ps2_key[8:0] == 9'h058 && ps2_key[9]) &&
+        ps2_key_held && !reset_key_down && kbd_autopoll_active &&
         device_data_pending[2] == 8'h00 &&
         repeat_delay_vbl != 8'd0 &&
         ((hz60_count - repeat_vbl_target) < 16'h8000)) begin
       if (held_apple_key != 8'h7F) begin
         if (kbd_r0_cnt < 5'd16) begin
-          kbd_r0_fifo[kbd_r0_head] <= {1'b0, held_apple_key[6:0]};
+          r0_we_b    = 1'b1;
+          r0_wdata_b = {1'b0, held_apple_key[6:0]};
           kbd_r0_head <= kbd_r0_head + 4'd1;
           kbd_r0_cnt  <= kbd_r0_cnt + 5'd1;
           device_data_pending[2] <= 8'h01;
         end
         valid_kbd <= 1'b1;
-        c025[3] <= 1'b1;                    // Report "repeat-active" on $C025 bit3
-        // Schedule the next repeat at the post-initial-delay rate.
+        c025[3] <= 1'b1;
         repeat_vbl_target <= hz60_count + {8'd0, repeat_rate_vbl};
       end
     end
@@ -1429,8 +1447,8 @@ always @(posedge CLK_14M) begin
       reg               c024_x_consuming_now;
 
       c024_x_consuming_now = (~strobe & strobe_prev & c024_was_read & valid_mouse_data & ~mouse_coord);
-      base_x = c024_x_consuming_now ? (mouse_acc_x - $signed({{4{mouse_emit_x[6]}}, mouse_emit_x})) : mouse_acc_x;
-      base_y = c024_x_consuming_now ? (mouse_acc_y - $signed({{4{mouse_emit_y[6]}}, mouse_emit_y})) : mouse_acc_y;
+      base_x = c024_x_consuming_now ? mouse_rem_x_w : mouse_acc_x;
+      base_y = c024_x_consuming_now ? mouse_rem_y_w : mouse_acc_y;
 
       // Full 9-bit signed PS/2 motion decode using sign bits ps2_mouse[4:5] and overflow bits [6:7]
       dx_in = ps2_mouse[6] ? (ps2_mouse[4] ? -12'sd255 : 12'sd255)
@@ -1680,7 +1698,8 @@ always @(posedge CLK_14M) begin
         8'h11: begin
           // SEND ADB KEYCODE (1 byte): bit 7 = up/down, bits 6:0 = ADB keycode (ascii_rom_out pre-read on CMD->CMD_EXEC)
           if (!cmd_data[7] && ascii_rom_out != 8'hFF && kbd_fifo_count < MAX_KBD_BUF[3:0]) begin
-            kbd_fifo[kbd_fifo_head[2:0]] <= {is_keypad_key(cmd_data[6:0]), ascii_rom_out[6:0]};
+            kfifo_we_b    = 1'b1;
+            kfifo_wdata_b = {is_keypad_key(cmd_data[6:0]), ascii_rom_out[6:0]};
             kbd_fifo_head <= (kbd_fifo_head + 4'd1) & 4'd7;
             kbd_fifo_count <= kbd_fifo_count + 4'd1;
             valid_kbd <= 1'b1;
@@ -1703,137 +1722,35 @@ always @(posedge CLK_14M) begin
           e2_50hz <= (cmd_data[7:0] != 8'h00);
         end
         8'h16, 8'h17, 8'h18: ; // ROM3 internal state toggles consumed cleanly
-        8'h48: begin
-          // RECEIVE BYTES ($48 + 1 raw ADB wire byte %AAAA_CC_RR)
-          reg [3:0] r_dev;
-          reg [1:0] r_cmd;
-          reg [1:0] r_reg;
-          r_dev = cmd_data[7:4];
-          r_cmd = cmd_data[3:2];
-          r_reg = cmd_data[1:0];
-          pending_data <= 3'd0;
-          if (r_cmd == 2'b11) begin
-            if (r_dev == kbd_dev_addr) begin
-              case (r_reg)
-                2'd0: if (kbd_r0_cnt > 5'd0) begin
-                  reg [7:0] ev0, ev1;
-                  ev0 = kbd_r0_fifo[kbd_r0_tail];
-                  ev1 = (kbd_r0_cnt >= 5'd2) ? kbd_r0_fifo[kbd_r0_tail + 4'd1] : 8'hFF;
-                  data <= {16'd0, ev0, ev1};
-                  pending_data <= 3'd2;
-                  if (kbd_r0_cnt >= 5'd2) begin
-                    kbd_r0_tail <= kbd_r0_tail + 4'd2;
-                    kbd_r0_cnt  <= kbd_r0_cnt - 5'd2;
-                    if (kbd_r0_cnt == 5'd2) begin
-                      device_data_pending[2] <= 8'h00;
-                      kbd_srq_pending <= 1'b0;
-                      if ((ev0[7] | ev1[7])) valid_kbd <= 1'b0;
-                    end
-                  end else begin
-                    kbd_r0_tail <= kbd_r0_tail + 4'd1;
-                    kbd_r0_cnt  <= 5'd0;
-                    device_data_pending[2] <= 8'h00;
-                    kbd_srq_pending <= 1'b0;
-                    if (ev0[7]) valid_kbd <= 1'b0;
-                  end
-                end
-                2'd2: begin
-                  data <= {16'd0,
-                           {~akd_held[7'h33], ~caps_lock_state, ~reset_key_down, ~ctrl_down,
-                            ~shift_down, ~option_down, ~cmd_down, 1'b1},
-                           {kbd_reg2_lo[7:2], (kbd_reg2_lo[1] & ~caps_lock_state), kbd_reg2_lo[0]}};
-                  pending_data <= 3'd2;
-                end
-                2'd3: begin
-                  data <= {16'd0, {2'b00, srq_enable[kbd_dev_addr], 1'b0, kbd_dev_addr}, kbd_handler_id};
-                  pending_data <= 3'd2;
-                end
-                default: ;
-              endcase
-            end else if (r_dev == mouse_dev_addr) begin
-              case (r_reg)
-                2'd0: if (device_data_pending[3] > 8'd0) begin
-                  reg signed [10:0] rem_x, rem_y;
-                  rem_x = mouse_acc_x - $signed({{4{mouse_emit_x[6]}}, mouse_emit_x});
-                  rem_y = mouse_acc_y - $signed({{4{mouse_emit_y[6]}}, mouse_emit_y});
-                  data <= {16'd0, {~mouse_btn0, mouse_emit_y}, {~mouse_btn1, mouse_emit_x}};
-                  pending_data <= 3'd2;
-                  mouse_acc_x <= rem_x;
-                  mouse_acc_y <= rem_y;
-                  device_registers[3][1] <= {~mouse_btn1, clamp_adb7(rem_x)};
-                  device_registers[3][0] <= {~mouse_btn0, clamp_adb7(rem_y)};
-                  if (rem_x == 11'sd0 && rem_y == 11'sd0) begin
-                    device_data_pending[3] <= 8'h00;
-                    valid_mouse_data <= 1'b0;
-                    mouse_srq_pending <= 1'b0;
-                  end
-                end
-                2'd3: begin
-                  data <= {16'd0, {2'b01, srq_enable[mouse_dev_addr], 1'b0, mouse_dev_addr}, mouse_handler_id};
-                  pending_data <= 3'd2;
-                end
-                default: ;
-              endcase
-            end
-          end
-          cmd_response_ready <= 1'b1;
-        end
-        8'h49: begin
-          // TRANSMIT 2 BYTES via $49 (wire_cmd in [23:16], MSB in [15:8], LSB in [7:0])
-          if (cmd_data[19:18] == 2'b10) begin
-            if (cmd_data[23:20] == kbd_dev_addr) begin
-              if (cmd_data[17:16] == 2'd2) kbd_reg2_lo <= cmd_data[7:0];
-              else if (cmd_data[17:16] == 2'd3) begin
-                if (cmd_data[7:0] == 8'h00 || cmd_data[7:0] == 8'hFE || cmd_data[7:0] == 8'hFD ||
-                    (cmd_data[7:0] >= 8'h01 && cmd_data[7:0] <= 8'h7F)) begin
-                  srq_enable[kbd_dev_addr] <= 1'b0;
-                  srq_enable[cmd_data[11:8]] <= cmd_data[13];
-                  kbd_dev_addr <= cmd_data[11:8];
-                  if (cmd_data[7:0] >= 8'h01 && cmd_data[7:0] <= 8'h7F)
-                    kbd_handler_id <= cmd_data[7:0];
-                end
-              end
-            end else if (cmd_data[23:20] == mouse_dev_addr && cmd_data[17:16] == 2'd3) begin
-              if (cmd_data[7:0] == 8'h00 || cmd_data[7:0] == 8'hFE || cmd_data[7:0] == 8'hFD ||
-                  (cmd_data[7:0] >= 8'h01 && cmd_data[7:0] <= 8'h7F)) begin
-                srq_enable[mouse_dev_addr] <= 1'b0;
-                srq_enable[cmd_data[11:8]] <= cmd_data[13];
-                mouse_dev_addr <= cmd_data[11:8];
-                if (cmd_data[7:0] >= 8'h01 && cmd_data[7:0] <= 8'h7F)
-                  mouse_handler_id <= cmd_data[7:0];
-              end
-            end
-          end
-        end
+        8'h48: ; // Handled by unified TALK block below
         8'h4A, 8'h4B, 8'h4C, 8'h4D, 8'h4E, 8'h4F: ; // Multi-byte raw ADB transmit consumed cleanly
         default: begin
-          // IIgs LISTEN / Transmit Two Bytes ($80-$BF = %10_rr_abcd, MSB=cmd_data[15:8], LSB=cmd_data[7:0])
-          if (cmd[7:6] == 2'b10) begin
-            if (cmd[3:0] == kbd_dev_addr) begin
-              device_registers[2][cmd[5:4]] <= cmd_data[15:8];
-              if (cmd[5:4] == 2'd2) begin
-                kbd_reg2_lo <= cmd_data[7:0];
-              end else if (cmd[5:4] == 2'd3) begin
-                if (cmd_data[7:0] == 8'h00 || cmd_data[7:0] == 8'hFE || cmd_data[7:0] == 8'hFD ||
-                    (cmd_data[7:0] >= 8'h01 && cmd_data[7:0] <= 8'h7F)) begin
-                  srq_enable[kbd_dev_addr] <= 1'b0;
-                  srq_enable[cmd_data[11:8]] <= cmd_data[13];
-                  kbd_dev_addr <= cmd_data[11:8];
-                  if (cmd_data[7:0] >= 8'h01 && cmd_data[7:0] <= 8'h7F)
-                    kbd_handler_id <= cmd_data[7:0];
-                end
+          // Unified LISTEN / Transmit Two Bytes ($49 raw wire byte + 2B, or $80-$BF = %10_rr_abcd + 2B)
+          reg       lis_ok;
+          reg [3:0] lis_dev;
+          reg [1:0] lis_reg;
+          reg       lis_r3_valid;
+          lis_ok  = (cmd == 8'h49) ? (cmd_data[19:18] == 2'b10) : (cmd[7:6] == 2'b10);
+          lis_dev = (cmd == 8'h49) ? cmd_data[23:20] : cmd[3:0];
+          lis_reg = (cmd == 8'h49) ? cmd_data[17:16] : cmd[5:4];
+          lis_r3_valid = (cmd_data[7:0] <= 8'h7F) || (cmd_data[7:0] == 8'hFD) || (cmd_data[7:0] == 8'hFE);
+          if (lis_ok) begin
+            if (lis_dev == kbd_dev_addr) begin
+              if (cmd != 8'h49) device_registers[2][lis_reg] <= cmd_data[15:8];
+              if (lis_reg == 2'd2) kbd_reg2_lo <= cmd_data[7:0];
+              else if ((lis_reg == 2'd3) && lis_r3_valid) begin
+                srq_enable[kbd_dev_addr] <= 1'b0;
+                srq_enable[cmd_data[11:8]] <= cmd_data[13];
+                kbd_dev_addr <= cmd_data[11:8];
+                if ((cmd_data[7:0] >= 8'h01) && (cmd_data[7:0] <= 8'h7F))
+                  kbd_handler_id <= cmd_data[7:0];
               end
-            end else if (cmd[3:0] == mouse_dev_addr) begin
-              if (cmd[5:4] == 2'd3) begin
-                if (cmd_data[7:0] == 8'h00 || cmd_data[7:0] == 8'hFE || cmd_data[7:0] == 8'hFD ||
-                    (cmd_data[7:0] >= 8'h01 && cmd_data[7:0] <= 8'h7F)) begin
-                  srq_enable[mouse_dev_addr] <= 1'b0;
-                  srq_enable[cmd_data[11:8]] <= cmd_data[13];
-                  mouse_dev_addr <= cmd_data[11:8];
-                  if (cmd_data[7:0] >= 8'h01 && cmd_data[7:0] <= 8'h7F)
-                    mouse_handler_id <= cmd_data[7:0];
-                end
-              end
+            end else if ((lis_dev == mouse_dev_addr) && (lis_reg == 2'd3) && lis_r3_valid) begin
+              srq_enable[mouse_dev_addr] <= 1'b0;
+              srq_enable[cmd_data[11:8]] <= cmd_data[13];
+              mouse_dev_addr <= cmd_data[11:8];
+              if ((cmd_data[7:0] >= 8'h01) && (cmd_data[7:0] <= 8'h7F))
+                mouse_handler_id <= cmd_data[7:0];
             end
           end
         end
@@ -1945,7 +1862,7 @@ always @(posedge CLK_14M) begin
 
               cmd <= din;
               cmd_timeout <= 16'd0;
-              cmd_data <= 72'd0;
+              cmd_data <= 64'd0;
               initial_cmd_len <= 4'd0;
               casez (din)
                 8'h01: begin
@@ -2071,6 +1988,7 @@ always @(posedge CLK_14M) begin
                   kbd_r0_head <= 4'd0;
                   kbd_r0_tail <= 4'd0;
                   kbd_r0_cnt  <= 5'd0;
+                  caps_rel_pending <= 1'b0;
                   kbd_srq_pending <= 1'b0;
                   mouse_srq_pending <= 1'b0;
                   valid_mouse_data <= 1'b0;
@@ -2102,6 +2020,7 @@ always @(posedge CLK_14M) begin
                     kbd_r0_head <= 4'd0;
                     kbd_r0_tail <= 4'd0;
                     kbd_r0_cnt  <= 5'd0;
+                    caps_rel_pending <= 1'b0;
                     kbd_srq_pending <= 1'b0;
                   end else if (din[3:0] == mouse_dev_addr) begin
                     device_data_pending[3] <= 8'h00;
@@ -2126,82 +2045,7 @@ always @(posedge CLK_14M) begin
                   initial_cmd_len <= 4'd2;
                   state <= CMD;
                 end
-                8'b11??????: begin
-                  // TALK / POLL DEVICE ($C0-$FF = %11_rr_abcd -> header $80|(len-1) + LSB..MSB)
-                  pending_data <= 3'd0;
-                  if (din[3:0] == kbd_dev_addr) begin
-                    case (din[5:4])
-                      2'd0: begin
-                        if (kbd_r0_cnt > 5'd0) begin
-                          reg [7:0] ev0, ev1;
-                          ev0 = kbd_r0_fifo[kbd_r0_tail];
-                          ev1 = (kbd_r0_cnt >= 5'd2) ? kbd_r0_fifo[kbd_r0_tail + 4'd1] : 8'hFF;
-                          data <= {16'd0, ev0, ev1};
-                          pending_data <= 3'd2;
-                          if (kbd_r0_cnt >= 5'd2) begin
-                            kbd_r0_tail <= kbd_r0_tail + 4'd2;
-                            kbd_r0_cnt  <= kbd_r0_cnt - 5'd2;
-                            if (kbd_r0_cnt == 5'd2) begin
-                              device_data_pending[2] <= 8'h00;
-                              kbd_srq_pending <= 1'b0;
-                              if ((ev0[7] | ev1[7])) valid_kbd <= 1'b0;
-                            end
-                          end else begin
-                            kbd_r0_tail <= kbd_r0_tail + 4'd1;
-                            kbd_r0_cnt  <= 5'd0;
-                            device_data_pending[2] <= 8'h00;
-                            kbd_srq_pending <= 1'b0;
-                            if (ev0[7]) valid_kbd <= 1'b0;
-                          end
-                        end
-                      end
-                      2'd1: ; // Keyboard R1: no data ($80)
-                      2'd2: begin
-                        // Keyboard R2: active-low modifier state (MSB) + LEDs (LSB)
-                        data <= {16'd0,
-                                 {~akd_held[7'h33], ~caps_lock_state, ~reset_key_down, ~ctrl_down,
-                                  ~shift_down, ~option_down, ~cmd_down, 1'b1},
-                                 {kbd_reg2_lo[7:2], (kbd_reg2_lo[1] & ~caps_lock_state), kbd_reg2_lo[0]}};
-                        pending_data <= 3'd2;
-                      end
-                      2'd3: begin
-                        // Keyboard R3: {00, srq_en, 0, addr} (MSB) + handler ID (LSB)
-                        data <= {16'd0, {2'b00, srq_enable[kbd_dev_addr], 1'b0, kbd_dev_addr}, kbd_handler_id};
-                        pending_data <= 3'd2;
-                      end
-                    endcase
-                  end else if (din[3:0] == mouse_dev_addr) begin
-                    case (din[5:4])
-                      2'd0: begin
-                        if (device_data_pending[3] > 8'd0) begin
-                          reg signed [10:0] rem_x, rem_y;
-                          rem_x = mouse_acc_x - $signed({{4{mouse_emit_x[6]}}, mouse_emit_x});
-                          rem_y = mouse_acc_y - $signed({{4{mouse_emit_y[6]}}, mouse_emit_y});
-                          // Mouse R0: MSB = {~btn0, dy}, LSB = {~btn1, dx} (returned LSB first for ROM $FC:DB58!)
-                          data <= {16'd0, {~mouse_btn0, mouse_emit_y}, {~mouse_btn1, mouse_emit_x}};
-                          pending_data <= 3'd2;
-                          mouse_acc_x <= rem_x;
-                          mouse_acc_y <= rem_y;
-                          device_registers[3][1] <= {~mouse_btn1, clamp_adb7(rem_x)};
-                          device_registers[3][0] <= {~mouse_btn0, clamp_adb7(rem_y)};
-                          if (rem_x == 11'sd0 && rem_y == 11'sd0) begin
-                            device_data_pending[3] <= 8'h00;
-                            valid_mouse_data <= 1'b0;
-                            mouse_srq_pending <= 1'b0;
-                            mouse_new_during_pair <= 1'b0;
-                          end
-                        end
-                      end
-                      2'd1, 2'd2: ; // Mouse R1/R2: no data ($80)
-                      2'd3: begin
-                        // Mouse R3: {01, srq_en, 0, addr} (MSB) + handler ID (LSB)
-                        data <= {16'd0, {2'b01, srq_enable[mouse_dev_addr], 1'b0, mouse_dev_addr}, mouse_handler_id};
-                        pending_data <= 3'd2;
-                      end
-                    endcase
-                  end
-                  cmd_response_ready <= 1'b1;
-                end
+                8'b11??????: ; // Handled by unified TALK block below
                 default: ;
               endcase
             end
@@ -2211,7 +2055,7 @@ always @(posedge CLK_14M) begin
               $display("ADB CMD state: din=0x%02h cmd=0x%02h cmd_len=%d initial_cmd_len=%d", din, cmd, cmd_len, initial_cmd_len);
 `endif
               if (cmd_len > 4'd0) begin
-                cmd_data[(cmd_len - 4'd1)*8 +: 8] <= din;
+                cmd_data <= {cmd_data[55:0], din};
                 cmd_len <= cmd_len - 4'd1;
               end
             end
@@ -2276,9 +2120,9 @@ always @(posedge CLK_14M) begin
         if (rw) begin
           dout <= K;  // Return current key with strobe bit
 
-          // GSplus-style key repeat: generate repeat on $C000 READ
+          // GSplus-style key repeat: generate repeat on $C000-$C00F READ
           // Only trigger on RISING edge of strobe to prevent multiple repeats per bus cycle
-          if (addr == 8'h00 && strobe && !strobe_prev && !K[7] && !p1_valid && !p2_valid && ps2_key_held && held_iie_char != 8'hFF && repeat_delay_vbl != 8'd0) begin
+          if (strobe && !strobe_prev && !K[7] && !p1_valid && !p2_valid && ps2_key_held && held_iie_char != 8'hFF && repeat_delay_vbl != 8'd0) begin
             if ($signed(hz60_count - repeat_vbl_target) >= 0) begin
               reg [7:0] dyn_rep_chr;
               dyn_rep_chr = (held_apple_key != 8'h7F) ? ascii_rom_out : held_iie_char;
@@ -2307,33 +2151,31 @@ always @(posedge CLK_14M) begin
           $display("ADB C010: K before clear = %02h, fifo_count=%d", K, kbd_fifo_count);
 `endif
           c010_processed_this_strobe <= 1'b1;  // Mark that we processed C010 this strobe transaction
-          K <= {1'b0, K[6:0]};  // Clear strobe bit
-          kbd_strobe <= 1'b0;  // Clear ADB strobe
           c025[3] <= 1'b0;  // Clear repeat function flag (GSplus: g_c025_val &= ~0x08)
 
-          // Advance FIFO to next character
-          if (kbd_fifo_count > 0) begin
+          // Advance FIFO to next character (accounting for same-cycle kfifo_we_b push)
+          if (kbd_fifo_count > 4'd0) begin
             kbd_fifo_tail <= (kbd_fifo_tail + 4'd1) & 4'd7;  // MAX_KBD_BUF-1 mask
-            kbd_fifo_count <= kbd_fifo_count - 1'd1;
+            kbd_fifo_count <= kbd_fifo_count - 4'd1 + {3'd0, kfifo_we_b};
 
-            // Load next character if available (kbd_fifo_count > 1 means there's another after this one)
-            if (kbd_fifo_count > 1) begin
-              // Next FIFO entry (already Apple IIe ASCII)
-              reg [7:0] next_char;
-              next_char = kbd_fifo[(kbd_fifo_tail + 1) % MAX_KBD_BUF];
-
-              // Load next character - duplicates are allowed (e.g., "tt")
-              K <= {1'b1, next_char[6:0]};
-              keypad_mod <= next_char[7];
+            if (kbd_fifo_count > 4'd1) begin
+              K <= {1'b1, kfifo_next_char[6:0]};
+              keypad_mod <= kfifo_next_char[7];
               kbd_strobe <= 1'b1;
               valid_kbd <= 1'b1;
-`ifdef DEBUG_ADB
-              $display("ADB C010: Loaded next FIFO char=%02h", next_char);
-`endif
+            end else if (kfifo_we_b) begin
+              K <= {1'b1, kfifo_wdata_b[6:0]};
+              keypad_mod <= kfifo_wdata_b[7];
+              kbd_strobe <= 1'b1;
+              valid_kbd <= 1'b1;
             end else begin
+              K <= {1'b0, K[6:0]};
+              kbd_strobe <= 1'b0;
               valid_kbd <= 1'b0;
             end
-          end else begin
+          end else if (!kfifo_we_b) begin
+            K <= {1'b0, K[6:0]};
+            kbd_strobe <= 1'b0;
             valid_kbd <= 1'b0;
           end
         end else if (cen & strobe & c010_processed_this_strobe) begin
@@ -2404,14 +2246,11 @@ always @(posedge CLK_14M) begin
         end else begin
           c024_y_latch <= {~mouse_btn0, mouse_emit_y};
           if (ps2_mouse[24] == ps2_mouse_toggle_prev) begin
-            reg signed [10:0] rem_x, rem_y;
-            rem_x = mouse_acc_x - $signed({{4{mouse_emit_x[6]}}, mouse_emit_x});
-            rem_y = mouse_acc_y - $signed({{4{mouse_emit_y[6]}}, mouse_emit_y});
-            mouse_acc_x <= rem_x;
-            mouse_acc_y <= rem_y;
-            device_registers[3][1] <= {~mouse_btn1, clamp_adb7(rem_x)};
-            device_registers[3][0] <= {~mouse_btn0, clamp_adb7(rem_y)};
-            mouse_new_during_pair <= (rem_x != 11'sd0) || (rem_y != 11'sd0);
+            mouse_acc_x <= mouse_rem_x_w;
+            mouse_acc_y <= mouse_rem_y_w;
+            device_registers[3][1] <= {~mouse_btn1, mouse_rem_clamp_x};
+            device_registers[3][0] <= {~mouse_btn0, mouse_rem_clamp_y};
+            mouse_new_during_pair <= (mouse_rem_x_w != 11'sd0) || (mouse_rem_y_w != 11'sd0);
           end
           mouse_coord <= 1'b1;
         end
@@ -2476,12 +2315,95 @@ always @(posedge CLK_14M) begin
       flush_read_with_pending <= 1'b0;
     end
 
+    // Unified TALK / Poll Device execution ($48 in CMD_EXEC or $C0-$FF direct write on $C026)
+    begin : blk_unified_talk
+      reg       talk_from_48, talk_from_c0, talk_ok;
+      reg [3:0] talk_dev;
+      reg [1:0] talk_reg;
+      talk_from_48 = (state == CMD_EXEC) && (cmd == 8'h48);
+      talk_from_c0 = (addr == 8'h26) && !rw && ((strobe & ~strobe_prev) | (strobe & ~rw & rw_prev)) &&
+                     ((state == IDLE) || (state == DATA)) && (din[7:6] == 2'b11);
+      talk_ok  = talk_from_48 ? (cmd_data[3:2] == 2'b11) : 1'b1;
+      talk_dev = talk_from_48 ? cmd_data[7:4] : din[3:0];
+      talk_reg = talk_from_48 ? cmd_data[1:0] : din[5:4];
+      if (talk_from_48 || talk_from_c0) begin
+        pending_data <= 3'd0;
+        if (talk_ok) begin
+          if (talk_dev == kbd_dev_addr) begin
+            case (talk_reg)
+              2'd0: if (kbd_r0_cnt > 5'd0) begin
+                data <= {16'd0, r0_ev0_w, r0_ev1_w};
+                pending_data <= 3'd2;
+                if (kbd_r0_cnt >= 5'd2) begin
+                  kbd_r0_tail <= kbd_r0_tail + 4'd2;
+                  kbd_r0_cnt  <= kbd_r0_cnt - 5'd2 + {4'd0, r0_we_b};
+                  if (!r0_we_b && (kbd_r0_cnt == 5'd2)) begin
+                    device_data_pending[2] <= 8'h00;
+                    kbd_srq_pending <= 1'b0;
+                    if (r0_ev0_w[7] | r0_ev1_w[7]) valid_kbd <= 1'b0;
+                  end
+                end else begin
+                  kbd_r0_tail <= kbd_r0_tail + 4'd1;
+                  kbd_r0_cnt  <= {4'd0, r0_we_b};
+                  if (!r0_we_b) begin
+                    device_data_pending[2] <= 8'h00;
+                    kbd_srq_pending <= 1'b0;
+                    if (r0_ev0_w[7]) valid_kbd <= 1'b0;
+                  end
+                end
+              end
+              2'd2: begin
+                data <= {16'd0,
+                         {~del_33_held, ~caps_lock_state, ~reset_key_down, ~ctrl_down,
+                          ~shift_down, ~option_down, ~cmd_down, 1'b1},
+                         {kbd_reg2_lo[7:2], (kbd_reg2_lo[1] & ~caps_lock_state), kbd_reg2_lo[0]}};
+                pending_data <= 3'd2;
+              end
+              2'd3: begin
+                data <= {16'd0, {2'b00, srq_enable[kbd_dev_addr], 1'b0, kbd_dev_addr}, kbd_handler_id};
+                pending_data <= 3'd2;
+              end
+              default: ;
+            endcase
+          end else if (talk_dev == mouse_dev_addr) begin
+            case (talk_reg)
+              2'd0: if (device_data_pending[3] > 8'd0) begin
+                data <= {16'd0, {~mouse_btn0, mouse_emit_y}, {~mouse_btn1, mouse_emit_x}};
+                pending_data <= 3'd2;
+                mouse_acc_x <= mouse_rem_x_w;
+                mouse_acc_y <= mouse_rem_y_w;
+                device_registers[3][1] <= {~mouse_btn1, mouse_rem_clamp_x};
+                device_registers[3][0] <= {~mouse_btn0, mouse_rem_clamp_y};
+                if ((mouse_rem_x_w == 11'sd0) && (mouse_rem_y_w == 11'sd0)) begin
+                  device_data_pending[3] <= 8'h00;
+                  valid_mouse_data <= 1'b0;
+                  mouse_srq_pending <= 1'b0;
+                  if (talk_from_c0) mouse_new_during_pair <= 1'b0;
+                end
+              end
+              2'd3: begin
+                data <= {16'd0, {2'b01, srq_enable[mouse_dev_addr], 1'b0, mouse_dev_addr}, mouse_handler_id};
+                pending_data <= 3'd2;
+              end
+              default: ;
+            endcase
+          end
+        end
+        cmd_response_ready <= 1'b1;
+      end
+    end
+
     // Update edge detection register on every cycle
     strobe_prev <= strobe;
     rw_prev <= rw;  // Track read/write transitions
 
     // Note: removed noisy ADB_STATE_TRACK debug output
   end
+
+  if (r0_we_b)
+    kbd_r0_fifo[kbd_r0_head] <= r0_wdata_b;
+  if (kfifo_we_b)
+    kbd_fifo[kbd_fifo_head[2:0]] <= kfifo_wdata_b;
 end
 
 endmodule

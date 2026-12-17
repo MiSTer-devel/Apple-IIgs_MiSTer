@@ -358,8 +358,8 @@ module iwm_woz (
             // Mode register write: any odd offset ($C0E1..$C0EF) with Q7=1, Q6=1, !immediate_iwm_active.
             if (is_mode_write_access) begin
                 mode_reg <= {3'b000, D_IN[4:0]};
-`ifndef SYNTHESIS
-                // Always log mode writes: smartport_mode_sense (= !mode[3] && mode[1])
+`ifdef DEBUG_VERBOSE
+                // Log mode writes: smartport_mode_sense (= !mode[3] && mode[1])
                 // suppresses ALL 5.25" flux at the mux — a wrong value here wedges boots.
                 $display("IWM_WOZ: MODE_REG <= %02h (D_IN=%02h q6=%0d q7=%0d A=%04h)", {3'b000, D_IN[4:0]}, D_IN, immediate_q6, immediate_q7, A);
 `endif

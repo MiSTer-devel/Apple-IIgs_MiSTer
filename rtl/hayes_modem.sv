@@ -175,7 +175,7 @@ module hayes_modem #(
         M_EMIT_RESP    = 5'd15,
         M_Z_STORE      = 5'd16;
 
-    reg [4:0] m_state;
+    (* syn_encoding = "user" *) reg [4:0] m_state;
     reg [4:0] m_after_emit;
     reg       was_online_cmd;
 
@@ -338,7 +338,7 @@ module hayes_modem #(
         DISC_NODIALTONE = 3'd6,
         DISC_BUSY       = 3'd7;
 
-    reg [2:0]  disc_reason;
+    (* syn_encoding = "user" *) reg [2:0]  disc_reason;
     reg [23:0] tx_chars;
     reg [23:0] rx_chars;
     reg [7:0]  retrains_cnt;
@@ -1694,7 +1694,7 @@ module hayes_modem #(
         EM_ABORT_LF    = 5'd18,
         EM_Z_ONE_LEN   = 5'd19;
 
-    reg [4:0]  em_state;
+    (* syn_encoding = "user" *) reg [4:0]  em_state;
     reg        screen_paused;
     reg [11:0] rom_pc;
     reg        rom_wait;
@@ -1759,7 +1759,7 @@ module hayes_modem #(
     // 6. Command Buffer, Profile Copy, Phonebook & Dial Translator Registers
     // =========================================================================
     reg [7:0]  cmd_h0, cmd_h1, cmd_h2;
-    reg [1:0]  last_wr_step;
+    (* syn_encoding = "user" *) reg [1:0]  last_wr_step;
     reg [5:0]  last_wr_idx;
     reg [7:0]  last_wr_byte;
 
@@ -1767,7 +1767,7 @@ module hayes_modem #(
     reg        use_last_buf;
     reg [6:0]  parse_idx;
     reg        prev_was_a;
-    reg [1:0]  pf_step;
+    (* syn_encoding = "user" *) reg [1:0]  pf_step;
     reg [7:0]  cur_cmd_ch;
     reg [7:0]  nxt_cmd_ch;
     wire [7:0] nx2_cmd_ch = state_q;
@@ -1784,7 +1784,7 @@ module hayes_modem #(
     reg        z_store_from_last;
     reg [5:0]  z_store_len;
     reg [5:0]  z_store_idx;
-    reg [1:0]  z_store_step;
+    (* syn_encoding = "user" *) reg [1:0]  z_store_step;
 
     // Dial pre-scan & translator registers
     reg [2:0]  dpre_stage;
@@ -1811,12 +1811,18 @@ module hayes_modem #(
     reg [7:0]  last_dial_raw0, last_dial_raw1;
 
     function automatic [7:0] to_upper(input [7:0] c);
-        to_upper = (c >= "a" && c <= "z") ? (c - 8'h20) : c;
+        to_upper = (c >= "a" && c <= "z") ? (c & 8'hDF) : c;
     endfunction
     function automatic is_digit(input [7:0] c);
         is_digit = (c >= "0" && c <= "9");
     endfunction
-    wire [7:0] cur_cmd_up = to_upper(cur_cmd_ch);
+    wire [7:0]  cur_cmd_up   = to_upper(cur_cmd_ch);
+    wire [7:0]  nxt_cmd_up   = to_upper(nxt_cmd_ch);
+    wire [7:0]  nx2_cmd_up   = to_upper(nx2_cmd_ch);
+    wire [6:0]  parse_idx_p1 = parse_idx + 7'd1;
+    wire [6:0]  parse_idx_p2 = parse_idx + 7'd2;
+    wire [6:0]  parse_idx_p3 = parse_idx + 7'd3;
+    wire [11:0] rom_pc_next  = rom_pc + 12'd1;
 
     reg  [7:0] dial_cur_raw;
     wire [7:0] dial_nxt_raw = state_q;
@@ -1828,14 +1834,15 @@ module hayes_modem #(
     reg [5:0]  parse_sreg_idx;
     reg [2:0]  parse_bit_idx;
     reg        parse_sreg_rd_mode; // 0 = ATSr?, 1 = ATSr.b?
-    reg [4:0]  parse_substate;
+    (* syn_encoding = "user" *) reg [4:0]  parse_substate;
+    reg        dial_from_z;
 
     // Unified state_ram read address mux
     always @(*) begin
         state_raddr = {3'b000, use_last_buf, parse_idx[5:0]};
         case (m_state)
             M_PROF_COPY: begin
-                state_raddr = prof_src_base + {4'd0, prof_copy_idx};
+                state_raddr = {prof_src_base[9:6], prof_copy_idx};
             end
             M_PARSE_CMD: begin
                 if (parse_substate == 5'd18 || parse_substate == 5'd24) begin
@@ -1861,10 +1868,8 @@ module hayes_modem #(
                     state_raddr = {3'b000, use_last_buf, dpre_scan_idx[5:0]};
             end
             M_DIAL_SCAN: begin
-                state_raddr = {3'b000, use_last_buf, parse_idx[5:0]};
-            end
-            M_DIAL_LOAD_Z: begin
-                state_raddr = 10'h280 + {2'b00, dpre_z_slot, z_load_idx};
+                state_raddr = dial_from_z ? {2'b11, dpre_z_slot, z_load_idx}
+                                          : {3'b000, use_last_buf, parse_idx[5:0]};
             end
             M_DIAL_BUILD: begin
                 if (pf_step == 2'd0)
@@ -1893,14 +1898,14 @@ module hayes_modem #(
         TN_SB_BODY = 3'd4,
         TN_SB_IAC  = 3'd5;
 
-    reg [2:0] tn_state;
+    (* syn_encoding = "user" *) reg [2:0] tn_state;
     reg [7:0] tn_verb;
     reg [7:0] tn_sb_opt;
     reg       tn_ttype_send;
     reg       tn_rem_bin, tn_rem_echo, tn_rem_sga;
     reg       tn_loc_bin, tn_loc_sga, tn_loc_ttype, tn_loc_naws;
 
-    reg [1:0] tn_kind;
+    (* syn_encoding = "user" *) reg [1:0] tn_kind;
     reg [3:0] tn_idx;
     reg [7:0] tn_rverb, tn_ropt;
 
@@ -1943,16 +1948,16 @@ module hayes_modem #(
     end
 
     /* verilator lint_off WIDTHTRUNC */
-    localparam [27:0] ONE_SEC_TICKS     = GUARD_TICKS;
-    localparam [27:0] SLASH_TICKS       = (GUARD_TICKS >> 3);
-    localparam [27:0] TICKS_20MS        = (GUARD_TICKS >= 50) ? (GUARD_TICKS / 50) : 1;
-    localparam [27:0] BOOT_SETTLE_TICKS = (GUARD_TICKS >> 5);
+    localparam [27:0] ONE_SEC_TICKS     = 28'(GUARD_TICKS);
+    localparam [27:0] SLASH_TICKS       = 28'(GUARD_TICKS >> 3);
+    localparam [27:0] TICKS_20MS        = 28'((GUARD_TICKS >= 50) ? (GUARD_TICKS / 50) : 1);
+    localparam [27:0] BOOT_SETTLE_TICKS = 28'(GUARD_TICKS >> 5);
 `ifdef SIMULATION
-    localparam [27:0] HANGUP_HOLD_TICKS = (GUARD_TICKS == 14318181) ? 715909 : (GUARD_TICKS / 6);
+    localparam [27:0] HANGUP_HOLD_TICKS = 28'((GUARD_TICKS == 14318181) ? 715909 : (GUARD_TICKS / 6));
 `else
-    localparam [27:0] HANGUP_HOLD_TICKS = (GUARD_TICKS == 14318181) ? 17897726 : (GUARD_TICKS / 6);
+    localparam [27:0] HANGUP_HOLD_TICKS = 28'((GUARD_TICKS == 14318181) ? 17897726 : (GUARD_TICKS / 6));
 `endif
-    localparam [27:0] RING_HOLD_TICKS   = RING_TICKS;
+    localparam [27:0] RING_HOLD_TICKS   = 28'(RING_TICKS);
     /* verilator lint_on WIDTHTRUNC */
 
     reg [27:0] guard_pre;
@@ -2029,128 +2034,81 @@ module hayes_modem #(
 
     wire _unused_clk_hz = &{1'b0, CLK_HZ[31:0], scc_uart_setup[30], scc_uart_setup[27]};
 
+    reg        wram_req_b;
+    reg [9:0]  wram_addr_b;
+    reg [7:0]  wram_data_b;
+    reg        bcd_req_b;
+    reg [23:0] bcd_val_b;
+    reg [3:0]  bcd_zpad_b;
+    reg [3:0]  bcd_spad_b;
+    reg [4:0]  bcd_ret_b;
+    reg        emit_req_b;
+    reg [4:0]  emit_code_b;
+    reg [4:0]  emit_next_b;
+    reg [4:0]  emit_go_b;
+    reg        rst_stats_req_b;
+
     task write_state_ram(input [9:0] addr, input [7:0] data);
         begin
-            state_we    <= 1'b1;
-            state_waddr <= addr;
-            state_wdata <= data;
-            if (addr[9:6] == 4'h4) begin
-                case (addr[5:0])
-                    6'd0:  s0  <= data;
-                    6'd1:  s1  <= data;
-                    6'd2:  s2  <= data;
-                    6'd3:  s3  <= data;
-                    6'd4:  s4  <= data;
-                    6'd5:  s5  <= data;
-                    6'd7:  s7  <= data;
-                    6'd8:  s8  <= data;
-                    6'd12: s12 <= data;
-                    6'd13: s13 <= data;
-                    6'd14: s14 <= data;
-                    6'd18: s18 <= data;
-                    6'd19: s19 <= data;
-                    6'd22: s22 <= data;
-                    6'd23: s23 <= data;
-                    6'd27: s27 <= data;
-                    6'h30: begin
-                        cfg_b       <= data[0];
-                        cfg_c       <= data[1];
-                        cfg_echo    <= data[2];
-                        cfg_f       <= data[3];
-                        cfg_k       <= data[4];
-                        cfg_n       <= data[5];
-                        cfg_pulse   <= data[6];
-                        cfg_verbose <= data[7];
-                    end
-                    6'h31: begin
-                        cfg_l     <= data[1:0];
-                        cfg_m     <= data[3:2];
-                        cfg_quiet <= data[5:4];
-                        cfg_w     <= data[7:6];
-                    end
-                    6'h32: begin
-                        cfg_x      <= data[2:0];
-                        cfg_y      <= data[3];
-                        cfg_telnet <= data[4];
-                        cfg_cid    <= data[6:5];
-                    end
-                    6'h33: begin
-                        cfg_amp_a <= data[1:0];
-                        cfg_amp_b <= data[3:2];
-                        cfg_amp_c <= data[4];
-                        cfg_amp_d <= data[6:5];
-                        cfg_amp_l <= data[7];
-                    end
-                    6'h34: begin
-                        cfg_amp_g <= data[1:0];
-                        cfg_amp_h <= data[3:2];
-                        cfg_amp_k <= data[5:4];
-                        cfg_amp_r <= data[7:6];
-                    end
-                    6'h35: begin
-                        cfg_amp_i <= data[2:0];
-                        cfg_amp_m <= data[5:3];
-                        cfg_amp_p <= data[6];
-                        cfg_amp_s <= data[7];
-                    end
-                    6'h36: begin
-                        cfg_amp_n <= data[3:0];
-                        cfg_amp_u <= data[7:4];
-                    end
-                    6'h37: begin
-                        cfg_amp_x <= data[1:0];
-                        cfg_amp_y <= data[3:2];
-                    end
-                    default: ;
-                endcase
-            end
+            wram_req_b  = 1'b1;
+            wram_addr_b = addr;
+            wram_data_b = data;
         end
     endtask
 
     task start_bcd(input [23:0] val, input [3:0] zpad, input [3:0] spad, input [4:0] ret_st);
         begin
-            bcd_acc       <= 32'd0;
-            bcd_sh        <= val;
-            bcd_bit       <= 5'd24;
-            bcd_zero_pad  <= zpad;
-            bcd_space_pad <= spad;
-            bcd_ret_state <= ret_st;
-            em_state      <= EM_BCD_RUN;
+            bcd_req_b  = 1'b1;
+            bcd_val_b  = val;
+            bcd_zpad_b = zpad;
+            bcd_spad_b = spad;
+            bcd_ret_b  = ret_st;
+        end
+    endtask
+
+    task start_emit_to(input [4:0] code, input [4:0] next_st, input [4:0] go_st);
+        begin
+            emit_req_b  = 1'b1;
+            emit_code_b = code;
+            emit_next_b = next_st;
+            emit_go_b   = go_st;
         end
     endtask
 
     task start_emit(input [4:0] code, input [4:0] next_st);
         begin
-            resp_code     <= code;
-            m_after_emit  <= next_st;
-            em_state      <= EM_START;
-            screen_paused <= 1'b0;
-            m_state       <= M_EMIT_RESP;
+            start_emit_to(code, next_st, M_EMIT_RESP);
         end
     endtask
 
     task reset_call_stats;
         begin
-            tx_chars      <= 24'd0;
-            rx_chars      <= 24'd0;
-            retrains_cnt  <= 8'd0;
-            tx_xoff_sent  <= 1'b0;
-            dte_rx_xoff_hold <= 1'b0;
-            inact_tick_cnt <= 28'd0;
-            inact_sec_cnt  <= 6'd0;
-            inact_min_cnt  <= 8'd0;
-            if (!cfg_k) begin
-                call_tick_cnt <= 28'd0;
-                call_hh       <= 7'd0;
-                call_mm       <= 6'd0;
-                call_ss       <= 6'd0;
-            end
+            rst_stats_req_b = 1'b1;
         end
     endtask
+
+    wire [23:0] em_rate_val   = rate_to_val((text_rom_q == TOK_LIVE_BAUD) ? scc_rate_id : eff_rate_id);
+    wire [23:0] em_blk_src    = (text_rom_q == TOK_TX_BLKS) ? tx_chars : rx_chars;
+    wire [17:0] em_blks_18    = {1'b0, em_blk_src[23:7]} + {17'd0, |em_blk_src[6:0]};
+
     // =========================================================================
     // 8. Main Synchronous Control Loop
     // =========================================================================
     always @(posedge clk) begin
+        wram_req_b      = 1'b0;
+        wram_addr_b     = 10'd0;
+        wram_data_b     = 8'd0;
+        bcd_req_b       = 1'b0;
+        bcd_val_b       = 24'd0;
+        bcd_zpad_b      = 4'd0;
+        bcd_spad_b      = 4'd0;
+        bcd_ret_b       = EM_START;
+        emit_req_b      = 1'b0;
+        emit_code_b     = R_NONE;
+        emit_next_b     = M_CMD_IDLE;
+        emit_go_b       = M_EMIT_RESP;
+        rst_stats_req_b = 1'b0;
+
         dte_tx_wr  <= 1'b0;
         hps_tx_wr  <= 1'b0;
         rx_push    <= 1'b0;
@@ -2184,6 +2142,7 @@ module hayes_modem #(
             dial_raw0           <= 8'h00;
             dial_raw1           <= 8'h00;
             dial_short_mode     <= 1'b0;
+            dial_from_z         <= 1'b0;
             last_dial_len       <= 7'd0;
             last_dial_alpha     <= 1'b0;
             last_dial_dot       <= 1'b0;
@@ -2281,7 +2240,7 @@ module hayes_modem #(
 
             // Live 1 Hz HH:MM:SS call duration timer (0 dividers!)
             if (call_connected) begin
-                if (call_tick_cnt + 28'd1 >= ONE_SEC_TICKS) begin
+                if (call_tick_cnt >= (ONE_SEC_TICKS - 28'd1)) begin
                     call_tick_cnt <= 28'd0;
                     if (call_ss == 6'd59) begin
                         call_ss <= 6'd0;
@@ -2339,19 +2298,15 @@ module hayes_modem #(
                     was_online_cmd   <= 1'b0;
                     disc_reason      <= DISC_DTR;
                     state_timer      <= 28'd0;
-                    m_after_emit     <= M_CMD_IDLE;
-                    resp_code        <= R_NO_CARRIER;
-                    em_state         <= EM_START;
-                    screen_paused    <= 1'b0;
                     if (cfg_amp_d == 2'd3) begin
                         prof_src_base    <= nv_y_sel ? 10'h180 : 10'h140;
                         prof_dst_base    <= 10'h100;
                         prof_copy_idx    <= 6'd0;
                         prof_copy_step   <= 1'b0;
                         prof_after_state <= M_HANGUP_PULSE;
-                        m_state          <= M_PROF_COPY;
+                        start_emit_to(R_NO_CARRIER, M_CMD_IDLE, M_PROF_COPY);
                     end else begin
-                        m_state <= M_HANGUP_PULSE;
+                        start_emit_to(R_NO_CARRIER, M_CMD_IDLE, M_HANGUP_PULSE);
                     end
                 end
             end
@@ -2499,11 +2454,7 @@ module hayes_modem #(
                             rx_pop_pending   <= 1'b0;
                             hps_dtr_n        <= 1'b1;
                             state_timer      <= 28'd0;
-                            m_after_emit     <= M_CMD_IDLE;
-                            resp_code        <= R_NO_CARRIER;
-                            em_state         <= EM_START;
-                            screen_paused    <= 1'b0;
-                            m_state          <= M_HANGUP_PULSE;
+                            start_emit_to(R_NO_CARRIER, M_CMD_IDLE, M_HANGUP_PULSE);
                         end else begin
                             nc_match_idx <= nc_match_idx + 4'd1;
                         end
@@ -2647,14 +2598,14 @@ module hayes_modem #(
                         if (prof_src_base == 10'h100) begin
                             // Saving Active -> NVRAM0/1: zero S01 and pack live cfg_* into 0x30..0x37
                             if (prof_copy_idx == 6'd1)
-                                write_state_ram(prof_dst_base + {4'd0, prof_copy_idx}, 8'd0);
+                                write_state_ram({prof_dst_base[9:6], prof_copy_idx}, 8'd0);
                             else if (prof_copy_idx >= 6'h30 && prof_copy_idx <= 6'h37)
-                                write_state_ram(prof_dst_base + {4'd0, prof_copy_idx}, pack_active_cfg(prof_copy_idx[2:0]));
+                                write_state_ram({prof_dst_base[9:6], prof_copy_idx}, pack_active_cfg(prof_copy_idx[2:0]));
                             else
-                                write_state_ram(prof_dst_base + {4'd0, prof_copy_idx}, state_q);
+                                write_state_ram({prof_dst_base[9:6], prof_copy_idx}, state_q);
                         end else begin
                             // Loading NVRAM/Factory -> Active (write_state_ram auto-unpacks live s* & cfg_*)
-                            write_state_ram(prof_dst_base + {4'd0, prof_copy_idx},
+                            write_state_ram({prof_dst_base[9:6], prof_copy_idx},
                                             (prof_copy_idx == 6'd1) ? 8'd0 : state_q);
                         end
                         if (prof_copy_idx == 6'd63) begin
@@ -2697,7 +2648,7 @@ module hayes_modem #(
                         is_answer_mode <= 1'b0;
                         // S18 Test Timer auto-termination for &T8 command-mode self-test
                         if ((cfg_amp_t == 4'd8 || cfg_amp_t == 4'd7) && (s18 != 8'd0) && !dte_rx_stb) begin
-                            if (test_tick_cnt + 28'd1 >= ONE_SEC_TICKS) begin
+                            if (test_tick_cnt >= (ONE_SEC_TICKS - 28'd1)) begin
                                 test_tick_cnt <= 28'd0;
                                 if (test_sec_cnt + 8'd1 >= s18) begin
                                     cfg_amp_t      <= 4'd0;
@@ -2726,10 +2677,7 @@ module hayes_modem #(
                         if (!listen_enable || dte_dtr_busy_out) begin
                             hps_dtr_n    <= 1'b1;
                             state_timer  <= 28'd0;
-                            m_after_emit <= M_CMD_IDLE;
-                            resp_code    <= R_NONE;
-                            em_state     <= EM_START;
-                            m_state      <= M_HANGUP_PULSE;
+                            start_emit_to(R_NONE, M_CMD_IDLE, M_HANGUP_PULSE);
                         end else begin
                             dtr_hold_timer <= 28'd0;
                             hps_dtr_n      <= 1'b0;
@@ -2883,10 +2831,7 @@ module hayes_modem #(
                                 is_answer_mode <= 1'b0;
                                 hps_dtr_n      <= 1'b1;
                                 state_timer    <= 28'd0;
-                                m_after_emit   <= M_CMD_IDLE;
-                                resp_code      <= R_OK;
-                                em_state       <= EM_START;
-                                m_state        <= M_HANGUP_PULSE;
+                                start_emit_to(R_OK, M_CMD_IDLE, M_HANGUP_PULSE);
                             end else begin
                                 cmd_len <= 7'd0;
                             end
@@ -2905,10 +2850,7 @@ module hayes_modem #(
                             s1             <= 8'd0;
                             is_answer_mode <= 1'b0;
                             hps_dtr_n      <= 1'b1;
-                            m_after_emit   <= M_CMD_IDLE;
-                            resp_code      <= R_NONE;
-                            em_state       <= EM_START;
-                            m_state        <= M_HANGUP_PULSE;
+                            start_emit_to(R_NONE, M_CMD_IDLE, M_HANGUP_PULSE);
                         end else begin
                             s1 <= s1 + 8'd1;
                             if (s0 != 8'd0 && !dte_dtr_busy_out && (s1 + 8'd1) >= s0) begin
@@ -2963,32 +2905,45 @@ module hayes_modem #(
                     end else begin
                         pf_step <= 2'd0;
                         if (parse_idx < active_len && cur_cmd_ch == " " && parse_substate != 5'd15) begin
-                            parse_idx <= parse_idx + 7'd1;
+                            parse_idx <= parse_idx_p1;
+                        end else if ((parse_substate == 5'd1  || parse_substate == 5'd12 || parse_substate == 5'd16 ||
+                                      parse_substate == 5'd17 || parse_substate == 5'd19 || parse_substate == 5'd20 ||
+                                      parse_substate == 5'd26) &&
+                                     (parse_idx < active_len) && is_digit(cur_cmd_ch)) begin
+                            parse_num       <= parse_num_x10 + {12'd0, cur_cmd_ch[3:0]};
+                            parse_has_digit <= 1'b1;
+                            parse_idx       <= parse_idx_p1;
                         end else if (parse_substate == 5'd0) begin
                             if (parse_idx >= active_len) begin
-                                cmd_len      <= 7'd0;
-                                m_after_emit <= was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE;
-                                resp_code    <= pending_resp_code;
-                                em_state     <= EM_START;
-                                screen_paused <= 1'b0;
-                                m_state      <= do_hangup_req ? M_HANGUP_PULSE : M_EMIT_RESP;
+                                start_emit_to(pending_resp_code,
+                                              was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE,
+                                              do_hangup_req ? M_HANGUP_PULSE : M_EMIT_RESP);
                             end else begin
                                 case (cur_cmd_up)
-                                    ";", ",": parse_idx <= parse_idx + 7'd1;
+                                    ";", ",": parse_idx <= parse_idx_p1;
                                     "$": begin
-                                        parse_idx         <= parse_idx + 7'd1;
+                                        parse_idx         <= parse_idx_p1;
                                         pending_resp_code <= R_HELP_BASIC;
                                     end
                                     "D": begin
-                                        parse_idx      <= parse_idx + 7'd1;
+                                        parse_idx      <= parse_idx_p1;
                                         dpre_stage     <= 3'd0;
                                         pf_step        <= 2'd0;
                                         cmd_len        <= 7'd0;
+                                        dial_from_z    <= 1'b0;
+                                        dial_rlen       <= 7'd0;
+                                        dial_has_alpha  <= 1'b0;
+                                        dial_has_dot    <= 1'b0;
+                                        dial_has_colon  <= 1'b0;
+                                        dial_sep_cnt    <= 4'd0;
+                                        dial_comma_cnt  <= 4'd0;
+                                        dial_slash_cnt  <= 4'd0;
+                                        dial_wait_quiet <= 1'b0;
+                                        dial_semi       <= 1'b0;
                                         is_answer_mode <= 1'b0;
                                         m_state        <= M_DIAL_PRE;
                                     end
                                     "A": begin
-                                        cmd_len        <= 7'd0;
                                         s1             <= 8'd0;
                                         is_answer_mode <= 1'b1;
                                         guard_pre      <= 28'd0;
@@ -3005,18 +2960,18 @@ module hayes_modem #(
                                             start_emit(R_NO_CARRIER, M_CMD_IDLE);
                                         end
                                     end
-                                    "P": begin cfg_pulse <= 1'b1; parse_idx <= parse_idx + 7'd1; end
-                                    "T": begin cfg_pulse <= 1'b0; parse_idx <= parse_idx + 7'd1; end
+                                    "P": begin cfg_pulse <= 1'b1; parse_idx <= parse_idx_p1; end
+                                    "T": begin cfg_pulse <= 1'b0; parse_idx <= parse_idx_p1; end
                                     "N": begin
-                                        if (parse_idx + 7'd2 < active_len &&
-                                            to_upper(nxt_cmd_ch) == "E" && to_upper(nx2_cmd_ch) == "T") begin
-                                            parse_idx       <= parse_idx + 7'd3;
+                                        if (parse_idx_p2 < active_len &&
+                                            nxt_cmd_up == "E" && nx2_cmd_up == "T") begin
+                                            parse_idx       <= parse_idx_p3;
                                             parse_cmd_let   <= "t";
                                             parse_num       <= 16'd0;
                                             parse_has_digit <= 1'b0;
                                             parse_substate  <= 5'd1;
                                         end else begin
-                                            parse_idx       <= parse_idx + 7'd1;
+                                            parse_idx       <= parse_idx_p1;
                                             parse_cmd_let   <= "N";
                                             parse_num       <= 16'd0;
                                             parse_has_digit <= 1'b0;
@@ -3024,55 +2979,50 @@ module hayes_modem #(
                                         end
                                     end
                                     "B", "C", "E", "F", "H", "I", "K", "L", "M", "O", "Q", "V", "W", "X", "Y", "Z": begin
-                                        parse_idx       <= parse_idx + 7'd1;
+                                        parse_idx       <= parse_idx_p1;
                                         parse_cmd_let   <= cur_cmd_up;
                                         parse_num       <= 16'd0;
                                         parse_has_digit <= 1'b0;
                                         parse_substate  <= 5'd1;
                                     end
                                     "S": begin
-                                        if (parse_idx + 7'd1 < active_len && nxt_cmd_ch == "$") begin
-                                            parse_idx         <= parse_idx + 7'd2;
+                                        if (parse_idx_p1 < active_len && nxt_cmd_ch == "$") begin
+                                            parse_idx         <= parse_idx_p2;
                                             pending_resp_code <= R_HELP_SREG;
                                         end else begin
-                                            parse_idx       <= parse_idx + 7'd1;
+                                            parse_idx       <= parse_idx_p1;
                                             parse_num       <= 16'd0;
                                             parse_has_digit <= 1'b0;
                                             parse_substate  <= 5'd16;
                                         end
                                     end
-                                    "&": begin parse_idx <= parse_idx + 7'd1; parse_substate <= 5'd11; end
-                                    "#": begin parse_idx <= parse_idx + 7'd1; parse_substate <= 5'd21; end
+                                    "&": begin parse_idx <= parse_idx_p1; parse_substate <= 5'd11; end
+                                    "#": begin parse_idx <= parse_idx_p1; parse_substate <= 5'd21; end
                                     8'h5C, "%": begin
-                                        parse_idx      <= (parse_idx + 7'd1 < active_len) ? (parse_idx + 7'd2) : active_len;
+                                        parse_idx      <= (parse_idx_p1 < active_len) ? (parse_idx_p2) : active_len;
                                         parse_substate <= 5'd22;
                                     end
                                     "+": begin
-                                        parse_idx      <= parse_idx + 7'd1;
+                                        parse_idx      <= parse_idx_p1;
                                         parse_substate <= 5'd23;
                                     end
                                     default: begin
-                                        cmd_len <= 7'd0;
                                         start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                     end
                                 endcase
                             end
                         end else if (parse_substate == 5'd1) begin
                             // Unified numeric collector & dispatcher for basic commands
-                            if (parse_idx < active_len && is_digit(cur_cmd_ch)) begin
-                                parse_num       <= parse_num_x10 + {12'd0, cur_cmd_ch[3:0]};
-                                parse_has_digit <= 1'b1;
-                                parse_idx       <= parse_idx + 7'd1;
-                            end else begin
+                            begin
                                 case (parse_cmd_let)
                                     "B": if (parse_num <= 16'd1) begin cfg_b <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "C": if (parse_num <= 16'd1) begin cfg_c <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "E": if (parse_num <= 16'd1) begin cfg_echo <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "F": if (parse_num <= 16'd1) begin cfg_f <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "H": begin
                                         if (parse_num == 16'd0) begin
                                             if (was_online_cmd || hps_carrier || cfg_amp_t == 4'd1 || cfg_amp_t == 4'd3)
@@ -3087,13 +3037,11 @@ module hayes_modem #(
                                             off_hook       <= 1'b1;
                                             parse_substate <= 5'd0;
                                         end else begin
-                                            cmd_len <= 7'd0;
                                             start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                         end
                                     end
                                     "I": begin
                                         if (parse_num > 16'd11) begin
-                                            cmd_len <= 7'd0;
                                             start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                         end else begin
                                             case (parse_num[3:0])
@@ -3113,51 +3061,46 @@ module hayes_modem #(
                                         end
                                     end
                                     "K": if (parse_num <= 16'd1) begin cfg_k <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "L": if (parse_num <= 16'd3) begin cfg_l <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "M": if (parse_num <= 16'd3) begin cfg_m <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "N": if (parse_num <= 16'd1) begin cfg_n <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "t": if (parse_num <= 16'd1) begin cfg_telnet <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "O": begin
                                         if (parse_num > 16'd2) begin
-                                            cmd_len <= 7'd0;
                                             start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                         end else if (was_online_cmd || cfg_amp_t == 4'd1 || cfg_amp_t == 4'd3) begin
                                             if (parse_num == 16'd1) retrains_cnt <= retrains_cnt + 8'd1;
-                                            cmd_len        <= 7'd0;
                                             guard_pre      <= 28'd0;
                                             guard_20ms_cnt <= 8'd0;
                                             guard_quiet_ok <= 1'b0;
                                             plus_cnt       <= 2'd0;
                                             start_emit(R_CONNECT, M_ONLINE);
                                         end else begin
-                                            cmd_len <= 7'd0;
                                             start_emit(R_NO_CARRIER, M_CMD_IDLE);
                                         end
                                     end
                                     "Q": if (parse_num <= 16'd2) begin cfg_quiet <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "V": if (parse_num <= 16'd1) begin cfg_verbose <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "W": if (parse_num <= 16'd2) begin cfg_w <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "X": if (parse_num <= 16'd7) begin cfg_x <= parse_num[2:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len <= 7'd0; start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE); end
                                     "Y": if (parse_num <= 16'd1) begin
                                              cfg_y          <= parse_num[0];
                                              nv_y_sel       <= parse_num[0];
                                              parse_substate <= 5'd0;
                                          end else begin
-                                             cmd_len <= 7'd0;
                                              start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                          end
                                     "Z": begin
                                         if (parse_num > 16'd5) begin
-                                            cmd_len <= 7'd0;
                                             start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                         end else begin
                                             off_hook  <= 1'b0;
@@ -3191,41 +3134,35 @@ module hayes_modem #(
                         end else if (parse_substate == 5'd11) begin
                             // '&' command dispatch
                             if (parse_idx >= active_len) begin
-                                cmd_len <= 7'd0;
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end else if (cur_cmd_ch == "$") begin
-                                parse_idx         <= parse_idx + 7'd1;
+                                parse_idx         <= parse_idx_p1;
                                 pending_resp_code <= R_HELP_AMP;
                                 parse_substate    <= 5'd0;
                             end else if (cur_cmd_up == "Z") begin
-                                parse_idx      <= parse_idx + 7'd1;
+                                parse_idx      <= parse_idx_p1;
                                 z_store_slot   <= 2'd0;
                                 parse_substate <= 5'd13;
                             end else begin
                                 parse_cmd_let   <= cur_cmd_up;
-                                parse_idx       <= parse_idx + 7'd1;
+                                parse_idx       <= parse_idx_p1;
                                 parse_num       <= 16'd0;
                                 parse_has_digit <= 1'b0;
                                 parse_substate  <= 5'd12;
                             end
                         end else if (parse_substate == 5'd12) begin
-                            if (parse_idx < active_len && is_digit(cur_cmd_ch)) begin
-                                parse_num       <= parse_num_x10 + {12'd0, cur_cmd_ch[3:0]};
-                                parse_has_digit <= 1'b1;
-                                parse_idx       <= parse_idx + 7'd1;
-                            end else begin
+                            begin
                                 case (parse_cmd_let)
                                     "A": if (parse_num <= 16'd3) begin cfg_amp_a <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "B": if (parse_num <= 16'd2) begin cfg_amp_b <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "C": if (parse_num <= 16'd1) begin cfg_amp_c <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "D": if (parse_num <= 16'd3) begin cfg_amp_d <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "F": begin
                                         if (parse_num > 16'd2) begin
-                                            cmd_len <= 7'd0;
                                             start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                         end else begin
                                             if (!parse_has_digit || parse_num == 16'd1)
@@ -3244,33 +3181,32 @@ module hayes_modem #(
                                         end
                                     end
                                     "G": if (parse_num <= 16'd2) begin cfg_amp_g <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "H": if (parse_num <= 16'd3) begin cfg_amp_h <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "I": if (parse_num <= 16'd5) begin
                                              cfg_amp_i <= parse_num[2:0];
                                              if (parse_num == 16'd0) dte_rx_xoff_hold <= 1'b0;
                                              parse_substate <= 5'd0;
-                                         end else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         end else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "K": if (parse_num <= 16'd3) begin cfg_amp_k <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "L": if (parse_num <= 16'd1) begin cfg_amp_l <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "M": if (parse_num <= 16'd5) begin cfg_amp_m <= parse_num[2:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "N": if (parse_num <= 16'd14) begin cfg_amp_n <= parse_num[3:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "P": if (parse_num <= 16'd1) begin cfg_amp_p <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "R": if (parse_num <= 16'd2) begin
                                              cfg_amp_r <= parse_has_digit ? parse_num[1:0] : 2'd1;
                                              parse_substate <= 5'd0;
-                                         end else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         end else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "S": if (parse_num <= 16'd1) begin cfg_amp_s <= parse_num[0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "T": begin
                                         if (parse_num > 16'd8 || (parse_has_digit && parse_num == 16'd2)) begin
-                                            cmd_len <= 7'd0;
                                             start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                         end else if (parse_has_digit && parse_num == 16'd0) begin
                                             if (cfg_amp_t == 4'd8 || cfg_amp_t == 4'd7) begin
@@ -3292,7 +3228,6 @@ module hayes_modem #(
                                             guard_20ms_cnt <= 8'd0;
                                             guard_quiet_ok <= 1'b0;
                                             plus_cnt       <= 2'd0;
-                                            cmd_len        <= 7'd0;
                                             rx_wptr        <= 11'd0;
                                             rx_rptr        <= 11'd0;
                                             rx_pop_pending <= 1'b0;
@@ -3302,7 +3237,6 @@ module hayes_modem #(
                                             parse_substate <= 5'd0;
                                         end else if (parse_num == 16'd6 || parse_num == 16'd7) begin
                                             if (!call_connected) begin
-                                                cmd_len <= 7'd0;
                                                 start_emit(R_ERROR, M_CMD_IDLE);
                                             end else begin
                                                 cfg_amp_t      <= parse_num[3:0];
@@ -3319,14 +3253,13 @@ module hayes_modem #(
                                         end
                                     end
                                     "U": if (parse_num <= 16'd14) begin cfg_amp_u <= parse_num[3:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "V": if (!parse_has_digit || parse_num <= 16'd1) begin
                                              pending_resp_code <= R_INFO_AMPV;
                                              parse_substate    <= 5'd0;
-                                         end else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         end else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "W": begin
                                         if (parse_num > 16'd1) begin
-                                            cmd_len <= 7'd0;
                                             start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                         end else begin
                                             if (!parse_has_digit || parse_num == 16'd0) begin
@@ -3346,11 +3279,10 @@ module hayes_modem #(
                                         end
                                     end
                                     "X": if (parse_num <= 16'd2) begin cfg_amp_x <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     "Y": if (parse_num <= 16'd3) begin cfg_amp_y <= parse_num[1:0]; parse_substate <= 5'd0; end
-                                         else begin cmd_len<=0; start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
+                                         else begin start_emit(R_ERROR, was_online_cmd?M_ONLINE_CMD:M_CMD_IDLE); end
                                     default: begin
-                                        cmd_len <= 7'd0;
                                         start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                                     end
                                 endcase
@@ -3358,27 +3290,26 @@ module hayes_modem #(
                         end else if (parse_substate == 5'd13) begin
                             // &Z... phonebook dispatch
                             if (parse_idx < active_len && cur_cmd_up == "L" &&
-                                (parse_idx + 7'd1 < active_len) && nxt_cmd_ch == "?") begin
+                                (parse_idx_p1 < active_len) && nxt_cmd_ch == "?") begin
                                 z_query_is_last   <= 1'b1;
                                 pending_resp_code <= R_Z_QUERY;
-                                parse_idx         <= parse_idx + 7'd2;
+                                parse_idx         <= parse_idx_p2;
                                 parse_substate    <= 5'd0;
                             end else if (parse_idx < active_len && cur_cmd_ch >= "0" && cur_cmd_ch <= "3") begin
                                 z_store_slot   <= cur_cmd_ch[1:0];
-                                parse_idx      <= parse_idx + 7'd1;
+                                parse_idx      <= parse_idx_p1;
                                 parse_substate <= 5'd14;
                             end else if (parse_idx < active_len && cur_cmd_ch == "?") begin
                                 z_query_is_last   <= 1'b0;
                                 z_query_slot      <= 2'd0;
                                 pending_resp_code <= R_Z_QUERY;
-                                parse_idx         <= parse_idx + 7'd1;
+                                parse_idx         <= parse_idx_p1;
                                 parse_substate    <= 5'd0;
                             end else if (parse_idx < active_len && cur_cmd_ch == "=") begin
                                 z_store_slot   <= 2'd0;
-                                parse_idx      <= parse_idx + 7'd1;
+                                parse_idx      <= parse_idx_p1;
                                 parse_substate <= 5'd15;
                             end else begin
-                                cmd_len <= 7'd0;
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end
                         end else if (parse_substate == 5'd14) begin
@@ -3386,24 +3317,23 @@ module hayes_modem #(
                                 z_query_is_last   <= 1'b0;
                                 z_query_slot      <= z_store_slot;
                                 pending_resp_code <= R_Z_QUERY;
-                                parse_idx         <= parse_idx + 7'd1;
+                                parse_idx         <= parse_idx_p1;
                                 parse_substate    <= 5'd0;
                             end else if (parse_idx < active_len && cur_cmd_ch == "=") begin
-                                parse_idx      <= parse_idx + 7'd1;
+                                parse_idx      <= parse_idx_p1;
                                 parse_substate <= 5'd15;
                             end else begin
-                                cmd_len <= 7'd0;
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end
                         end else if (parse_substate == 5'd15) begin
                             if (parse_idx < active_len && cur_cmd_ch == " ") begin
-                                parse_idx <= parse_idx + 7'd1;
+                                parse_idx <= parse_idx_p1;
                             end else if (parse_idx >= active_len) begin
-                                write_state_ram(10'h280 + {2'b00, z_store_slot, 6'd0}, 8'd0);
+                                write_state_ram({2'b11, z_store_slot, 6'd0}, 8'd0);
                                 parse_substate <= 5'd0;
                             end else if (cur_cmd_up == "L" &&
-                                         (parse_idx + 7'd1 >= active_len ||
-                                          (nxt_cmd_ch == " " && (parse_idx + 7'd2 >= active_len || nx2_cmd_ch == " ")))) begin
+                                         (parse_idx_p1 >= active_len ||
+                                          (nxt_cmd_ch == " " && (parse_idx_p2 >= active_len || nx2_cmd_ch == " ")))) begin
                                 z_store_from_last <= 1'b1;
                                 z_store_len       <= last_dial_len[5:0];
                                 z_store_idx       <= 6'd0;
@@ -3419,43 +3349,32 @@ module hayes_modem #(
                             end
                         end else if (parse_substate == 5'd16) begin
                             // S-register index r
-                            if (parse_idx < active_len && is_digit(cur_cmd_ch)) begin
-                                parse_num       <= parse_num_x10 + {12'd0, cur_cmd_ch[3:0]};
-                                parse_has_digit <= 1'b1;
-                                parse_idx       <= parse_idx + 7'd1;
-                            end else if (parse_num > 16'd47) begin
-                                cmd_len <= 7'd0;
+                            if (parse_num > 16'd47) begin
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end else if (parse_idx < active_len && cur_cmd_ch == "=") begin
                                 parse_sreg_idx  <= parse_num[5:0];
                                 parse_num       <= 16'd0;
                                 parse_has_digit <= 1'b0;
-                                parse_idx       <= parse_idx + 7'd1;
+                                parse_idx       <= parse_idx_p1;
                                 parse_substate  <= 5'd17;
                             end else if (parse_idx < active_len && cur_cmd_ch == "?") begin
                                 parse_sreg_idx     <= parse_num[5:0];
                                 parse_sreg_rd_mode <= 1'b0;
-                                parse_idx          <= parse_idx + 7'd1;
+                                parse_idx          <= parse_idx_p1;
                                 pf_step            <= 2'd0;
                                 parse_substate     <= 5'd18;
                             end else if (parse_idx < active_len && cur_cmd_ch == ".") begin
                                 parse_sreg_idx  <= parse_num[5:0];
                                 parse_num       <= 16'd0;
                                 parse_has_digit <= 1'b0;
-                                parse_idx       <= parse_idx + 7'd1;
+                                parse_idx       <= parse_idx_p1;
                                 parse_substate  <= 5'd19;
                             end else begin
-                                cmd_len <= 7'd0;
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end
                         end else if (parse_substate == 5'd17) begin
                             // ATSr=n value
-                            if (parse_idx < active_len && is_digit(cur_cmd_ch)) begin
-                                parse_num       <= parse_num_x10 + {12'd0, cur_cmd_ch[3:0]};
-                                parse_has_digit <= 1'b1;
-                                parse_idx       <= parse_idx + 7'd1;
-                            end else if (!parse_has_digit || parse_num > 16'd255) begin
-                                cmd_len <= 7'd0;
+                            if (!parse_has_digit || parse_num > 16'd255) begin
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end else begin
                                 write_state_ram({4'h4, parse_sreg_idx}, parse_num[7:0]);
@@ -3463,37 +3382,26 @@ module hayes_modem #(
                             end
                         end else if (parse_substate == 5'd19) begin
                             // ATSr.b bit index (0..7)
-                            if (parse_idx < active_len && is_digit(cur_cmd_ch)) begin
-                                parse_num       <= parse_num_x10 + {12'd0, cur_cmd_ch[3:0]};
-                                parse_has_digit <= 1'b1;
-                                parse_idx       <= parse_idx + 7'd1;
-                            end else if (!parse_has_digit || parse_num > 16'd7) begin
-                                cmd_len <= 7'd0;
+                            if (!parse_has_digit || parse_num > 16'd7) begin
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end else if (parse_idx < active_len && cur_cmd_ch == "?") begin
                                 parse_bit_idx      <= parse_num[2:0];
                                 parse_sreg_rd_mode <= 1'b1;
-                                parse_idx          <= parse_idx + 7'd1;
+                                parse_idx          <= parse_idx_p1;
                                 pf_step            <= 2'd0;
                                 parse_substate     <= 5'd18;
                             end else if (parse_idx < active_len && cur_cmd_ch == "=") begin
                                 parse_bit_idx   <= parse_num[2:0];
                                 parse_num       <= 16'd0;
                                 parse_has_digit <= 1'b0;
-                                parse_idx       <= parse_idx + 7'd1;
+                                parse_idx       <= parse_idx_p1;
                                 parse_substate  <= 5'd20;
                             end else begin
-                                cmd_len <= 7'd0;
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end
                         end else if (parse_substate == 5'd20) begin
                             // ATSr.b=n bit value (0..1)
-                            if (parse_idx < active_len && is_digit(cur_cmd_ch)) begin
-                                parse_num       <= parse_num_x10 + {12'd0, cur_cmd_ch[3:0]};
-                                parse_has_digit <= 1'b1;
-                                parse_idx       <= parse_idx + 7'd1;
-                            end else if (!parse_has_digit || parse_num > 16'd1) begin
-                                cmd_len <= 7'd0;
+                            if (!parse_has_digit || parse_num > 16'd1) begin
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end else begin
                                 pf_step        <= 2'd0;
@@ -3501,42 +3409,35 @@ module hayes_modem #(
                             end
                         end else if (parse_substate == 5'd21) begin
                             // #CID=0..2 / #CID? / #CID=?
-                            if (parse_idx + 7'd2 < active_len &&
-                                cur_cmd_up == "C" && to_upper(nxt_cmd_ch) == "I" && to_upper(nx2_cmd_ch) == "D") begin
-                                parse_idx      <= parse_idx + 7'd3;
+                            if (parse_idx_p2 < active_len &&
+                                cur_cmd_up == "C" && nxt_cmd_up == "I" && nx2_cmd_up == "D") begin
+                                parse_idx      <= parse_idx_p3;
                                 parse_substate <= 5'd25;
                             end else begin
-                                cmd_len <= 7'd0;
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end
                         end else if (parse_substate == 5'd25) begin
                             if (parse_idx < active_len && cur_cmd_ch == "?") begin
                                 sreg_query_val    <= {6'd0, cfg_cid};
                                 pending_resp_code <= R_BIT_VAL;
-                                parse_idx         <= parse_idx + 7'd1;
+                                parse_idx         <= parse_idx_p1;
                                 parse_substate    <= 5'd0;
                             end else if (parse_idx < active_len && cur_cmd_ch == "=") begin
-                                if (parse_idx + 7'd1 < active_len && nxt_cmd_ch == "?") begin
+                                if (parse_idx_p1 < active_len && nxt_cmd_ch == "?") begin
                                     pending_resp_code <= R_CID_RANGE;
-                                    parse_idx         <= parse_idx + 7'd2;
+                                    parse_idx         <= parse_idx_p2;
                                     parse_substate    <= 5'd0;
                                 end else begin
-                                    parse_idx       <= parse_idx + 7'd1;
+                                    parse_idx       <= parse_idx_p1;
                                     parse_num       <= 16'd0;
                                     parse_has_digit <= 1'b0;
                                     parse_substate  <= 5'd26;
                                 end
                             end else begin
-                                cmd_len <= 7'd0;
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end
                         end else if (parse_substate == 5'd26) begin
-                            if (parse_idx < active_len && is_digit(cur_cmd_ch)) begin
-                                parse_num       <= parse_num_x10 + {12'd0, cur_cmd_ch[3:0]};
-                                parse_has_digit <= 1'b1;
-                                parse_idx       <= parse_idx + 7'd1;
-                            end else if (!parse_has_digit || parse_num > 16'd2) begin
-                                cmd_len <= 7'd0;
+                            if (!parse_has_digit || parse_num > 16'd2) begin
                                 start_emit(R_ERROR, was_online_cmd ? M_ONLINE_CMD : M_CMD_IDLE);
                             end else begin
                                 cfg_cid        <= parse_num[1:0];
@@ -3546,17 +3447,17 @@ module hayes_modem #(
                             // '%' / '\' compatibility shim: consume optional '=', '?', digits
                             if (parse_idx < active_len &&
                                 (is_digit(cur_cmd_ch) || cur_cmd_ch == "=" || cur_cmd_ch == "?")) begin
-                                parse_idx <= parse_idx + 7'd1;
+                                parse_idx <= parse_idx_p1;
                             end else begin
                                 parse_substate <= 5'd0;
                             end
                         end else if (parse_substate == 5'd23) begin
                             // '+' ITU V.250 shim: consume arguments cleanly up to ';' or end-of-line
                             if (parse_idx < active_len && cur_cmd_ch != ";") begin
-                                parse_idx <= parse_idx + 7'd1;
+                                parse_idx <= parse_idx_p1;
                             end else begin
                                 if (parse_idx < active_len && cur_cmd_ch == ";")
-                                    parse_idx <= parse_idx + 7'd1;
+                                    parse_idx <= parse_idx_p1;
                                 parse_substate <= 5'd0;
                             end
                         end
@@ -3568,20 +3469,20 @@ module hayes_modem #(
                         // wait 1 tick
                     end else if (z_store_from_last) begin
                         if (z_store_idx >= z_store_len) begin
-                            write_state_ram(10'h280 + {2'b00, z_store_slot, 6'd0}, {2'd0, z_store_len});
+                            write_state_ram({2'b11, z_store_slot, 6'd0}, {2'd0, z_store_len});
                             pf_step        <= 2'd0;
                             parse_substate <= 5'd0;
                             m_state        <= M_PARSE_CMD;
                         end else if (z_store_step == 2'd0) begin
                             z_store_step <= 2'd1;
                         end else begin
-                            write_state_ram(10'h280 + {2'b00, z_store_slot, z_store_idx + 6'd1}, state_q);
+                            write_state_ram({2'b11, z_store_slot, z_store_idx + 6'd1}, state_q);
                             z_store_idx  <= z_store_idx + 6'd1;
                             z_store_step <= 2'd0;
                         end
                     end else begin
                         if (parse_idx >= active_len || z_store_len >= 6'd54) begin
-                            write_state_ram(10'h280 + {2'b00, z_store_slot, 6'd0}, {2'd0, z_store_len});
+                            write_state_ram({2'b11, z_store_slot, 6'd0}, {2'd0, z_store_len});
                             parse_idx      <= active_len;
                             pf_step        <= 2'd0;
                             parse_substate <= 5'd0;
@@ -3589,7 +3490,7 @@ module hayes_modem #(
                         end else if (z_store_step == 2'd0) begin
                             z_store_step <= 2'd1;
                         end else begin
-                            write_state_ram(10'h280 + {2'b00, z_store_slot, z_store_len + 6'd1}, state_q);
+                            write_state_ram({2'b11, z_store_slot, z_store_len + 6'd1}, state_q);
                             z_store_len  <= z_store_len + 6'd1;
                             parse_idx    <= parse_idx + 7'd1;
                             z_store_step <= 2'd0;
@@ -3653,15 +3554,6 @@ module hayes_modem #(
                                 dpre_saw_eq   <= 1'b0;
                                 dpre_stage    <= 3'd4;
                             end else begin
-                                dial_rlen       <= 7'd0;
-                                dial_has_alpha  <= 1'b0;
-                                dial_has_dot    <= 1'b0;
-                                dial_has_colon  <= 1'b0;
-                                dial_sep_cnt    <= 4'd0;
-                                dial_comma_cnt  <= 4'd0;
-                                dial_slash_cnt  <= 4'd0;
-                                dial_wait_quiet <= 1'b0;
-                                dial_semi       <= 1'b0;
                                 m_state         <= M_DIAL_SCAN;
                             end
                         end
@@ -3712,15 +3604,6 @@ module hayes_modem #(
                                 m_state         <= M_DIAL_PAUSE;
                             end else begin
                                 parse_idx       <= dpre_save_idx;
-                                dial_rlen       <= 7'd0;
-                                dial_has_alpha  <= 1'b0;
-                                dial_has_dot    <= 1'b0;
-                                dial_has_colon  <= 1'b0;
-                                dial_sep_cnt    <= 4'd0;
-                                dial_comma_cnt  <= 4'd0;
-                                dial_slash_cnt  <= 4'd0;
-                                dial_wait_quiet <= 1'b0;
-                                dial_semi       <= 1'b0;
                                 m_state         <= M_DIAL_SCAN;
                             end
                         end
@@ -3728,15 +3611,6 @@ module hayes_modem #(
                         // Disambiguate ATDSn / ATDS=n (n=0..3) vs hostname starting with 's' (e.g. sanctumbbs.com)
                         if (dpre_scan_idx >= active_len) begin
                             parse_idx       <= dpre_save_idx;
-                            dial_rlen       <= 7'd0;
-                            dial_has_alpha  <= 1'b0;
-                            dial_has_dot    <= 1'b0;
-                            dial_has_colon  <= 1'b0;
-                            dial_sep_cnt    <= 4'd0;
-                            dial_comma_cnt  <= 4'd0;
-                            dial_slash_cnt  <= 4'd0;
-                            dial_wait_quiet <= 1'b0;
-                            dial_semi       <= 1'b0;
                             m_state         <= M_DIAL_SCAN;
                         end else if (pf_step == 2'd0) begin
                             pf_step <= 2'd1;
@@ -3751,15 +3625,6 @@ module hayes_modem #(
                                 dpre_stage    <= 3'd5;
                             end else begin
                                 parse_idx       <= dpre_save_idx;
-                                dial_rlen       <= 7'd0;
-                                dial_has_alpha  <= 1'b0;
-                                dial_has_dot    <= 1'b0;
-                                dial_has_colon  <= 1'b0;
-                                dial_sep_cnt    <= 4'd0;
-                                dial_comma_cnt  <= 4'd0;
-                                dial_slash_cnt  <= 4'd0;
-                                dial_wait_quiet <= 1'b0;
-                                dial_semi       <= 1'b0;
                                 m_state         <= M_DIAL_SCAN;
                             end
                         end
@@ -3770,7 +3635,8 @@ module hayes_modem #(
                             parse_idx  <= active_len;
                             z_load_idx <= 6'd0;
                             pf_step    <= 2'd0;
-                            m_state    <= M_DIAL_LOAD_Z;
+                            dial_from_z <= 1'b1;
+                            m_state     <= M_DIAL_SCAN;
                         end else if (pf_step == 2'd0) begin
                             pf_step <= 2'd1;
                         end else begin
@@ -3782,100 +3648,29 @@ module hayes_modem #(
                                 parse_idx  <= dpre_scan_idx + 7'd1;
                                 z_load_idx <= 6'd0;
                                 pf_step    <= 2'd0;
-                                m_state    <= M_DIAL_LOAD_Z;
+                                dial_from_z <= 1'b1;
+                            m_state     <= M_DIAL_SCAN;
                             end else begin
                                 parse_idx       <= dpre_save_idx;
-                                dial_rlen       <= 7'd0;
-                                dial_has_alpha  <= 1'b0;
-                                dial_has_dot    <= 1'b0;
-                                dial_has_colon  <= 1'b0;
-                                dial_sep_cnt    <= 4'd0;
-                                dial_comma_cnt  <= 4'd0;
-                                dial_slash_cnt  <= 4'd0;
-                                dial_wait_quiet <= 1'b0;
-                                dial_semi       <= 1'b0;
                                 m_state         <= M_DIAL_SCAN;
                             end
                         end
                     end
                 end
 
-                M_DIAL_SCAN: begin
-                    if (parse_idx >= active_len || dial_rlen >= 7'd54) begin
-                        if (dial_rlen != 7'd0) begin
-                            last_dial_len   <= dial_rlen;
-                            last_dial_alpha <= dial_has_alpha;
-                            last_dial_dot   <= dial_has_dot;
-                            last_dial_colon <= dial_has_colon;
-                            last_dial_seps  <= dial_sep_cnt;
-                            last_dial_raw0  <= dial_raw0;
-                            last_dial_raw1  <= dial_raw1;
-                            last_dial_quiet <= dial_wait_quiet;
-                        end
-                        pause_tick_cnt <= 28'd0;
-                        pause_sec_cnt  <= 8'd0;
-                        m_state        <= M_DIAL_PAUSE;
+                M_DIAL_SCAN: begin : blk_dial_scan
+                    reg dial_finish_b;
+                    dial_finish_b = 1'b0;
+                    if (dial_from_z ? ((z_load_idx != 6'd0) && (z_load_idx > z_load_len))
+                                    : (parse_idx >= active_len || dial_rlen >= 7'd54)) begin
+                        dial_finish_b = 1'b1;
                     end else if (state_we) begin
                         // wait 1 tick
                     end else if (pf_step == 2'd0) begin
                         pf_step <= 2'd1;
                     end else begin
-                        pf_step   <= 2'd0;
-                        parse_idx <= parse_idx + 7'd1;
-                        if (state_q == ";") begin
-                            dial_semi <= 1'b1;
-                            if (dial_rlen != 7'd0) begin
-                                last_dial_len   <= dial_rlen;
-                                last_dial_alpha <= dial_has_alpha;
-                                last_dial_dot   <= dial_has_dot;
-                                last_dial_colon <= dial_has_colon;
-                                last_dial_seps  <= dial_sep_cnt;
-                                last_dial_raw0  <= dial_raw0;
-                                last_dial_raw1  <= dial_raw1;
-                                last_dial_quiet <= dial_wait_quiet;
-                            end
-                            pause_tick_cnt <= 28'd0;
-                            pause_sec_cnt  <= 8'd0;
-                            m_state        <= M_DIAL_PAUSE;
-                        end else if (state_q == ",") begin
-                            if (dial_comma_cnt < 4'd15) dial_comma_cnt <= dial_comma_cnt + 4'd1;
-                        end else if (state_q == "/") begin
-                            if (dial_slash_cnt < 4'd15) dial_slash_cnt <= dial_slash_cnt + 4'd1;
-                        end else if (state_q == "@") begin
-                            dial_wait_quiet <= 1'b1;
-                        end else if (state_q == "!" || state_q == "(" || state_q == ")") begin
-                            // hook flash / parens stripped
-                        end else if (state_q == " ") begin
-                            if ((dial_has_dot || dial_has_alpha) && !dial_has_colon && dial_rlen > 7'd0) begin
-                                write_state_ram(10'h080 + {4'd0, dial_rlen[5:0]}, ":");
-                                if (dial_rlen == 7'd1) dial_raw1 <= ":";
-                                dial_rlen      <= dial_rlen + 7'd1;
-                                dial_has_colon <= 1'b1;
-                            end
-                        end else begin
-                            if ((state_q >= "A" && state_q <= "Z") ||
-                                (state_q >= "a" && state_q <= "z")) dial_has_alpha <= 1'b1;
-                            if (state_q == ".") dial_has_dot   <= 1'b1;
-                            if (state_q == ":") dial_has_colon <= 1'b1;
-                            if (state_q == "*" || state_q == "#" || state_q == "-")
-                                dial_sep_cnt <= (dial_sep_cnt < 4'd15) ? (dial_sep_cnt + 4'd1) : 4'd15;
-                            write_state_ram(10'h080 + {4'd0, dial_rlen[5:0]}, state_q);
-                            if (dial_rlen == 7'd0) dial_raw0 <= state_q;
-                            if (dial_rlen == 7'd1) dial_raw1 <= state_q;
-                            dial_rlen <= dial_rlen + 7'd1;
-                        end
-                    end
-                end
-
-                M_DIAL_LOAD_Z: begin
-                    // Copy stored phonebook entry &Z[dpre_z_slot] into dial_raw and classify
-                    if (state_we) begin
-                        // wait 1 tick
-                    end else if (pf_step == 2'd0) begin
-                        pf_step <= 2'd1;
-                    end else begin
                         pf_step <= 2'd0;
-                        if (z_load_idx == 6'd0) begin
+                        if (dial_from_z && (z_load_idx == 6'd0)) begin
                             z_load_len      <= (state_q > 8'd54) ? 6'd54 : state_q[5:0];
                             z_load_idx      <= 6'd1;
                             dial_rlen       <= 7'd0;
@@ -3886,16 +3681,21 @@ module hayes_modem #(
                             dial_comma_cnt  <= 4'd0;
                             dial_slash_cnt  <= 4'd0;
                             dial_wait_quiet <= 1'b0;
-                        end else if (z_load_idx <= z_load_len) begin
-                            z_load_idx <= z_load_idx + 6'd1;
-                            if (state_q == ",") begin
+                        end else begin
+                            if (dial_from_z) z_load_idx <= z_load_idx + 6'd1;
+                            else             parse_idx  <= parse_idx_p1;
+
+                            if (state_q == ";") begin
+                                dial_semi <= 1'b1;
+                                if (!dial_from_z) dial_finish_b = 1'b1;
+                            end else if (state_q == ",") begin
                                 if (dial_comma_cnt < 4'd15) dial_comma_cnt <= dial_comma_cnt + 4'd1;
                             end else if (state_q == "/") begin
                                 if (dial_slash_cnt < 4'd15) dial_slash_cnt <= dial_slash_cnt + 4'd1;
                             end else if (state_q == "@") begin
                                 dial_wait_quiet <= 1'b1;
-                            end else if (state_q == "!" || state_q == "(" || state_q == ")" || state_q == ";") begin
-                                if (state_q == ";") dial_semi <= 1'b1;
+                            end else if (state_q == "!" || state_q == "(" || state_q == ")") begin
+                                // hook flash / parens stripped
                             end else if (state_q == " ") begin
                                 if ((dial_has_dot || dial_has_alpha) && !dial_has_colon && dial_rlen > 7'd0) begin
                                     write_state_ram(10'h080 + {4'd0, dial_rlen[5:0]}, ":");
@@ -3915,21 +3715,23 @@ module hayes_modem #(
                                 if (dial_rlen == 7'd1) dial_raw1 <= state_q;
                                 dial_rlen <= dial_rlen + 7'd1;
                             end
-                        end else begin
-                            if (dial_rlen != 7'd0) begin
-                                last_dial_len   <= dial_rlen;
-                                last_dial_alpha <= dial_has_alpha;
-                                last_dial_dot   <= dial_has_dot;
-                                last_dial_colon <= dial_has_colon;
-                                last_dial_seps  <= dial_sep_cnt;
-                                last_dial_raw0  <= dial_raw0;
-                                last_dial_raw1  <= dial_raw1;
-                                last_dial_quiet <= dial_wait_quiet;
-                            end
-                            pause_tick_cnt <= 28'd0;
-                            pause_sec_cnt  <= 8'd0;
-                            m_state        <= M_DIAL_PAUSE;
                         end
+                    end
+
+                    if (dial_finish_b) begin
+                        if (dial_rlen != 7'd0) begin
+                            last_dial_len   <= dial_rlen;
+                            last_dial_alpha <= dial_has_alpha;
+                            last_dial_dot   <= dial_has_dot;
+                            last_dial_colon <= dial_has_colon;
+                            last_dial_seps  <= dial_sep_cnt;
+                            last_dial_raw0  <= dial_raw0;
+                            last_dial_raw1  <= dial_raw1;
+                            last_dial_quiet <= dial_wait_quiet;
+                        end
+                        pause_tick_cnt <= 28'd0;
+                        pause_sec_cnt  <= 8'd0;
+                        m_state        <= M_DIAL_PAUSE;
                     end
                 end
 
@@ -3947,7 +3749,7 @@ module hayes_modem #(
                     end else if (dial_comma_cnt != 4'd0) begin
                         if (s8 == 8'd0) begin
                             dial_comma_cnt <= 4'd0;
-                        end else if (pause_tick_cnt + 28'd1 >= ONE_SEC_TICKS) begin
+                        end else if (pause_tick_cnt >= (ONE_SEC_TICKS - 28'd1)) begin
                             pause_tick_cnt <= 28'd0;
                             if (pause_sec_cnt + 8'd1 >= s8) begin
                                 pause_sec_cnt  <= 8'd0;
@@ -3959,7 +3761,7 @@ module hayes_modem #(
                             pause_tick_cnt <= pause_tick_cnt + 28'd1;
                         end
                     end else if (dial_slash_cnt != 4'd0) begin
-                        if (pause_tick_cnt + 28'd1 >= SLASH_TICKS) begin
+                        if (pause_tick_cnt >= (SLASH_TICKS - 28'd1)) begin
                             pause_tick_cnt <= 28'd0;
                             dial_slash_cnt <= dial_slash_cnt - 4'd1;
                         end else begin
@@ -4125,7 +3927,7 @@ module hayes_modem #(
                 end
 
                 M_DIAL_WAIT: begin
-                    if (state_timer + 28'd1 >= ONE_SEC_TICKS) begin
+                    if (state_timer >= (ONE_SEC_TICKS - 28'd1)) begin
                         state_timer <= 28'd0;
                         s7_sec_cnt  <= s7_sec_cnt + 8'd1;
                     end else begin
@@ -4138,11 +3940,7 @@ module hayes_modem #(
                         off_hook      <= 1'b0;
                         disc_reason   <= DISC_ABORT;
                         state_timer   <= 28'd0;
-                        m_after_emit  <= M_CMD_IDLE;
-                        resp_code     <= R_NO_CARRIER;
-                        em_state      <= EM_START;
-                        screen_paused <= 1'b0;
-                        m_state       <= M_HANGUP_PULSE;
+                        start_emit_to(R_NO_CARRIER, M_CMD_IDLE, M_HANGUP_PULSE);
                     end else if ((hps_cts_high && (s7_sec_cnt >= 8'd1)) ||
                                  (s7_sec_cnt >= ((s7 == 8'd0) ? 8'd1 : s7))) begin
                         // S7 carrier-wait timeout (or HPS UART closed): @ modifier arms NO ANSWER when X >= 3!
@@ -4150,11 +3948,7 @@ module hayes_modem #(
                         off_hook      <= 1'b0;
                         disc_reason   <= DISC_TIMEO;
                         state_timer   <= 28'd0;
-                        m_after_emit  <= M_CMD_IDLE;
-                        resp_code     <= dial_wait_quiet ? R_NO_ANSWER : R_NO_CARRIER;
-                        em_state      <= EM_START;
-                        screen_paused <= 1'b0;
-                        m_state       <= M_HANGUP_PULSE;
+                        start_emit_to(dial_wait_quiet ? R_NO_ANSWER : R_NO_CARRIER, M_CMD_IDLE, M_HANGUP_PULSE);
                     end else if (hps_rx_stb) begin
                         if (hps_rx_byte == 8'h0A) begin
                             if (hps_llen >= 5'd7 &&
@@ -4213,7 +4007,7 @@ module hayes_modem #(
 
                     // S18 Test Timer auto-termination for &T1 / &T3 / &T6 / &T7 online loopback
                     if (cfg_amp_t != 4'd0 && s18 != 8'd0) begin
-                        if (test_tick_cnt + 28'd1 >= ONE_SEC_TICKS) begin
+                        if (test_tick_cnt >= (ONE_SEC_TICKS - 28'd1)) begin
                             test_tick_cnt <= 28'd0;
                             if (test_sec_cnt + 8'd1 >= s18) begin
                                 if (cfg_amp_t == 4'd7) begin
@@ -4239,7 +4033,7 @@ module hayes_modem #(
                             inact_tick_cnt <= 28'd0;
                             inact_sec_cnt  <= 6'd0;
                             inact_min_cnt  <= 8'd0;
-                        end else if (inact_tick_cnt + 28'd1 >= ONE_SEC_TICKS) begin
+                        end else if (inact_tick_cnt >= (ONE_SEC_TICKS - 28'd1)) begin
                             inact_tick_cnt <= 28'd0;
                             if (inact_sec_cnt == 6'd59) begin
                                 inact_sec_cnt <= 6'd0;
@@ -4247,11 +4041,7 @@ module hayes_modem #(
                                     off_hook         <= 1'b0;
                                     hps_carrier_seen <= 1'b0;
                                     disc_reason      <= DISC_TIMEO;
-                                    m_after_emit     <= M_CMD_IDLE;
-                                    resp_code        <= R_NO_CARRIER;
-                                    em_state         <= EM_START;
-                                    screen_paused    <= 1'b0;
-                                    m_state          <= M_HANGUP_PULSE;
+                                    start_emit_to(R_NO_CARRIER, M_CMD_IDLE, M_HANGUP_PULSE);
                                 end else begin
                                     inact_min_cnt <= inact_min_cnt + 8'd1;
                                 end
@@ -4267,7 +4057,7 @@ module hayes_modem #(
                     if (s12 == 8'd0) begin
                         guard_quiet_ok <= 1'b1;
                     end else if (!guard_quiet_ok) begin
-                        if (guard_pre + 28'd1 >= TICKS_20MS) begin
+                        if (guard_pre >= (TICKS_20MS - 28'd1)) begin
                             guard_pre <= 28'd0;
                             if (guard_20ms_cnt + 8'd1 >= s12) begin
                                 guard_quiet_ok <= 1'b1;
@@ -4291,11 +4081,7 @@ module hayes_modem #(
                             off_hook         <= 1'b0;
                             hps_carrier_seen <= 1'b0;
                             disc_reason      <= DISC_LOCAL;
-                            m_after_emit     <= M_CMD_IDLE;
-                            resp_code        <= R_NO_CARRIER;
-                            em_state         <= EM_START;
-                            screen_paused    <= 1'b0;
-                            m_state          <= M_HANGUP_PULSE;
+                            start_emit_to(R_NO_CARRIER, M_CMD_IDLE, M_HANGUP_PULSE);
                         end else begin
                             start_emit(R_OK, M_ONLINE_CMD);
                         end
@@ -4499,7 +4285,7 @@ module hayes_modem #(
                             EM_SPACES_CNT: begin
                                 if (!rom_wait) begin
                                     tok_cnt  <= text_rom_q[5:0];
-                                    rom_pc   <= rom_pc + 12'd1;
+                                    rom_pc   <= rom_pc_next;
                                     rom_wait <= 1'b1;
                                     em_state <= EM_SPACES_EMIT;
                                 end
@@ -4527,7 +4313,7 @@ module hayes_modem #(
                                         em_state <= EM_ROM_STEP;
                                     end else begin
                                         tok_idx      <= tok_idx + 6'd1;
-                                        em_ram_raddr <= prof_base + 10'h030 + {7'd0, tok_idx[2:0]} + 10'd1;
+                                        em_ram_raddr <= {prof_base[9:6], 3'b110, tok_idx[2:0]} + 10'd1;
                                         em_ram_wait  <= 1'b1;
                                     end
                                 end
@@ -4589,7 +4375,7 @@ module hayes_modem #(
                                             end
                                             default: begin
                                                 dte_tx_byte  <= "=";
-                                                em_ram_raddr <= prof_base + {4'd0, tok_idx};
+                                                em_ram_raddr <= {prof_base[9:6], tok_idx};
                                                 em_ram_wait  <= 1'b1;
                                                 tok_sub      <= 4'd5;
                                             end
@@ -4664,7 +4450,7 @@ module hayes_modem #(
                                             4'd4: begin dte_tx_byte <= ":"; tok_sub <= 4'd5; end
                                             default: begin
                                                 dte_tx_byte  <= " ";
-                                                em_ram_raddr <= 10'h280 + {2'b00, tok_slot, 6'd0};
+                                                em_ram_raddr <= {2'b11, tok_slot, 6'd0};
                                                 em_ram_wait  <= 1'b1;
                                                 tok_sub      <= 4'd6;
                                             end
@@ -4679,10 +4465,10 @@ module hayes_modem #(
                                         if (state_q == 8'd0) begin
                                             tok_sub <= 4'd7;
                                         end else begin
-                                            str_base      <= 10'h280 + {2'b00, tok_slot, 6'd1};
+                                            str_base      <= {2'b11, tok_slot, 6'd1};
                                             str_len       <= (state_q > 8'd54) ? 6'd54 : state_q[5:0];
                                             str_idx       <= 6'd0;
-                                            em_ram_raddr  <= 10'h280 + {2'b00, tok_slot, 6'd1};
+                                            em_ram_raddr  <= {2'b11, tok_slot, 6'd1};
                                             em_ram_wait   <= 1'b1;
                                             str_ret_state <= EM_PHONE_LOOP;
                                             tok_sub       <= 4'd7;
@@ -4724,7 +4510,7 @@ module hayes_modem #(
                                             !flow_char_pending && !dte_echo_pending) begin
                                             dte_tx_byte <= text_rom_q;
                                             dte_tx_wr   <= 1'b1;
-                                            rom_pc      <= rom_pc + 12'd1;
+                                            rom_pc      <= rom_pc_next;
                                             rom_wait    <= 1'b1;
                                         end
                                     end else if (text_rom_q == TOK_NL) begin
@@ -4732,17 +4518,17 @@ module hayes_modem #(
                                             !flow_char_pending && !dte_echo_pending) begin
                                             dte_tx_byte <= s3;
                                             dte_tx_wr   <= 1'b1;
-                                            rom_pc      <= rom_pc + 12'd1;
+                                            rom_pc      <= rom_pc_next;
                                             rom_wait    <= 1'b1;
                                             em_state    <= EM_NL_LF;
                                         end
                                     end else if (text_rom_q == TOK_SPACES) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         em_state <= EM_SPACES_CNT;
                                     end else if (text_rom_q == TOK_SUB_ACT || text_rom_q == TOK_SUB_NV0 || text_rom_q == TOK_SUB_NV1) begin
-                                        if (rom_sp == 2'd0) rom_ret0 <= rom_pc + 12'd1;
-                                        else rom_ret1 <= rom_pc + 12'd1;
+                                        if (rom_sp == 2'd0) rom_ret0 <= rom_pc_next;
+                                        else rom_ret1 <= rom_pc_next;
                                         rom_sp   <= rom_sp + 2'd1;
                                         rom_pc   <= ROM_SUB_PROF;
                                         rom_wait <= 1'b1;
@@ -4767,8 +4553,8 @@ module hayes_modem #(
                                                  text_rom_q == TOK_DIAL_MODE || text_rom_q == TOK_HOOK_STATE ||
                                                  text_rom_q == TOK_COMP_STR  || text_rom_q == TOK_PROT_STR   ||
                                                  text_rom_q == TOK_DISC_STR  || text_rom_q == TOK_MOD_STR) begin
-                                        if (rom_sp == 2'd0) rom_ret0 <= rom_pc + 12'd1;
-                                        else rom_ret1 <= rom_pc + 12'd1;
+                                        if (rom_sp == 2'd0) rom_ret0 <= rom_pc_next;
+                                        else rom_ret1 <= rom_pc_next;
                                         rom_sp   <= rom_sp + 2'd1;
                                         rom_wait <= 1'b1;
                                         case (text_rom_q)
@@ -4798,7 +4584,7 @@ module hayes_modem #(
                                             !flow_char_pending && !dte_echo_pending) begin
                                             dte_tx_byte <= 8'h30 + {4'd0, p_tok_val};
                                             dte_tx_wr   <= 1'b1;
-                                            rom_pc      <= rom_pc + 12'd1;
+                                            rom_pc      <= rom_pc_next;
                                             rom_wait    <= 1'b1;
                                         end
                                     end else if (text_rom_q == TOK_LIVE_PARITY || text_rom_q == TOK_LIVE_WLEN ||
@@ -4809,69 +4595,65 @@ module hayes_modem #(
                                                            (text_rom_q == TOK_LIVE_WLEN)   ? live_wordlen_ch :
                                                            (8'h30 + {6'd0, sreg_query_val[1:0]});
                                             dte_tx_wr   <= 1'b1;
-                                            rom_pc      <= rom_pc + 12'd1;
+                                            rom_pc      <= rom_pc_next;
                                             rom_wait    <= 1'b1;
                                         end
                                     end else if (text_rom_q == TOK_CONN_TAIL) begin
                                         if (!conn_show_rate) begin
-                                            rom_pc   <= rom_pc + 12'd1;
+                                            rom_pc   <= rom_pc_next;
                                             rom_wait <= 1'b1;
                                         end else if (!dte_tx_busy && !dte_tx_wr && !rx_pop_pending &&
                                                      !flow_char_pending && !dte_echo_pending) begin
                                             dte_tx_byte <= " ";
                                             dte_tx_wr   <= 1'b1;
-                                            rom_pc      <= rom_pc + 12'd1;
+                                            rom_pc      <= rom_pc_next;
                                             rom_wait    <= 1'b1;
                                             tok_sub     <= 4'd0;
-                                            start_bcd(rate_to_val(eff_rate_id), 4'd1, 4'd0, EM_CONN_TAIL);
+                                            start_bcd(em_rate_val, 4'd1, 4'd0, EM_CONN_TAIL);
                                         end
                                     end else if (text_rom_q == TOK_AMP_N) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         start_bcd({20'd0, p_cfg[6][3:0]}, 4'd1, 4'd0, EM_ROM_STEP);
                                     end else if (text_rom_q == TOK_AMP_U) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         start_bcd({20'd0, p_cfg[6][7:4]}, 4'd1, 4'd0, EM_ROM_STEP);
                                     end else if (text_rom_q == TOK_LIVE_BAUD) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
-                                        start_bcd(rate_to_val(scc_rate_id), 4'd1, 4'd0, EM_ROM_STEP);
+                                        start_bcd(em_rate_val, 4'd1, 4'd0, EM_ROM_STEP);
                                     end else if (text_rom_q == TOK_SREG_3D) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         start_bcd({16'd0, sreg_query_val}, 4'd3, 4'd0, EM_ROM_STEP);
                                     end else if (text_rom_q == TOK_TX_CHARS) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         start_bcd(tx_chars, 4'd1, 4'd8, EM_ROM_STEP);
                                     end else if (text_rom_q == TOK_RX_CHARS) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         start_bcd(rx_chars, 4'd1, 4'd8, EM_ROM_STEP);
-                                    end else if (text_rom_q == TOK_TX_BLKS) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                    end else if (text_rom_q == TOK_TX_BLKS || text_rom_q == TOK_RX_BLKS) begin
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
-                                        start_bcd((tx_chars >> 7) + {23'd0, |tx_chars[6:0]}, 4'd1, 4'd8, EM_ROM_STEP);
-                                    end else if (text_rom_q == TOK_RX_BLKS) begin
-                                        rom_pc   <= rom_pc + 12'd1;
-                                        rom_wait <= 1'b1;
-                                        start_bcd((rx_chars >> 7) + {23'd0, |rx_chars[6:0]}, 4'd1, 4'd8, EM_ROM_STEP);
+                                        start_bcd({6'd0, em_blks_18}, 4'd1, 4'd8, EM_ROM_STEP);
                                     end else if (text_rom_q == TOK_RETRAINS) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         start_bcd({16'd0, retrains_cnt}, 4'd1, 4'd8, EM_ROM_STEP);
                                     end else if (text_rom_q == TOK_CALL_TIME) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         tok_sub  <= 4'd0;
                                         start_bcd({17'd0, call_hh}, 4'd2, 4'd0, EM_CALL_TIME);
                                     end else if (text_rom_q == TOK_EFF_SPEED) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
-                                        start_bcd(rate_to_val(eff_rate_id), 4'd1, 4'd0, EM_ROM_STEP);
+                                        start_bcd(em_rate_val, 4'd1, 4'd0, EM_ROM_STEP);
                                     end else if (text_rom_q == TOK_SREG_GRID) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         tok_idx  <= 6'd0;
                                         tok_col  <= 3'd0;
@@ -4879,7 +4661,7 @@ module hayes_modem #(
                                         em_state <= EM_SGRID_STEP;
                                     end else if (text_rom_q == TOK_LAST_DIAL ||
                                                  (text_rom_q == TOK_Z_ONE && z_query_is_last)) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         if (last_dial_len != 7'd0) begin
                                             str_base      <= 10'h080;
@@ -4892,19 +4674,19 @@ module hayes_modem #(
                                         end
                                     end else if (text_rom_q == TOK_Z_ONE) begin
                                         // Read length byte of &Z[z_query_slot] first via tok_sub=6 helper
-                                        rom_pc        <= rom_pc + 12'd1;
+                                        rom_pc        <= rom_pc_next;
                                         rom_wait      <= 1'b1;
-                                        em_ram_raddr  <= 10'h280 + {2'b00, z_query_slot, 6'd0};
+                                        em_ram_raddr  <= {2'b11, z_query_slot, 6'd0};
                                         em_ram_wait   <= 1'b1;
                                         em_state      <= EM_Z_ONE_LEN;
                                     end else if (text_rom_q == TOK_PHONE_ALL) begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                         tok_slot <= 2'd0;
                                         tok_sub  <= 4'd0;
                                         em_state <= EM_PHONE_LOOP;
                                     end else begin
-                                        rom_pc   <= rom_pc + 12'd1;
+                                        rom_pc   <= rom_pc_next;
                                         rom_wait <= 1'b1;
                                     end
                                 end
@@ -4918,10 +4700,10 @@ module hayes_modem #(
                                 end else if (state_q == 8'd0) begin
                                     em_state <= EM_ROM_STEP;
                                 end else begin
-                                    str_base      <= 10'h280 + {2'b00, z_query_slot, 6'd1};
+                                    str_base      <= {2'b11, z_query_slot, 6'd1};
                                     str_len       <= (state_q > 8'd54) ? 6'd54 : state_q[5:0];
                                     str_idx       <= 6'd0;
-                                    em_ram_raddr  <= 10'h280 + {2'b00, z_query_slot, 6'd1};
+                                    em_ram_raddr  <= {2'b11, z_query_slot, 6'd1};
                                     em_ram_wait   <= 1'b1;
                                     str_ret_state <= EM_ROM_STEP;
                                     em_state      <= EM_STR_DUMP;
@@ -4935,6 +4717,120 @@ module hayes_modem #(
 
                 default: m_state <= M_CMD_IDLE;
             endcase
+
+            // Single shared epilogues for write_state_ram, reset_call_stats, start_bcd, and start_emit
+            if (wram_req_b) begin
+                state_we    <= 1'b1;
+                state_waddr <= wram_addr_b;
+                state_wdata <= wram_data_b;
+                if (wram_addr_b[9:6] == 4'h4) begin
+                    case (wram_addr_b[5:0])
+                        6'd0:  s0  <= wram_data_b;
+                        6'd1:  s1  <= wram_data_b;
+                        6'd2:  s2  <= wram_data_b;
+                        6'd3:  s3  <= wram_data_b;
+                        6'd4:  s4  <= wram_data_b;
+                        6'd5:  s5  <= wram_data_b;
+                        6'd7:  s7  <= wram_data_b;
+                        6'd8:  s8  <= wram_data_b;
+                        6'd12: s12 <= wram_data_b;
+                        6'd13: s13 <= wram_data_b;
+                        6'd14: s14 <= wram_data_b;
+                        6'd18: s18 <= wram_data_b;
+                        6'd19: s19 <= wram_data_b;
+                        6'd22: s22 <= wram_data_b;
+                        6'd23: s23 <= wram_data_b;
+                        6'd27: s27 <= wram_data_b;
+                        6'h30: begin
+                            cfg_b       <= wram_data_b[0];
+                            cfg_c       <= wram_data_b[1];
+                            cfg_echo    <= wram_data_b[2];
+                            cfg_f       <= wram_data_b[3];
+                            cfg_k       <= wram_data_b[4];
+                            cfg_n       <= wram_data_b[5];
+                            cfg_pulse   <= wram_data_b[6];
+                            cfg_verbose <= wram_data_b[7];
+                        end
+                        6'h31: begin
+                            cfg_l     <= wram_data_b[1:0];
+                            cfg_m     <= wram_data_b[3:2];
+                            cfg_quiet <= wram_data_b[5:4];
+                            cfg_w     <= wram_data_b[7:6];
+                        end
+                        6'h32: begin
+                            cfg_x      <= wram_data_b[2:0];
+                            cfg_y      <= wram_data_b[3];
+                            cfg_telnet <= wram_data_b[4];
+                            cfg_cid    <= wram_data_b[6:5];
+                        end
+                        6'h33: begin
+                            cfg_amp_a <= wram_data_b[1:0];
+                            cfg_amp_b <= wram_data_b[3:2];
+                            cfg_amp_c <= wram_data_b[4];
+                            cfg_amp_d <= wram_data_b[6:5];
+                            cfg_amp_l <= wram_data_b[7];
+                        end
+                        6'h34: begin
+                            cfg_amp_g <= wram_data_b[1:0];
+                            cfg_amp_h <= wram_data_b[3:2];
+                            cfg_amp_k <= wram_data_b[5:4];
+                            cfg_amp_r <= wram_data_b[7:6];
+                        end
+                        6'h35: begin
+                            cfg_amp_i <= wram_data_b[2:0];
+                            cfg_amp_m <= wram_data_b[5:3];
+                            cfg_amp_p <= wram_data_b[6];
+                            cfg_amp_s <= wram_data_b[7];
+                        end
+                        6'h36: begin
+                            cfg_amp_n <= wram_data_b[3:0];
+                            cfg_amp_u <= wram_data_b[7:4];
+                        end
+                        6'h37: begin
+                            cfg_amp_x <= wram_data_b[1:0];
+                            cfg_amp_y <= wram_data_b[3:2];
+                        end
+                        default: ;
+                    endcase
+                end
+            end
+
+            if (rst_stats_req_b) begin
+                tx_chars         <= 24'd0;
+                rx_chars         <= 24'd0;
+                retrains_cnt     <= 8'd0;
+                tx_xoff_sent     <= 1'b0;
+                dte_rx_xoff_hold <= 1'b0;
+                inact_tick_cnt   <= 28'd0;
+                inact_sec_cnt    <= 6'd0;
+                inact_min_cnt    <= 8'd0;
+                if (!cfg_k) begin
+                    call_tick_cnt <= 28'd0;
+                    call_hh       <= 7'd0;
+                    call_mm       <= 6'd0;
+                    call_ss       <= 6'd0;
+                end
+            end
+
+            if (bcd_req_b) begin
+                bcd_acc       <= 32'd0;
+                bcd_sh        <= bcd_val_b;
+                bcd_bit       <= 5'd24;
+                bcd_zero_pad  <= bcd_zpad_b;
+                bcd_space_pad <= bcd_spad_b;
+                bcd_ret_state <= bcd_ret_b;
+                em_state      <= EM_BCD_RUN;
+            end
+
+            if (emit_req_b) begin
+                if (m_state == M_PARSE_CMD)
+                    cmd_len <= 7'd0;
+                resp_code     <= emit_code_b;
+                m_after_emit  <= emit_next_b;
+                em_state      <= EM_START;
+                screen_paused <= 1'b0;
+                m_state       <= emit_go_b;
+            end
         end
     end
 

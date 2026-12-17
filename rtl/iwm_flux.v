@@ -745,6 +745,7 @@ module iwm_flux (
             dbg_flux_count_after_idle <= 8'd0;
 `endif
         end else begin
+            m_whd[5:0] <= 6'h3F;
 `ifdef DEBUG_VERBOSE
             debug_cycle <= debug_cycle + 1;
 `endif

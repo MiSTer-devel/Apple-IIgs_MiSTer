@@ -590,7 +590,7 @@ module ssi263 #(
     //                       [18]=eClk, [17]=nClk, [16:13]=nCnt, [12:9]=n1,
     //                       [8:4]=n2, [3:0]=n3
     // -------------------------------------------------------------------------
-    function [29:0] settle_pass(
+    function automatic [29:0] settle_pass(
         input [29:0] st_in,
         input [1:0]  pw3_in,
         input [2:0]  sel_in,
@@ -1182,11 +1182,12 @@ module ssi263 #(
             tract_go <= src_go;
     end
 
-    // 8 x 96-bit capacitor plate banks stored in 4 parallel 8 x 24-bit Cyclone V MLABs
-    (* ramstyle = "MLAB, no_rw_check" *) reg signed [23:0] plate_ram0 [0:7];
-    (* ramstyle = "MLAB, no_rw_check" *) reg signed [23:0] plate_ram1 [0:7];
-    (* ramstyle = "MLAB, no_rw_check" *) reg signed [23:0] plate_ram2 [0:7];
-    (* ramstyle = "MLAB, no_rw_check" *) reg signed [23:0] plate_ram3 [0:7];
+    // 8 x 96-bit capacitor plate banks stored in 4 parallel 8 x 24-bit Cyclone V M10Ks
+    // (synchronous pre-addressed read 1 state ahead; zero read-during-write hazards)
+    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram0 [0:7];
+    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram1 [0:7];
+    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram2 [0:7];
+    (* ramstyle = "M10K, no_rw_check" *) reg signed [23:0] plate_ram3 [0:7];
 
     localparam [4:0]
         ST_IDLE  = 5'd0,
@@ -1217,7 +1218,6 @@ module ssi263 #(
 
     reg        has_excitation;
     reg        app_phase;
-    reg        app_phase_edge;
     reg        app_output_open;
     reg        app_fric1;
     reg        app_fric2;
@@ -1279,7 +1279,7 @@ module ssi263 #(
             if (v > 26'sd8388607)
                 sat24 = 24'sd8388607;
             else if (v < -26'sd8388608)
-                sat24 = -24'sd8388608;
+                sat24 = -24'sd8388607 - 24'sd1;
             else
                 sat24 = v[23:0];
         end
@@ -1339,7 +1339,8 @@ module ssi263 #(
         end
     endfunction
 
-    // Combinational MLAB read & shared 6-term MAC + Exact Reciprocal Divider
+    // Synchronous M10K read (pre-addressed 1 state ahead) & shared 6-term MAC + Exact Reciprocal Divider
+    reg [2:0]          next_rd_bank;
     reg [2:0]          rd_bank;
     reg                p_en;
     reg                p_weighted;
@@ -1350,10 +1351,20 @@ module ssi263 #(
     reg signed [25:0]  s0_v, s1_v, s2_v, s3_v;
     reg [13:0]         div_den;
 
-    wire signed [23:0] rd_p0 = plate_ram0[rd_bank];
-    wire signed [23:0] rd_p1 = plate_ram1[rd_bank];
-    wire signed [23:0] rd_p2 = plate_ram2[rd_bank];
-    wire signed [23:0] rd_p3 = plate_ram3[rd_bank];
+    reg signed [23:0]  rd_p0, rd_p1, rd_p2, rd_p3;
+    always @(*) begin
+        case (t_state)
+            ST_P0_4:  next_rd_bank = 3'd1;
+            ST_P0_5:  next_rd_bank = 3'd2;
+            ST_P0_6:  next_rd_bank = 3'd5;
+            ST_P0_8:  next_rd_bank = 3'd7;
+            ST_P1_3:  next_rd_bank = 3'd0;
+            ST_P1_5:  next_rd_bank = 3'd4;
+            ST_P1_7:  next_rd_bank = 3'd6;
+            ST_P1_10: next_rd_bank = 3'd3;
+            default:  next_rd_bank = 3'd0;
+        endcase
+    end
 
     reg [11:0] cap0, cap1, cap2, cap3;
     always @(*) begin
@@ -1373,7 +1384,61 @@ module ssi263 #(
     wire [13:0] f2q_den      = 14'd7000 + {1'b0, capsum_voice(app_f2q)};
     wire [13:0] f2q_keep_den = 14'd7000 + {1'b0, capsum_voice(f2q_keep)};
     wire [12:0] fric2_csum   = capsum_fric2(app_fric_amp);
-    wire signed [24:0] c143_delta = app_fric1 ? ($signed({m_c143_plate[23], m_c143_plate}) - $signed({m_fric1[23], m_fric1})) : 25'sd0;
+
+    // Two shared 25-bit pre-MAC subtractors across all t_state steps (Auto Resource Sharing = Off)
+    reg signed [23:0] sub0_a, sub0_b;
+    reg signed [23:0] sub1_a, sub1_b;
+    wire signed [24:0] sub0_25 = $signed({sub0_a[23], sub0_a}) - $signed({sub0_b[23], sub0_b});
+    wire signed [24:0] sub1_25 = $signed({sub1_a[23], sub1_a}) - $signed({sub1_b[23], sub1_b});
+    wire signed [25:0] sub0_26 = {sub0_25[24], sub0_25};
+    wire signed [25:0] sub1_26 = {sub1_25[24], sub1_25};
+
+    always @(*) begin
+        sub0_a = 24'sd0; sub0_b = 24'sd0;
+        sub1_a = 24'sd0; sub1_b = 24'sd0;
+        case (t_state)
+            ST_P0_3, ST_P1_2: begin
+                sub0_a = app_fric_drive; sub0_b = tr_old_fric;
+            end
+            ST_P0_6: begin
+                sub1_a = f2_out;         sub1_b = f1_out;
+            end
+            ST_P0_7: begin
+                sub0_a = f2_hist;        sub0_b = f2_fixed;
+                sub1_a = m_c143_plate;   sub1_b = m_fric1;
+            end
+            ST_P0_8: begin
+                sub1_a = f4_out;         sub1_b = f3_out;
+            end
+            ST_P0_9: begin
+                sub0_a = f4_hist;        sub0_b = f4_fixed;
+            end
+            ST_P1_3: begin
+                sub1_a = m_fric2_source; sub1_b = m_c151_plate;
+            end
+            ST_P1_5: begin
+                sub0_a = m_voice;        sub0_b = tr_old_voice;
+                sub1_a = f1_out;         sub1_b = m_voice;
+            end
+            ST_P1_6: begin
+                sub0_a = f1_hist;        sub0_b = f1_fixed;
+            end
+            ST_P1_7: begin
+                sub0_a = f1_out;         sub0_b = tr_old_f1;
+                sub1_a = f3_out;         sub1_b = f2_out;
+            end
+            ST_P1_8: begin
+                sub0_a = f3_hist;        sub0_b = f3_fixed;
+            end
+            ST_P1_9: begin
+                sub1_a = f5_out;         sub1_b = f4_out;
+            end
+            ST_P1_10: begin
+                sub0_a = f5_hist;        sub0_b = f5_fixed;
+            end
+            default: ;
+        endcase
+    end
 
     always @(*) begin
         rd_bank    = 3'd0;
@@ -1401,7 +1466,7 @@ module ssi263 #(
             end
             ST_P0_3, ST_P1_2: begin
                 s0_c    = -$signed({3'b000, fric2_csum});
-                s0_v    = $signed({{2{app_fric_drive[23]}}, app_fric_drive}) - $signed({{2{tr_old_fric[23]}}, tr_old_fric});
+                s0_v    = sub0_26;
                 div_den = 14'd3900;
             end
             ST_P0_4: begin
@@ -1426,7 +1491,7 @@ module ssi263 #(
                     s0_c   = 16'sd6800;
                     s0_v   = {{2{f2_hist[23]}}, f2_hist};
                     s1_c   = 16'sd4700;
-                    s1_v   = $signed({{2{f2_out[23]}}, f2_out}) - $signed({{2{f1_out[23]}}, f1_out});
+                    s1_v   = sub1_26;
                 end else begin
                     p_mask = f2q_new_mask;
                     s0_c   = $signed({2'b00, f2q_keep_den});
@@ -1439,16 +1504,16 @@ module ssi263 #(
                 p_mask   = app_f2;
                 p_target = {f2_hist[23], f2_hist};
                 s0_c     = 16'sd500;
-                s0_v     = $signed({{2{f2_hist[23]}}, f2_hist}) - $signed({{2{f2_fixed[23]}}, f2_fixed});
+                s0_v     = sub0_26;
                 s1_c     = -16'sd1000;
-                s1_v     = {c143_delta[24], c143_delta};
+                s1_v     = app_fric1 ? sub1_26 : 26'sd0;
                 div_den  = 14'd6800;
             end
             ST_P0_8: begin
                 s0_c    = 16'sd4300;
                 s0_v    = {{2{f4_hist[23]}}, f4_hist};
                 s1_c    = 16'sd4700;
-                s1_v    = $signed({{2{f4_out[23]}}, f4_out}) - $signed({{2{f3_out[23]}}, f3_out});
+                s1_v    = sub1_26;
                 div_den = 14'd4500;
             end
             ST_P0_9: begin
@@ -1457,7 +1522,7 @@ module ssi263 #(
                 p_mask   = app_f4;
                 p_target = {f4_hist[23], f4_hist};
                 s0_c     = 16'sd1670;
-                s0_v     = $signed({{2{f4_hist[23]}}, f4_hist}) - $signed({{2{f4_fixed[23]}}, f4_fixed});
+                s0_v     = sub0_26;
                 div_den  = 14'd4300;
             end
 
@@ -1484,12 +1549,12 @@ module ssi263 #(
                     s0_c = 16'sd11500;
                     s0_v = {{2{f1_hist[23]}}, f1_hist};
                     s1_c = 16'sd2700;
-                    s1_v = $signed({{2{f1_out[23]}}, f1_out}) - $signed({{2{m_voice[23]}}, m_voice});
+                    s1_v = sub1_26;
                     s2_c = -16'sd2700;
                     s2_v = {{2{m_voice[23]}}, m_voice};
                 end else begin
                     s0_c = -16'sd5400;
-                    s0_v = $signed({{2{m_voice[23]}}, m_voice}) - $signed({{2{tr_old_voice[23]}}, tr_old_voice});
+                    s0_v = sub0_26;
                 end
             end
             ST_P1_6: begin
@@ -1498,7 +1563,7 @@ module ssi263 #(
                 p_mask   = app_f1;
                 p_target = {f1_hist[23], f1_hist};
                 s0_c     = 16'sd250;
-                s0_v     = $signed({{2{f1_hist[23]}}, f1_hist}) - $signed({{2{f1_fixed[23]}}, f1_fixed});
+                s0_v     = sub0_26;
                 div_den  = 14'd11500;
             end
             ST_P1_7: begin
@@ -1507,12 +1572,12 @@ module ssi263 #(
                     s0_c = 16'sd4700;
                     s0_v = {{2{f3_hist[23]}}, f3_hist};
                     s1_c = 16'sd3900;
-                    s1_v = $signed({{2{f3_out[23]}}, f3_out}) - $signed({{2{f2_out[23]}}, f2_out});
-                    s2_c = 16'sd2000;
-                    s2_v = $signed({{2{tr_old_f1[23]}}, tr_old_f1}) - $signed({{2{f1_out[23]}}, f1_out});
+                    s1_v = sub1_26;
+                    s2_c = -16'sd2000;
+                    s2_v = sub0_26;
                 end else begin
                     s0_c = -16'sd2000;
-                    s0_v = $signed({{2{f1_out[23]}}, f1_out}) - $signed({{2{tr_old_f1[23]}}, tr_old_f1});
+                    s0_v = sub0_26;
                 end
             end
             ST_P1_8: begin
@@ -1521,7 +1586,7 @@ module ssi263 #(
                 p_mask   = app_f3;
                 p_target = {f3_hist[23], f3_hist};
                 s0_c     = 16'sd820;
-                s0_v     = $signed({{2{f3_hist[23]}}, f3_hist}) - $signed({{2{f3_fixed[23]}}, f3_fixed});
+                s0_v     = sub0_26;
                 div_den  = 14'd4700;
             end
             ST_P1_9: begin
@@ -1534,12 +1599,12 @@ module ssi263 #(
                     s0_c = 16'sd3450;
                     s0_v = {{2{f5_hist[23]}}, f5_hist};
                     s1_c = 16'sd4700;
-                    s1_v = $signed({{2{f5_out[23]}}, f5_out}) - $signed({{2{f4_out[23]}}, f4_out});
+                    s1_v = sub1_26;
                 end
             end
             ST_P1_10: begin
                 s0_c    = 16'sd4700;
-                s0_v    = $signed({{2{f5_hist[23]}}, f5_hist}) - $signed({{2{f5_fixed[23]}}, f5_fixed});
+                s0_v    = sub0_26;
                 div_den = 14'd3450;
             end
             ST_P1_11: begin
@@ -1596,8 +1661,8 @@ module ssi263 #(
                                  $signed({{2{prod5[41]}}, prod5});
 
     wire [13:0]        half_den  = {1'b0, div_den[13:1]};
-    wire signed [43:0] rounded   = (div_num < 44'sd0) ? (div_num - $signed({30'd0, half_den}))
-                                                      : (div_num + $signed({30'd0, half_den}));
+    wire signed [43:0] half_adj  = div_num[43] ? -$signed({30'd0, half_den}) : $signed({30'd0, half_den});
+    wire signed [43:0] rounded   = div_num + half_adj;
     wire               div_neg   = rounded[43];
     wire [43:0]        rounded_u = rounded;
     wire [43:0]        abs_n     = div_neg ? (44'd0 - rounded_u) : rounded_u;
@@ -1614,7 +1679,7 @@ module ssi263 #(
     wire signed [23:0] q_signed  = q_sgn25[23:0];
 
     wire signed [23:0] div_q = (div_num == 44'sd0)               ? 24'sd0 :
-                               (abs_n >= {7'd0, div_den, 23'd0}) ? (div_neg ? -24'sd8388608 : 24'sd8388607) :
+                               (abs_n >= {7'd0, div_den, 23'd0}) ? (div_neg ? (-24'sd8388607 - 24'sd1) : 24'sd8388607) :
                                q_signed;
 
     // MLAB write-port signals (single write address/value + 4-bit per-plate enable)
@@ -1653,11 +1718,42 @@ module ssi263 #(
         endcase
     end
 
+    // Shared post-divider 26-bit accumulator + saturator across all t_state steps
+    reg signed [23:0] acc_base;
+    reg               acc_sub;
+    always @(*) begin
+        acc_base = 24'sd0;
+        acc_sub  = 1'b0;
+        case (t_state)
+            ST_P0_1, ST_P0_3, ST_P1_2:          begin acc_base = m_fric2_source; acc_sub = 1'b0; end
+            ST_P0_2, ST_P0_4, ST_P1_1, ST_P1_3: begin acc_base = m_fric2_shape;  acc_sub = 1'b0; end
+            ST_P0_5:                            begin acc_base = m_fric1;        acc_sub = 1'b1; end
+            ST_P0_7:                            begin acc_base = f2_out;         acc_sub = 1'b1; end
+            ST_P0_9:                            begin acc_base = f4_out;         acc_sub = 1'b1; end
+            ST_P1_4:                            begin acc_base = m_voice;        acc_sub = 1'b1; end
+            ST_P1_5:                            begin acc_base = f1_hist;        acc_sub = 1'b0; end
+            ST_P1_6:                            begin acc_base = f1_out;         acc_sub = 1'b1; end
+            ST_P1_7:                            begin acc_base = f3_hist;        acc_sub = 1'b0; end
+            ST_P1_8:                            begin acc_base = f3_out;         acc_sub = 1'b1; end
+            ST_P1_9:                            begin acc_base = f5_hist;        acc_sub = 1'b0; end
+            ST_P1_10:                           begin acc_base = f5_out;         acc_sub = 1'b1; end
+            ST_P1_11:                           begin acc_base = m_output;       acc_sub = 1'b1; end
+            default: ;
+        endcase
+    end
+    wire signed [25:0] acc_base_26 = $signed({{2{acc_base[23]}}, acc_base});
+    wire signed [25:0] acc_divq_26 = acc_sub ? -$signed({{2{div_q[23]}}, div_q}) : $signed({{2{div_q[23]}}, div_q});
+    wire signed [23:0] acc_sat     = sat24(acc_base_26 + acc_divq_26);
+
     always @(posedge clk) begin
         if (wr_mask[0]) plate_ram0[wr_bank] <= wr_val;
         if (wr_mask[1]) plate_ram1[wr_bank] <= wr_val;
         if (wr_mask[2]) plate_ram2[wr_bank] <= wr_val;
         if (wr_mask[3]) plate_ram3[wr_bank] <= wr_val;
+        rd_p0 <= plate_ram0[next_rd_bank];
+        rd_p1 <= plate_ram1[next_rd_bank];
+        rd_p2 <= plate_ram2[next_rd_bank];
+        rd_p3 <= plate_ram3[next_rd_bank];
     end
 
     wire ev_changed = ev_phase_edge ||
@@ -1681,7 +1777,6 @@ module ssi263 #(
             init_idx         <= 3'd0;
             has_excitation   <= 1'b0;
             app_phase        <= 1'b0;
-            app_phase_edge   <= 1'b0;
             app_output_open  <= 1'b1;
             app_fric1        <= 1'b1;
             app_fric2        <= 1'b0;
@@ -1734,7 +1829,6 @@ module ssi263 #(
                     if (tract_go) begin
                         if (!has_excitation && ev_voice_drive == 24'sd0 && ev_fric_drive == 24'sd0) begin
                             app_phase       <= ev_phase;
-                            app_phase_edge  <= ev_phase_edge;
                             app_output_open <= ev_output_open;
                             app_fric1       <= ev_fric1;
                             app_fric2       <= ev_fric2;
@@ -1761,7 +1855,6 @@ module ssi263 #(
                                 tr_old_fric   <= app_fric_drive;
 
                                 app_phase       <= ev_phase;
-                                app_phase_edge  <= ev_phase_edge;
                                 app_output_open <= ev_output_open;
                                 app_fric1       <= ev_fric1;
                                 app_fric2       <= ev_fric2;
@@ -1802,30 +1895,30 @@ module ssi263 #(
                 ST_P0_1: begin
                     if (tr_phi0) begin
                         tr_delta       <= div_q;
-                        m_fric2_source <= sat24($signed({{2{m_fric2_source[23]}}, m_fric2_source}) + $signed({{2{div_q[23]}}, div_q}));
+                        m_fric2_source <= acc_sat;
                     end
                     t_state <= ST_P0_2;
                 end
                 ST_P0_2: begin
                     if (tr_phi0)
-                        m_fric2_shape <= sat24($signed({{2{m_fric2_shape[23]}}, m_fric2_shape}) + $signed({{2{div_q[23]}}, div_q}));
+                        m_fric2_shape <= acc_sat;
                     t_state <= ST_P0_3;
                 end
                 ST_P0_3: begin
                     tr_edge_delta  <= div_q;
-                    m_fric2_source <= sat24($signed({{2{m_fric2_source[23]}}, m_fric2_source}) + $signed({{2{div_q[23]}}, div_q}));
+                    m_fric2_source <= acc_sat;
                     m_c150_delta   <= 24'sd0;
                     m_c151_delta   <= 25'sd0;
                     t_state        <= ST_P0_4;
                 end
                 ST_P0_4: begin
-                    m_fric2_shape <= sat24($signed({{2{m_fric2_shape[23]}}, m_fric2_shape}) + $signed({{2{div_q[23]}}, div_q}));
+                    m_fric2_shape <= acc_sat;
                     if (app_fric2)
                         m_c151_plate <= m_fric2_source;
                     t_state <= ST_P0_5;
                 end
                 ST_P0_5: begin
-                    m_fric1 <= sat24($signed({{2{m_fric1[23]}}, m_fric1}) - $signed({{2{div_q[23]}}, div_q}));
+                    m_fric1 <= acc_sat;
                     t_state <= ST_P0_6;
                 end
                 ST_P0_6: begin
@@ -1834,7 +1927,7 @@ module ssi263 #(
                     t_state <= ST_P0_7;
                 end
                 ST_P0_7: begin
-                    f2_out   <= sat24($signed({{2{f2_out[23]}}, f2_out}) - $signed({{2{div_q[23]}}, div_q}));
+                    f2_out   <= acc_sat;
                     f2_fixed <= f2_hist;
                     if (app_fric1)
                         m_c143_plate <= m_fric1;
@@ -1846,7 +1939,7 @@ module ssi263 #(
                     t_state <= ST_P0_9;
                 end
                 ST_P0_9: begin
-                    f4_out   <= sat24($signed({{2{f4_out[23]}}, f4_out}) - $signed({{2{div_q[23]}}, div_q}));
+                    f4_out   <= acc_sat;
                     f4_fixed <= f4_hist;
                     if (app_output_open)
                         m_reconstruction <= m_output;
@@ -1858,70 +1951,58 @@ module ssi263 #(
                 // -------------------------------------------------------------
                 ST_P1_1: begin
                     if (tr_phi1)
-                        m_fric2_shape <= sat24($signed({{2{m_fric2_shape[23]}}, m_fric2_shape}) + $signed({{2{div_q[23]}}, div_q}));
+                        m_fric2_shape <= acc_sat;
                     t_state <= ST_P1_2;
                 end
                 ST_P1_2: begin
                     tr_edge_delta  <= div_q;
-                    m_fric2_source <= sat24($signed({{2{m_fric2_source[23]}}, m_fric2_source}) + $signed({{2{div_q[23]}}, div_q}));
+                    m_fric2_source <= acc_sat;
                     m_c150_delta   <= div_q;
                     t_state        <= ST_P1_3;
                 end
                 ST_P1_3: begin
-                    m_fric2_shape <= sat24($signed({{2{m_fric2_shape[23]}}, m_fric2_shape}) + $signed({{2{div_q[23]}}, div_q}));
-                    m_c151_delta  <= app_fric2 ? ($signed({m_fric2_source[23], m_fric2_source}) - $signed({m_c151_plate[23], m_c151_plate})) : 25'sd0;
+                    m_fric2_shape <= acc_sat;
+                    m_c151_delta  <= app_fric2 ? sub1_25 : 25'sd0;
                     if (app_fric2)
                         m_c151_plate <= m_fric2_source;
                     t_state <= ST_P1_4;
                 end
                 ST_P1_4: begin
-                    m_voice <= sat24($signed({{2{m_voice[23]}}, m_voice}) - $signed({{2{div_q[23]}}, div_q}));
+                    m_voice <= acc_sat;
                     t_state <= ST_P1_5;
                 end
                 ST_P1_5: begin
-                    if (tr_phi1)
-                        f1_hist <= div_q;
-                    else
-                        f1_hist <= sat24($signed({{2{f1_hist[23]}}, f1_hist}) + $signed({{2{div_q[23]}}, div_q}));
+                    f1_hist   <= tr_phi1 ? div_q : acc_sat;
                     tr_old_f1 <= f1_out;
                     t_state   <= ST_P1_6;
                 end
                 ST_P1_6: begin
-                    f1_out   <= sat24($signed({{2{f1_out[23]}}, f1_out}) - $signed({{2{div_q[23]}}, div_q}));
+                    f1_out   <= acc_sat;
                     f1_fixed <= f1_hist;
                     t_state  <= ST_P1_7;
                 end
                 ST_P1_7: begin
-                    if (tr_phi1)
-                        f3_hist <= div_q;
-                    else
-                        f3_hist <= sat24($signed({{2{f3_hist[23]}}, f3_hist}) + $signed({{2{div_q[23]}}, div_q}));
+                    f3_hist <= tr_phi1 ? div_q : acc_sat;
                     t_state <= ST_P1_8;
                 end
                 ST_P1_8: begin
-                    f3_out   <= sat24($signed({{2{f3_out[23]}}, f3_out}) - $signed({{2{div_q[23]}}, div_q}));
+                    f3_out   <= acc_sat;
                     f3_fixed <= f3_hist;
                     t_state  <= ST_P1_9;
                 end
                 ST_P1_9: begin
-                    if (tr_phi1)
-                        f5_hist <= div_q;
-                    else
-                        f5_hist <= sat24($signed({{2{f5_hist[23]}}, f5_hist}) + $signed({{2{div_q[23]}}, div_q}));
+                    f5_hist <= tr_phi1 ? div_q : acc_sat;
                     t_state <= ST_P1_10;
                 end
                 ST_P1_10: begin
-                    f5_out   <= sat24($signed({{2{f5_out[23]}}, f5_out}) - $signed({{2{div_q[23]}}, div_q}));
+                    f5_out   <= acc_sat;
                     f5_fixed <= f5_hist;
                     t_state  <= ST_P1_11;
                 end
                 ST_P1_11: begin
-                    if (tr_phi1)
-                        m_output <= div_q;
-                    else
-                        m_output <= sat24($signed({{2{m_output[23]}}, m_output}) - $signed({{2{div_q[23]}}, div_q}));
+                    m_output <= tr_phi1 ? div_q : acc_sat;
                     if (app_output_open)
-                        m_reconstruction <= tr_phi1 ? div_q : sat24($signed({{2{m_output[23]}}, m_output}) - $signed({{2{div_q[23]}}, div_q}));
+                        m_reconstruction <= tr_phi1 ? div_q : acc_sat;
                     t_state <= ST_IDLE;
                 end
 
