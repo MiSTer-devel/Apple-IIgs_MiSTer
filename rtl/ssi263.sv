@@ -1231,16 +1231,22 @@ module ssi263 #(
                     endcase
                 end
             end else if (sc01_wr) begin
-                // Votrax SC-01A phoneme write via VIA1 ORB ($Cn00, PCR=$B0):
-                // Translates 6-bit Votrax phoneme into one-shot SSI-263 speech
-                // (98,304 PH0 ticks @ DR=00/RATE=10) and drops A/!R (sc01_ar)
-                // low until completion raises sc01_ar 0->1 on VIA1.CB1.
+                // Votrax SC-01A phoneme write via VIA1 ORB ($Cn00, PCR[7:4]=$B):
+                // Translates 6-bit Votrax phoneme + 2-bit I2:I1 inflection pitch
+                // (PB7:PB6) into one-shot SSI-263 speech (98,304 PH0 ticks @
+                // DR=00/RATE=10) and drops A/!R (sc01_ar) low until completion
+                // raises sc01_ar 0->1 on VIA1.CB1.
                 sc01_active      <= 1'b1;
                 sc01_ar          <= 1'b0;
                 d7               <= 1'b0;
                 enable_ints      <= 1'b0;
                 r0               <= {2'b00, sc01_mapped_phon};
-                r1               <= 8'h51;
+                case (sc01_din[7:6])
+                    2'b00: r1 <= 8'h41;
+                    2'b01: r1 <= 8'h4D;
+                    2'b10: r1 <= 8'h55;
+                    2'b11: r1 <= 8'h61;
+                endcase
                 r2               <= 8'hA8;
                 r3               <= (sc01_mapped_phon == 6'h00) ? 8'h50 : 8'h5C;
                 r4               <= 8'hE7;

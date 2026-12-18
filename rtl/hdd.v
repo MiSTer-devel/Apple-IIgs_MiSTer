@@ -151,8 +151,11 @@ module hdd(
     );
 
     integer mi, ci;
-    reg [2:0] apm_alloc_idx;
+    reg [2:0]  apm_alloc_idx;
+    reg [3:0]  img_mounted_d = 4'b0000;
+    wire [3:0] img_mount_stb = img_mounted & ~img_mounted_d;
     always @(posedge CLK_14M) begin
+        img_mounted_d <= img_mounted;
         if (sp_clr_switched)
             hdd_switched[sp_u] <= 1'b0;
 
@@ -184,7 +187,7 @@ module hdd(
         end
 
         for (mi = 0; mi < 4; mi = mi + 1) begin
-            if (img_mounted[mi]) begin
+            if (img_mount_stb[mi]) begin
                 for (ci = 0; ci < 4; ci = ci + 1) begin
                     if ((ci != mi) && hdd_is_child[ci] && (hdd_phys_sd[ci] == mi[1:0])) begin
                         hdd_mounted[ci]  <= 1'b0;
@@ -981,7 +984,7 @@ module hdd(
                 ST_APM_EVAL: begin
                     if (IO_SELECT || DEVICE_SELECT)
                         DMA <= 1'b1;
-                    if (img_mounted[apm_unit]) begin
+                    if (img_mount_stb[apm_unit]) begin
                         // Aborted by an immediate remount/unmount on the same slot
                         apm_active <= 1'b0;
                         DMA        <= 1'b0;

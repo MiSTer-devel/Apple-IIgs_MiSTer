@@ -4314,11 +4314,26 @@ static bool text_contains_ci(const std::string& hay, const std::string& needle) 
 	return lower(hay).find(lower(needle)) != std::string::npos;
 }
 
-// Reset at frame functionality (for testing reset)
+// Reset at frame functionality (supports repeatable / comma-separated frames)
 // ------------------------------------------------
-int reset_at_frame = -1;
-bool reset_at_frame_enabled = false;
-bool reset_at_frame_cold = false;  // true = cold reset, false = warm reset
+struct ScheduledReset {
+	int frame;
+	bool cold;
+	bool fired;
+};
+std::vector<ScheduledReset> reset_schedule;
+
+static void add_scheduled_resets(const char* spec, bool cold) {
+	const char* p = spec;
+	while (*p) {
+		char* end = nullptr;
+		long f = std::strtol(p, &end, 10);
+		if (end == p) break;
+		reset_schedule.push_back({(int)f, cold, false});
+		printf("Will trigger %s reset at frame %ld\n", cold ? "COLD" : "WARM", f);
+		p = (*end == ',') ? (end + 1) : end;
+	}
+}
 
 // Memory dump functionality
 // -------------------------
@@ -5102,17 +5117,9 @@ int main(int argc, char** argv, char** env) {
 			printf("Will stop simulation at frame %d\n", stop_at_frame);
 			i++; // Skip the next argument since it's the frame number
 		} else if (strcmp(argv[i], "--reset-at-frame") == 0 && i + 1 < argc) {
-			reset_at_frame_enabled = true;
-			reset_at_frame = std::stoi(argv[i + 1]);
-			reset_at_frame_cold = false;
-			printf("Will trigger WARM reset at frame %d\n", reset_at_frame);
-			i++;
+			add_scheduled_resets(argv[++i], false);
 		} else if (strcmp(argv[i], "--cold-reset-at-frame") == 0 && i + 1 < argc) {
-			reset_at_frame_enabled = true;
-			reset_at_frame = std::stoi(argv[i + 1]);
-			reset_at_frame_cold = true;
-			printf("Will trigger COLD reset at frame %d\n", reset_at_frame);
-			i++;
+			add_scheduled_resets(argv[++i], true);
 		} else if (strcmp(argv[i], "--enable-csv-trace") == 0) {
 			g_csv_trace_enabled = true;
 			printf("CSV memory trace logging enabled (vsim_trace.csv)\n");
@@ -5797,13 +5804,15 @@ int main(int argc, char** argv, char** env) {
                        s.done = true;
                    }
                }
-               // Trigger reset at frame (for testing reset functionality)
-               if (reset_at_frame_enabled && video.count_frame == reset_at_frame) {
-                   fprintf(stderr, "Triggering %s reset at frame %d\n",
-                           reset_at_frame_cold ? "COLD" : "WARM", reset_at_frame);
-                   reset_pending = 1;
-                   reset_pending_cold = reset_at_frame_cold ? 1 : 0;
-                   reset_at_frame_enabled = false;  // Only trigger once
+               // Trigger reset at frame(s) (for testing reset functionality)
+               for (auto& sr : reset_schedule) {
+                   if (!sr.fired && video.count_frame == sr.frame) {
+                       fprintf(stderr, "Triggering %s reset at frame %d\n",
+                               sr.cold ? "COLD" : "WARM", sr.frame);
+                       reset_pending = 1;
+                       reset_pending_cold = sr.cold ? 1 : 0;
+                       sr.fired = true;
+                   }
                }
                if (!stop_on_text.empty()) {
                    std::string scr = read_apple2_text_screen();
@@ -6193,12 +6202,14 @@ int main(int argc, char** argv, char** env) {
 		}
 		
 		// Check if we should trigger reset at this frame
-		if (reset_at_frame_enabled && video.count_frame == reset_at_frame) {
-			fprintf(stderr, "GUI: Triggering %s reset at frame %d\n",
-					reset_at_frame_cold ? "COLD" : "WARM", reset_at_frame);
-			reset_pending = 1;
-			reset_pending_cold = reset_at_frame_cold ? 1 : 0;
-			reset_at_frame_enabled = false;  // Only trigger once
+		for (auto& sr : reset_schedule) {
+			if (!sr.fired && video.count_frame == sr.frame) {
+				fprintf(stderr, "GUI: Triggering %s reset at frame %d\n",
+						sr.cold ? "COLD" : "WARM", sr.frame);
+				reset_pending = 1;
+				reset_pending_cold = sr.cold ? 1 : 0;
+				sr.fired = true;
+			}
 		}
 
 		// Check if we should stop at this frame

@@ -22,7 +22,7 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
     - Low-Res (GR) & Double Low-Res.
     - Hi-Res (HGR) & Double Hi-Res (DHR) graphics.
     - Super Hi-Res (SHR) graphics (320x200 & 640x200 modes, up to 16 colors per line from 16 customizable palettes of 256 colors).
-  - Cycle-exact Floating Bus ("vaporlock") implementation for legacy software compatibility.
+  - Cycle-exact Floating Bus ("vaporlock") implementation, mid-scanline Apple II / Super Hi-Res hybrid beam-racing (`NEWVIDEO[7]` / per-line `SCB[7]`), and Mega II `$C041`/`$C046`/`$C048` `AN3`-edge interrupt latches for legacy and demo software compatibility.
   - Color-accurate 16-color Double Hi-Res (DHR) decoding with AppleColor RGB decode, honoring the NEWVIDEO[5] monochrome toggle.
   - Fixed horizontal first-byte truncation for pixel-perfect Double Hi-Res rendering.
   - PAL (50Hz) and NTSC (60Hz) display timing (PAL scanline timings selected via LANGSEL register bit 4; see "50 Hz (PAL)" below).
@@ -36,7 +36,7 @@ This repository contains a Verilog recreation of the Apple IIGS computer for the
   - Per-round sample-and-hold mixer keeps voice loudness uniform across all `$E1` active-oscillator counts, paired with an AC-coupled `$C030` Apple II speaker circuit.
   - OSD → System → Audio Output: **Auto (Stereo/Mono)** (plays mono titles centered on both channels and switches automatically to stereo when `CA0` stereo voices play), **Stereo Card** (strict `CA0` left/right routing), or **Mono (Stock IIgs)**.
   - OSD → Sound & MIDI:
-    - **Sound Card**: **Phasor (12-Voice)**, **Mockingboard**, or **Echo+** expansion sound card in **Slot 4** or **Slot 5** (dual R6522 VIAs, four AY-3-8913 PSGs, and Silicon Systems SSI-263 speech synthesizer, with selectable `100%`–`25%` card volume).
+    - **Sound Card**: **Phasor (12-Voice)**, **Mockingboard**, or **Echo+** expansion sound card in **Slot 4** or **Slot 5** (dual R6522 VIAs, four AY-3-8913 PSGs, dual Silicon Systems SSI-263AP speech synthesizer sockets at `$Cn40` & `$Cn20` with `$Cn60` dual-write broadcast and automatic centered-mono to Left/Right stereo speech panning, plus Mockingboard Sound/Speech I Votrax SC-01A phoneme & 4-level inflection compatibility on `VIA1 ORB`/`CB1`, with selectable `100%`–`25%` card volume).
     - **MIDI Interface**: **Apple MIDI** (31,250 bps external 1 MHz `TRxC` on IIgs Modem Slot 2 or Printer Slot 1 with concurrent 1 kHz BRG timer) or **Passport / Yamaha Apple II MIDI Card** (MC6840 PTM + MC6850 ACIA in Slot 2 or Slot 4), routed directly to MiSTer **mt32-pi** (mixed over stereo I2S) and/or MiSTer's Linux/USB MIDI UART (`UART Mode: MIDI`).
 - **Input, Networking & Peripherals**:
   - Apple Desktop Bus (ADB) controller simulation supporting keyboard, mouse, GEOS/raw-ADB mouse & keyboard SRQ modes, and ROM 01/03 KeyGLU protocol.
@@ -60,7 +60,7 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
   * **`.hdv`**: Raw ProDOS hard drive images.
   * **`.po`**: ProDOS-ordered disk images.
   * **`.2mg`**: 2IMG disk images (including >32 MB SmartPort/HFS/ProDOS volumes and locked/read-only `.2mg` files).
-  * **`.iso` / `.img`**: Read-only optical CD-ROM / raw block images and Apple Partition Map (APM) multi-partition images (with companion `Main_MiSTer` auto-mounting additional HFS/ProDOS partitions across free Slot 7 units).
+  * **`.iso` / `.img`**: Read-only optical CD-ROM / raw block images and Apple Partition Map (APM) / hybrid ISO-9660 multi-partition images (automatically exposing up to 4 bootable/mountable HFS, ProDOS, and ISO-9660 partitions across free Slot 7 SmartPort units directly in FPGA hardware on stock `Main_MiSTer`).
 * **Key Features**:
   * Implements both the classic ProDOS block entrypoint (`$C70A`) and the Apple IIgs **SmartPort / Extended SmartPort** protocol (`$C70D`), supporting up to **4 mounted volumes**, **32-bit block addressing** (>32 MB volumes), and **24-bit cross-bank DMA** across all RAM banks.
   * Auto-boots on startup through the system's expansion slot boot ROM scan sequence (`$C700–$C7FF`), and hides the card signature cleanly when no hard disk is mounted.
@@ -69,8 +69,8 @@ The core emulates the standard Apple IIgs disk subsystem, supporting three disti
 ### 2. 3.5" Floppy Drives (Slot 5)
 * **OSD Mapping**: `S2` (**WOZ 3.5 D1**) and `S5` (**WOZ 3.5 D2**).
 * **Supported File Formats**:
-  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (supported on both Drive 1 and Drive 2, including WOZ 2.1/3 `FLUX`-to-`BITS` write promotion; recommended for maximum accuracy and copy-protected titles).
-  * **`.po` / `.2mg` / `.dsk` / `.dc42`**: ProDOS-ordered, 2IMG, and 800K DiskCopy 4.2 disk images (Drive 1 `S2` and Drive 2 `S5`, converted to WOZ in RAM by MiSTer Main with per-track write-back and `.dc42` header checksum updates).
+  * **`.woz`**: WOZ 1.x and 2.x flux-level disk images (400K single-sided and 800K double-sided GCR on both Drive 1 and Drive 2, including WOZ `INFO[3]` cross-track angular phase synchronization and WOZ 2.1/3 `FLUX`-to-`BITS` write promotion; recommended for maximum accuracy and copy-protected titles).
+  * **`.po` / `.2mg` / `.dsk` / `.dc42`**: ProDOS-ordered, 2IMG, and 800K DiskCopy 4.2 disk images (Drive 1 `S2` and Drive 2 `S5`, converted to WOZ in RAM by MiSTer Main with per-track write-back, in-core 3.5" disk formatting support, and `.dc42` header checksum updates).
 * **Key Features**:
   * Full read, write, and in-core disk formatting support (including formatting blank/unmapped WOZ1 & WOZ2 tracks, automatic IEEE `CRC-32` header updates, and pre-swap dirty-track flushing when opening the OSD).
   * Emulates the Apple 3.5" drive's internal microcontroller, supporting the SmartPort protocol over the IWM bus (using registers `$C0EC`/`$C0ED` and REQ/BSY handshaking).

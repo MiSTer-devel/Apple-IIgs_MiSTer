@@ -95,7 +95,7 @@ module phasor (
 
     // -------------------------------------------------------------------------
     // Dual SSI-263AP Speech Sockets ($Cn40 Primary, $Cn20 Secondary, $Cn60 Both)
-    // + Votrax SC-01A Compatibility on VIA1 ORB ($Cn00, PCR=$B0 -> VIA1.CB1)
+    // + Votrax SC-01A Compatibility on VIA1 ORB ($Cn00, PCR[7:4]=$B -> VIA1.CB1)
     // -------------------------------------------------------------------------
     wire [7:0]         via1_ddrb;
     wire [7:0]         via1_pcr;
@@ -109,7 +109,7 @@ module phasor (
     wire               sc01_wr_sel = card_en && io_sel && we &&
                                      (eff_mode == MODE_MB) &&
                                      !addr[7] && !addr[6] && !addr[5] && (addr[3:0] == 4'h0) &&
-                                     (via1_pcr == 8'hB0);
+                                     (via1_pcr[7:4] == 4'hB);
     wire [7:0]         sc01_din    = (din & via1_ddrb) | (~via1_ddrb);
 
     wire [8:0]         ssi1_rom_addr;

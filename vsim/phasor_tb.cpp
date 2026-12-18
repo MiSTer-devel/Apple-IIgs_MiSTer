@@ -1165,7 +1165,7 @@ static void test_votrax_sc01_compat(PhasorHarness& h) {
     for (int i = 0; i < 105000; ++i) h.step_ph0_idle();
     CHECK((h.io_read(0x0D) & 0x10) == 0, "SC-01 phoneme must be one-shot (must not repeat after completion)");
 
-    // 2. Ape Escape (AppleWin GH#952): DDRB = $BF (bit 6 input -> pulled high to 1) + ORB = $3F
+    // 2. Ape Escape (R6522 Port B passive pull-up): DDRB = $BF (bit 6 input -> pulled high to 1) + ORB = $3F
     h.io_write(0x02, 0xBF);
     h.io_write(0x00, 0x3F); // Effective Port B = ($3F & $BF) | $40 = $7F -> phoneme $3F (STOP)
     int ape_ticks = 0;
@@ -1198,6 +1198,34 @@ static void test_votrax_sc01_compat(PhasorHarness& h) {
     h.io_write(0x00, 0x3F);
     CHECK(h.dut->irq == 0 && (h.io_read(0x0D) & 0x10) == 0,
           "Next SC-01 ORB write must clear VIA1.IFR[4] and deassert /IRQ");
+    for (int i = 0; i < 105000; ++i) h.step_ph0_idle();
+
+    // 4. Port-A PCR[3:0] independence (PCR = $BC) & 4-level I2:I1 (PB7:PB6) inflection pitch scaling
+    h.io_write(0x0C, 0xBC); // Port B = $B (SC-01 CB2 pulse + CB1 pos-edge), Port A = $C (CA2 low)
+    int zc_inf[4] = {0, 0, 0, 0};
+    for (int inf = 0; inf < 4; ++inf) {
+        // Pre-settle vowel '$2C' on inf==0, or measure steady-state hysteresis zero-crossings
+        h.io_write(0x0D, 0x7F);
+        h.io_write(0x00, (uint8_t)((inf << 6) | 0x2C)); // I2:I1 = inf, phoneme = $2C ('E' vowel)
+        bool pos_arm = false;
+        int ticks_inf = 0;
+        while (h.dut->irq == 0) {
+            h.step_ph0_idle();
+            if (ticks_inf >= 20000) {
+                int16_t al = (int16_t)h.dut->audio_l;
+                if (al >= 800) pos_arm = true;
+                else if (al <= -800 && pos_arm) {
+                    ++zc_inf[inf];
+                    pos_arm = false;
+                }
+            }
+            ++ticks_inf;
+            CHECK(ticks_inf <= 120000, "Timeout waiting for SC-01 CB1 /IRQ under PCR=$BC (inf=%d)", inf);
+        }
+    }
+    CHECK(zc_inf[0] > 4 && zc_inf[0] < zc_inf[1] && zc_inf[1] < zc_inf[2] && zc_inf[2] < zc_inf[3],
+          "SC-01 I2:I1 4-level inflection pitch must scale monotonically (zc=%d,%d,%d,%d)",
+          zc_inf[0], zc_inf[1], zc_inf[2], zc_inf[3]);
 
     // DisableSC01 (PCR = $00): ORB writes for AY1 PSG control must NOT trigger SC-01!
     h.io_write(0x0C, 0x00);

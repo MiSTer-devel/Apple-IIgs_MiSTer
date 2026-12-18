@@ -17,6 +17,10 @@
 ;        negative-edge IFR[1] IRQ + 1 MHz STA $C440,X Willy Byte false-read
 ;   S06: SSI-263 speech in Phasor Native mode: $C440/$C460 bit-7 D7 readback,
 ;        R3(CTL=0)/R4 non-clear, DR=00 (D7=1, /IRQ=0), & live direct /IRQ ISR
+;   S07: Dual SSI-263AP Socket 2 ($C420 -> VIA1.CA1 in MB mode & direct /IRQ in
+;        Phasor Native mode) + $C460 dual-socket broadcast & D7 OR-readback
+;   S08: Votrax SC-01A compatibility on VIA1 ORB ($C400, PCR=$B0 -> VIA1.CB1
+;        live 65C816 /IRQ, DDRB=$BF pull-up & one-shot completion)
 ;
         ORG   $2000
         TYP   $FF
@@ -33,6 +37,7 @@ VIA1_MB   EQU $C400
 VIA1_PH   EQU $C410
 VIA2_BASE EQU $C480
 VIA_BOTH  EQU $C490
+SSI2_BASE EQU $C420
 SSI_BASE  EQU $C440
 SSI_MIRR  EQU $C460
 
@@ -47,7 +52,10 @@ START
         STA   IRQ_VIA1
         STA   IRQ_VIA2
         STA   IRQ_SSI
+        STA   IRQ_SSI2
+        STA   IRQ_MB_V1
         STA   SSI_ISR_EN
+        STA   MB_V1_EN
 
         ; Clear screen
         LDA   #$A0
@@ -470,7 +478,7 @@ S06     LDA   PH_PHASOR
 
         LDX   #$06
         JSR   MARK_PASS
-        JMP   FINISH
+        JMP   S07
 :F06    SEI
         LDA   #$00
         STA   SSI_ISR_EN
@@ -478,6 +486,160 @@ S06     LDA   PH_PHASOR
         STA   SSI_BASE+3
         LDA   PH_MB
         LDX   #$06
+        JSR   MARK_FAIL
+
+        ; ====================================================================
+        ; S07: Dual SSI-263AP Socket 2 ($C420) & $C460 Broadcast / OR-Readback
+        ; ====================================================================
+S07     SEI
+        LDA   PH_MB
+        LDA   #$80
+        STA   SSI_BASE+3
+        STA   SSI2_BASE+3
+        LDA   #$7F
+        STA   VIA1_MB+$E
+        STA   VIA1_MB+$D
+        STA   VIA2_BASE+$E
+        STA   VIA2_BASE+$D
+
+        ; 1. Mockingboard mode: Socket 2 ($C420) A/!R routes to VIA1.CA1 ($C40D bit 1)
+        LDA   #$0C
+        STA   VIA1_MB+$C       ; VIA1 PCR = $0C (CA1 negative-edge)
+        LDA   #$82
+        STA   VIA1_MB+$E       ; Enable VIA1 CA1 IRQ
+        LDA   #$00
+        STA   IRQ_MB_V1
+        LDA   #$01
+        STA   MB_V1_EN
+        LDA   #$F0
+        STA   SSI2_BASE+2      ; Socket 2 RATE=15
+        LDA   #$C1
+        STA   SSI2_BASE+0      ; Socket 2 DR=3, PHON=1
+        LDA   #$00
+        STA   SSI2_BASE+3      ; Wake Socket 2!
+        CLI
+        JSR   DELAY_2FRAMES
+        SEI
+        LDA   #$00
+        STA   MB_V1_EN
+        LDA   #$7F
+        STA   VIA1_MB+$E
+        STA   VIA1_MB+$D
+        LDA   #$80
+        STA   SSI2_BASE+3
+        LDA   IRQ_MB_V1
+        BEQ   :F07J
+
+        ; 2. Phasor Native mode: $C460 dual-socket broadcast & dual-select D7 OR-readback
+        LDA   PH_PHASOR
+        LDA   #$F0
+        STA   SSI_MIRR+2       ; Broadcast RATE=15 to both sockets
+        LDA   #$C1
+        STA   SSI_MIRR+0       ; Broadcast DR=3, PHON=1
+        LDA   #$00
+        STA   SSI_MIRR+3       ; Wake both sockets simultaneously
+        JSR   DELAY_2FRAMES
+        LDA   SSI_BASE+0       ; Socket 1 ($C440) D7 == 1
+        BPL   :F07J
+        LDA   SSI2_BASE+0      ; Socket 2 ($C420) D7 == 1
+        BPL   :F07J
+
+        ; Clear ONLY Socket 2 ($C421): $C420 -> D7=0, $C440 -> D7=1, $C460 -> OR D7=1!
+        LDA   #$80
+        STA   SSI2_BASE+3      ; Power down Socket 2
+        LDA   SSI2_BASE+0
+        BMI   :F07J
+        LDA   SSI_BASE+0
+        BPL   :F07J
+        LDA   SSI_MIRR+0       ; $C460 OR-reads D7 (1 | 0 = 1)
+        BPL   :F07J
+
+        ; Power down Socket 1 as well, then test live Socket 2 direct /IRQ
+        LDA   #$80
+        STA   SSI_BASE+3
+        LDA   SSI_MIRR+0
+        BMI   :F07J
+
+        LDA   #$00
+        STA   IRQ_SSI2
+        LDA   #$01
+        STA   SSI_ISR_EN
+        LDA   #$0F
+        STA   SSI2_BASE+3      ; Wake Socket 2 in Phasor Native mode
+        CLI
+        JSR   DELAY_2FRAMES
+        SEI
+        LDA   #$00
+        STA   SSI_ISR_EN
+        LDA   #$80
+        STA   SSI2_BASE+3
+        LDA   PH_MB
+        LDA   IRQ_SSI2
+        BEQ   :F07
+
+        LDX   #$07
+        JSR   MARK_PASS
+        JMP   S08
+:F07J   JMP   :F07
+:F07    SEI
+        LDA   #$00
+        STA   MB_V1_EN
+        STA   SSI_ISR_EN
+        LDA   #$80
+        STA   SSI_BASE+3
+        STA   SSI2_BASE+3
+        LDA   PH_MB
+        LDX   #$07
+        JSR   MARK_FAIL
+
+        ; ====================================================================
+        ; S08: Votrax SC-01A Compatibility on VIA1 ORB ($C400, PCR=$B0 -> CB1)
+        ; ====================================================================
+S08     SEI
+        LDA   PH_MB
+        LDA   #$7F
+        STA   VIA1_MB+$E
+        STA   VIA1_MB+$D
+        LDA   #$B0
+        STA   VIA1_MB+$C       ; PCR = $B0 (CB2 write-pulse + CB1 positive-edge)
+        LDA   #$BF
+        STA   VIA1_MB+2        ; DDRB = $BF (Ape Escape bit-6 pull-up test)
+        LDA   #$90
+        STA   VIA1_MB+$E       ; Enable VIA1 CB1 IRQ ($10)
+        LDA   #$00
+        STA   IRQ_MB_V1
+        LDA   #$01
+        STA   MB_V1_EN
+        LDA   #$AC
+        STA   VIA1_MB+0        ; Trigger SC-01A phoneme $2C with I2=1,I1=1
+        CLI
+        LDX   #$0A             ; Wait ~10 VBL frames (~166 ms > 96 ms SC-01A duration)
+        JSR   DELAY_XFRAMES
+        SEI
+        LDA   #$00
+        STA   MB_V1_EN
+        LDA   IRQ_MB_V1
+        CMP   #$01             ; Must be one-shot (exactly 1 CB1 IRQ)!
+        BNE   :F08
+
+        ; Restore VIA1 PCR=$00 so normal AY1 ORB writes do not strobe SC-01A
+        LDA   #$00
+        STA   VIA1_MB+$C
+        LDA   #$7F
+        STA   VIA1_MB+$E
+        STA   VIA1_MB+$D
+
+        LDX   #$08
+        JSR   MARK_PASS
+        JMP   FINISH
+:F08    SEI
+        LDA   #$00
+        STA   MB_V1_EN
+        STA   VIA1_MB+$C
+        LDA   #$7F
+        STA   VIA1_MB+$E
+        STA   VIA1_MB+$D
+        LDX   #$08
         JSR   MARK_FAIL
 
 FINISH
@@ -605,14 +767,34 @@ ALLOC_PARMS
 
 PHASOR_ISR
         CLD
-        ; 1. Check Phasor direct SSI-263 IRQ if armed
+        ; 1. Check Phasor direct SSI-263 IRQ (Socket 1 $C440 & Socket 2 $C420) if armed
         LDA   SSI_ISR_EN
-        BEQ   :CHK_V2
+        BEQ   :CHK_MBV1
         LDA   >$E0C440
-        BPL   :CHK_V2
+        BPL   :CHK_SSI2
         LDA   #$40
-        STA   >$E0C441         ; Write R1 (INFLECT) to clear SSI-263 IRQ!
+        STA   >$E0C441         ; Write Socket 1 R1 (INFLECT) to clear SSI-263 #1 IRQ!
         INC   IRQ_SSI
+        CLC
+        RTS
+:CHK_SSI2
+        LDA   >$E0C420
+        BPL   :CHK_MBV1
+        LDA   #$40
+        STA   >$E0C421         ; Write Socket 2 R1 (INFLECT) to clear SSI-263 #2 IRQ!
+        INC   IRQ_SSI2
+        CLC
+        RTS
+
+:CHK_MBV1
+        ; 2. Check Mockingboard-mode VIA1 at $C400 (CA1 / SC-01A CB1) without mode switch
+        LDA   MB_V1_EN
+        BEQ   :CHK_V2
+        LDA   >$E0C40D
+        BPL   :CHK_V2
+        LDA   #$7F
+        STA   >$E0C40D
+        INC   IRQ_MB_V1
         CLC
         RTS
 
@@ -648,13 +830,23 @@ PHASOR_ISR
 DELAY_2FRAMES
         PHX
         LDX   #$02
+        JSR   DELAY_XFRAMES_BODY
+        PLX
+        RTS
+
+DELAY_XFRAMES
+        PHX
+        JSR   DELAY_XFRAMES_BODY
+        PLX
+        RTS
+
+DELAY_XFRAMES_BODY
 :VL1    BIT   $C019
         BPL   :VL1
 :VL2    BIT   $C019
         BMI   :VL2
         DEX
         BNE   :VL1
-        PLX
         RTS
 
 MARK_PASS
@@ -665,6 +857,8 @@ MARK_FAIL
         INC   FAILCNT
         LDA   #'F'+$80
 SHOW_S
+        CPX   #$07
+        BCS   SHOW_S_ROW2
         PHA
         DEX
         TXA
@@ -688,10 +882,34 @@ SHOW_S
         PLA
         STA   $0500+4,Y
         RTS
+SHOW_S_ROW2
+        PHA
+        TXA
+        SEC
+        SBC   #$07
+        ASL
+        STA   TMP
+        ASL
+        CLC
+        ADC   TMP
+        TAY
+        LDA   #'S'+$80
+        STA   $0580+0,Y
+        LDA   #$B0
+        STA   $0580+1,Y
+        TXA
+        CLC
+        ADC   #$B0
+        STA   $0580+2,Y
+        LDA   #':'+$80
+        STA   $0580+3,Y
+        PLA
+        STA   $0580+4,Y
+        RTS
 
-TITLE       ASC "SLOT 4 PHASOR 12-VOICE + SSI-263 TEST"
+TITLE       ASC "SLOT 4 PHASOR + DUAL SSI/SC01 TEST"
             DFB $00
-MSG_PASS    ASC "ALL 6 PHASOR + SSI-263 TESTS PASSED!"
+MSG_PASS    ASC "ALL 8 PHASOR + DUAL SSI/SC01 PASSED!"
             DFB $00
 MSG_FAIL    ASC "PHASOR + SSI-263 TEST FAILURE"
             DFB $00
@@ -701,5 +919,8 @@ FAILCNT     DFB $00
 IRQ_VIA1    DFB $00
 IRQ_VIA2    DFB $00
 IRQ_SSI     DFB $00
+IRQ_SSI2    DFB $00
+IRQ_MB_V1   DFB $00
 SSI_ISR_EN  DFB $00
+MB_V1_EN    DFB $00
 TMP         DFB $00

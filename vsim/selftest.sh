@@ -20,11 +20,11 @@ trap 'rm -rf "$TMPDIR_ST"' EXIT
 
 echo "=== Running Apple IIgs Built-In Diagnostic Self-Tests (ROM 01 & ROM 03 in parallel) ==="
 
-./obj_dir/Vemu --rom 1 --ram 256k --selftest --headless --no-trace --no-cpu-log --fixed-time \
+./obj_dir/Vemu --rom 1 --ram 256k --selftest --headless --quiet --no-trace --no-cpu-log --fixed-time \
     --stop-on-text "System Good" --stop-at-frame 4500 > "$TMPDIR_ST/rom1.log" 2>&1 &
 PID_ROM1=$!
 
-./obj_dir/Vemu --rom 3 --ram 1m --selftest --headless --no-trace --no-cpu-log --fixed-time \
+./obj_dir/Vemu --rom 3 --ram 1m --selftest --headless --quiet --no-trace --no-cpu-log --fixed-time \
     --stop-on-text "System Good" --stop-at-frame 12500 > "$TMPDIR_ST/rom3.log" 2>&1 &
 PID_ROM3=$!
 

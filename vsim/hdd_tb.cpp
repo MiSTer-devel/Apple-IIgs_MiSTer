@@ -175,7 +175,7 @@ struct HddHarness {
         dut.img_size = size_bytes;
         dut.img_readonly = ro ? 1 : 0;
         dut.img_mounted = (1u << u);
-        tick(false);
+        for (int k = 0; k < 8; k++) tick(false);
         dut.img_mounted = 0;
         tick(false);
         if (dut.DMA) run_dma_to_idle();
