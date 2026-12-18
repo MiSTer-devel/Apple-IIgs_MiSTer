@@ -235,6 +235,7 @@ wire [26:0] ioctl_addr;
 wire [7:0] ioctl_dout;
 wire [15:0] ioctl_index;
 reg ioctl_wait = 0;
+wire [1:0] eff_ser_port = (status[41:40] != 2'd0) ? status[41:40] : (status[26] ? 2'd2 : 2'd0);
 
 hps_io #(.CONF_STR(CONF_STR),.VDNUM(9)) hps_io
 (
@@ -268,7 +269,7 @@ hps_io #(.CONF_STR(CONF_STR),.VDNUM(9)) hps_io
 	// bit2: 1 = USR Courier HST modem enabled -> show Incoming Calls option.
 	// bit3: 1 = Sound Card enabled -> show Card Slot and Card Volume options.
 	// bit4: 1 = User Port is MT32-pi, mt32-pi detected & MIDI Interface enabled -> show MT32-pi Synth/ROM/SoundFont options.
-	.status_menumask({11'd0, (status[71:70] == 2'd0) && mt32_available && (midi_mode != 3'd0), status[49:48] != 2'd0, status[37], status[41:40] == 2'd1, accel_card == 2'd1}),
+	.status_menumask({11'd0, (status[71:70] == 2'd0) && mt32_available && (midi_mode != 3'd0), status[49:48] != 2'd0, status[37], eff_ser_port == 2'd1, accel_card == 2'd1}),
 	.status_in(status_mirror),
 	.status_set(status_mirror_set),
 
@@ -348,56 +349,72 @@ wire capslock_led;
 // Include ~locked to hold reset until PLL is stable (critical for FPGA)
 // Note: Ctrl+OpenApple+Reset (keyboard_cold_reset) asserts /RESET + Open-Apple ($C061)
 // without setting power-on CYAREG[6], matching real Apple IIgs hardware.
-// MGL delayed-mount boot race guard (<file delay="1" .../>):
+// MGL mount boot race guard (<file delay="0" .../> and <file delay="1" .../>):
 // Main_MiSTer starts MGL mount timers after uploading boot.rom (ioctl_download).
-// At delay="1" (1.0 s), the mount arrives right around the IIgs ROM's Slot 7 scan
-// (or well after it when accelerated), occasionally stranding the boot on
-// "Check startup device!". If the very first disk mount arrives within ~3.5 s of
-// initial ROM load, pulse a clean cold reset once the disk is mounted/ready.
+// At delay="0", WOZ chunk scanning + Track 0 BRAM loading over SD/CIFS is still in
+// flight when the IIgs ROM begins its Slot 5/6 scan (causing boot retry seeks); at
+// delay="1" (1.0 s), the mount arrives right around the Slot 7 scan. For any MGL
+// mount arriving within ~3.5 s of ROM upload before the user opens the OSD, hold
+// cold reset until WOZ Track 0 is loaded into BRAM (or HDD mount latches), then
+// finish with a clean ~1.1 ms reset pulse.
+reg  [1:0] osd_status_sync = 2'd0;
 reg        ioctl_dl_prev   = 1'b0;
-reg        mgl_ever_disk   = 1'b0;
+reg        mgl_osd_seen    = 1'b0;
 reg        mgl_wait_woz    = 1'b0;
+reg  [2:0] mgl_woz_arm     = 3'd0;
+reg [22:0] mgl_woz_tmo     = 23'd0;
 reg [25:0] mgl_boot_win    = 26'd0;
 reg [13:0] mgl_reset_cnt   = 14'd0;
 wire       any_hdd_mnt_stb = (img_mounted[0] | img_mounted[1] | img_mounted[7] | img_mounted[8]) && (img_size != 64'd0);
 wire       any_flp_mnt_stb = (img_mounted[2] | img_mounted[3] | img_mounted[5] | img_mounted[6]) && (img_size != 64'd0);
-wire       any_woz_ready   = woz_ctrl_disk_mounted | woz_ctrl_525_disk_mounted | woz_ctrl_2_disk_mounted | woz_ctrl_525_2_disk_mounted;
+wire       all_mounted_woz_ready;
 always @(posedge clk_sys) begin
 	if (RESET | ~locked) begin
 		ioctl_dl_prev <= 1'b0;
-		mgl_ever_disk <= 1'b0;
+		mgl_osd_seen  <= 1'b0;
 		mgl_wait_woz  <= 1'b0;
+		mgl_woz_arm   <= 3'd0;
+		mgl_woz_tmo   <= 23'd0;
 		mgl_boot_win  <= 26'd50_113_636; // ~3.5 s at 14.318 MHz
 		mgl_reset_cnt <= 14'd0;
 	end else begin
 		ioctl_dl_prev <= ioctl_download;
-		if (ioctl_dl_prev && !ioctl_download && !mgl_ever_disk)
+		if (ioctl_download) begin
+			mgl_osd_seen <= 1'b0;
 			mgl_boot_win <= 26'd50_113_636;
-		else if (mgl_boot_win != 26'd0)
-			mgl_boot_win <= mgl_boot_win - 26'd1;
+		end else begin
+			if (osd_status_sync[1])
+				mgl_osd_seen <= 1'b1;
+			if (ioctl_dl_prev)
+				mgl_boot_win <= 26'd50_113_636;
+			else if (mgl_boot_win != 26'd0)
+				mgl_boot_win <= mgl_boot_win - 26'd1;
+		end
 
 		if (mgl_reset_cnt != 14'd0)
 			mgl_reset_cnt <= mgl_reset_cnt - 14'd1;
+		if (mgl_woz_arm != 3'd0)
+			mgl_woz_arm <= mgl_woz_arm - 3'd1;
+		if (mgl_woz_tmo != 23'd0)
+			mgl_woz_tmo <= mgl_woz_tmo - 23'd1;
 
-		if (!mgl_ever_disk && (any_hdd_mnt_stb || any_flp_mnt_stb)) begin
-			mgl_ever_disk <= 1'b1;
-			if (mgl_boot_win != 26'd0) begin
-				if (any_hdd_mnt_stb)
-					mgl_reset_cnt <= 14'h3FFF; // ~1.1 ms cold reset after HDD mount latches
-				else
-					mgl_wait_woz  <= 1'b1;
+		if (!ioctl_download && !mgl_osd_seen && (mgl_boot_win != 26'd0) && (any_hdd_mnt_stb || any_flp_mnt_stb)) begin
+			if (any_flp_mnt_stb) begin
+				mgl_wait_woz <= 1'b1;
+				mgl_woz_arm  <= 3'd7;
+				mgl_woz_tmo  <= 23'd7_159_090; // ~500 ms fallback for blank/unmapped Track 0
+			end else if (!mgl_wait_woz) begin
+				mgl_reset_cnt <= 14'h3FFF;     // ~1.1 ms cold reset after HDD mount latches
 			end
-		end else if (mgl_wait_woz) begin
-			if (any_woz_ready) begin
+		end else if (mgl_wait_woz && (mgl_woz_arm == 3'd0)) begin
+			if (all_mounted_woz_ready || (mgl_woz_tmo == 23'd0)) begin
 				mgl_wait_woz  <= 1'b0;
 				mgl_reset_cnt <= 14'h3FFF;
-			end else if (mgl_boot_win == 26'd0) begin
-				mgl_wait_woz  <= 1'b0;
 			end
 		end
 	end
 end
-wire mgl_mount_reset = (mgl_reset_cnt != 14'd0);
+wire mgl_mount_reset = mgl_wait_woz | (mgl_reset_cnt != 14'd0);
 
 wire warm_reset_trigger = status[0] | keyboard_reset | nv_load_reset;
 // ioctl_download: hold the machine in cold reset while ROM is uploading so
@@ -432,7 +449,9 @@ wire rom_select = ~status[11];  // iigs.sv: 0=ROM3, 1=ROM1 (status=0 default -> 
 // synchronizer fix). Default OSD speed is native 2.8 MHz.
 wire cache_disable;   // ZipGS $C059 bit 7 -> sdram_cache bypass
 
-// Uthernet II (OSD Network page): [61:59] slot (legacy [28:27] fallback), [30:29] host interface.
+// Uthernet II (OSD Network page): [61:59] slot (legacy [28:27] migrated via status_mirror), [30:29] host interface.
+wire  [2:0] legacy_uth_opt = (status[28:27] <= 2'd2) ? {1'b0, status[28:27]} : 3'd0;
+wire  [2:0] eff_uth_opt    = (status[61:59] != 3'd0) ? status[61:59] : legacy_uth_opt;
 wire  [7:0] uth_ddr_burstcnt;
 wire [28:0] uth_ddr_addr;
 wire [63:0] uth_ddr_din;
@@ -444,7 +463,7 @@ wire        uth_ddr_busy = 1'b1;
 wire [63:0] uth_ddr_dout = 64'd0;
 wire        uth_ddr_dout_ready = 1'b0;
 `else
-wire [2:0] uth_opt  = (status[61:59] != 3'd0) ? status[61:59] : {1'b0, status[28:27]};
+wire [2:0] uth_opt  = eff_uth_opt;
 wire [2:0] uth_slot = (uth_opt == 3'd1) ? 3'd3 :
                       (uth_opt == 3'd2) ? 3'd4 :
                       (uth_opt == 3'd3) ? 3'd1 :
@@ -502,8 +521,8 @@ wire osd_twgs_snd   = ~status[25];  // 0 = On (TWGS NVRAM config bit3)
 // Apple IIgs uses SCC Channel A for Slot 1 (Printer) and Channel B for Slot 2 (Modem).
 // In MiSTer UART Mode 7 (Printer -> mister_printerd), auto-route Z8530 Channel A (IIgs Printer Port S1)
 // unless the user explicitly selected Super Serial S2.
-wire serial_port_printer = (status[41:40] == 2'd2) || ((status[41:40] == 2'd0) && (hps_uart_mode == 8'd7));
-wire ssc_enable          = (status[41:40] == 2'd1);
+wire serial_port_printer = (eff_ser_port == 2'd2) || ((eff_ser_port == 2'd0) && (hps_uart_mode == 8'd7));
+wire ssc_enable          = (eff_ser_port == 2'd1);
 wire ssc_turbo           = ssc_enable & ~status[42];
 
 // OSD status write-back ("the OSD is a live display"): when software (Zip CP
@@ -511,12 +530,17 @@ wire ssc_turbo           = ssc_enable & ~status[42];
 // the new values into the MiSTer status word so the menu shows reality. The
 // edge-apply guards in zipgs_regs/twgs_regs absorb the resulting status
 // change (it equals the card state by construction), so no feedback loop.
+// Also migrates legacy upstream .CFG bits status[28:27] (Uthernet II) and
+// status[26] (Printer Port) into status[61:59] and status[41:40] and clears
+// status[28:26] so migrated options display in the OSD and can be toggled off.
 wire [2:0] accel_cfg_speed;
 wire accel_spkr_delay, accel_pdl_delay, accel_ctr_delay, accel_cps_follow;
 wire accel_irq_delay;
 wire accel_twgs_gfx, accel_twgs_snd;
 wire [127:0] status_mirror_view;
-assign status_mirror_view = {status[127:26], ~accel_twgs_snd, ~accel_twgs_gfx,
+assign status_mirror_view = {status[127:62], eff_uth_opt, status[58:42],
+                             eff_ser_port, status[39:29], 3'b000,
+                             ~accel_twgs_snd, ~accel_twgs_gfx,
                              ~accel_irq_delay, status[22:21],
                              ~accel_ctr_delay, accel_cps_follow,
                              ~accel_pdl_delay, ~accel_spkr_delay, status[16:15],
@@ -525,6 +549,7 @@ reg  [127:0] status_mirror;
 reg          status_mirror_set;
 reg  [7:0]   mirror_hold;   // post-reset grace window (see below)
 reg  [11:0]  mirror_last;   // {snd,gfx,irq,ctr,cps,pdl,spkr,card(2),speed(3)}
+reg  [2:0]   legacy_cfg_last = 3'b000;
 wire [11:0]  mirror_now = {~accel_twgs_snd, ~accel_twgs_gfx,
                            ~accel_irq_delay, ~accel_ctr_delay, accel_cps_follow,
                            ~accel_pdl_delay, ~accel_spkr_delay, status[16:15],
@@ -567,6 +592,8 @@ wire rom_switch_reset = (rom_select != rom_select_prev) ||
 
 always @(posedge clk_sys) begin
 	status_mirror_set <= 1'b0;
+	if (!status_from_hps)
+		legacy_cfg_last <= 3'b000;
 	if (reset || !status_from_hps || accel_card_changed) begin
 		mirror_hold <= 8'd255;
 		mirror_last <= mirror_osd;   // adopt the OSD state at reset/card-switch: no push
@@ -580,6 +607,12 @@ always @(posedge clk_sys) begin
 		// 255 clk_sys cycles ~ 60+ CLK_14M cycles; the re-apply needs ~2.
 		mirror_hold <= mirror_hold - 8'd1;
 		mirror_last <= mirror_osd;
+	end else if (status[28:26] != legacy_cfg_last) begin
+		legacy_cfg_last <= status[28:26];
+		if (status[28:26] != 3'b000) begin
+			status_mirror     <= status_mirror_view;
+			status_mirror_set <= 1'b1;
+		end
 	end else if (mirror_now != mirror_last) begin
 		mirror_last <= mirror_now;
 		if (mirror_now != mirror_osd) begin
@@ -1623,7 +1656,12 @@ reg  [63:0] woz_ctrl_2_size = 64'd0;
 reg  [63:0] woz_ctrl_525_2_size = 64'd0;
 reg         drive35_eject_pend = 0;
 reg  [1:0]  drive35_eject_wait = 2'd0;
-reg  [1:0]  osd_status_sync = 2'd0;
+
+assign all_mounted_woz_ready =
+	(!woz_ctrl_mount       || WOZ_TRACK3_READY     || !woz_ctrl_disk_mounted) &&
+	(!woz_ctrl_525_mount   || woz_ctrl_525_ready   || !woz_ctrl_525_disk_mounted) &&
+	(!woz_ctrl_2_mount     || WOZ_TRACK4_READY     || !woz_ctrl_2_disk_mounted) &&
+	(!woz_ctrl_525_2_mount || woz_ctrl_525_2_ready || !woz_ctrl_525_2_disk_mounted);
 
 always @(posedge clk_sys) begin
 	osd_status_sync <= {osd_status_sync[0], OSD_STATUS};
