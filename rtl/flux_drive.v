@@ -97,6 +97,7 @@ module flux_drive (
 
     // WOZ v3 FLUX track support
     input  wire [7:0]  OPTIMAL_BIT_TIMING, // WOZ INFO byte 39, 125ns units (0 = absent/standard)
+    input  wire        TRACK_SYNCHRONIZED, // WOZ INFO byte 3: cross-track angular index sync
     input  wire        IS_FLUX_TRACK,   // Current track uses flux timing data (not bitstream)
     input  wire [31:0] FLUX_DATA_SIZE,  // Size in bytes of flux timing data
     input  wire [31:0] FLUX_TOTAL_TICKS, // Sum of FLUX bytes for timing normalization
@@ -129,7 +130,7 @@ module flux_drive (
     //=========================================================================
 
     // Drive geometry
-    localparam [9:0] MAX_PHASE_525 = 10'd139;     // 35 tracks * 4 steps/track - 1
+    localparam [9:0] MAX_PHASE_525 = 10'd161;     // 40 tracks (0..39.75, woz_track_id = head_phase-2 <= 159)
     localparam [9:0] MAX_PHASE_35  = 10'd319;     // 80 tracks * 4 steps/track - 1
 
     // Bit cell timing in 14MHz cycles
@@ -203,14 +204,16 @@ module flux_drive (
     // WOZ FLUX timing playback state (when IS_FLUX_TRACK=1)
     // Flux tick phase accumulator.
     // Uses total FLUX ticks per track to normalize timing to a fixed rotation period.
-    reg [31:0]  flux_phase_accum;       // Phase accumulator for scaled flux timing
+    reg [7:0]   flux_phase_accum;       // Phase accumulator for scaled flux timing (100/179 == 1000/1790)
     reg [7:0]   flux_byte_counter;      // Current flux byte countdown (in 125ns ticks)
     reg [15:0]  flux_byte_addr;         // Current byte address in flux data
     reg [7:0]   next_flux_byte;         // Prefetched flux byte
     reg         next_byte_valid;        // Prefetched byte is valid
     reg         flux_byte_pending;      // Need to load next flux byte
     reg         flux_waiting_bram;      // Waiting for BRAM read latency
-    reg         flux_is_continuation;   // Current byte was 0xFF (no transition, timing only)
+    reg         flux_is_continuation;   // Current byte was 0xFF (no transition, 255-tick extension)
+    reg [8:0]   flux_no_flux_ticks;     // Accumulated 125ns ticks since last real flux transition (saturates at 320)
+    reg [4:0]   flux_weak_cell_cnt;     // Bit-cell tick counter for weak-bit AGC noise in multi-0xFF runs
 
     // Weak-bit randomization: LFSR for pseudo-random flux timing in 0xFF gaps.
     // Real analog hardware produces noise during gaps with no flux transitions.
@@ -233,9 +236,9 @@ module flux_drive (
     // intentional weak-bit areas (copy protection).
     reg [3:0]   head_window;
 
-    // Registered weak-bit counter: counts consecutive zero source bits.
-    // When >= 4, we're in a weak-bit area. Updated at bit boundaries.
-    reg [7:0]   zero_run_count;
+    // Registered weak-bit counter: counts consecutive zero source bits (saturates at 7).
+    // When >= 7, we're in a weak-bit area. Updated at bit boundaries.
+    reg [2:0]   zero_run_count;
     // Registered fake-bit decision (computed at bit boundary, used at mid-cell)
     reg         weak_bit_active;
 
@@ -262,7 +265,6 @@ module flux_drive (
     // Internal motor state for 3.5" Sony drives (controlled by commands)
     reg         sony_motor_on;
     wire        sony_selected = IS_35_INCH && SEL35 && (DRIVE_SELECT == DRIVE_SLOT);
-    reg         prev_sony_selected;
 
     // Disk change latch (MAME convention: 1=normal/acknowledged, 0=disk-was-changed)
     // Sense returns !disk_switched, so 0→sense HIGH (changed), 1→sense LOW (normal)
@@ -307,12 +309,13 @@ module flux_drive (
     // The ROM can toggle SEL while issuing commands; only CA1/CA0/CA2 define the opcode.
     wire [3:0] sony_cmd = {ca1, ca0, 1'b0, ca2};
 
-    // Strobe fires on rising edge of LSTRB when this drive is selected.
-    // CRITICAL: Use global prev_lstrb (not per-slot) to prevent spurious strobes
-    // when DRIVE_SELECT changes. The ROM pulses LSTRB once per command; using
-    // per-slot tracking caused the strobe to fire multiple times when switching
-    // between drives (once for each drive with stale prev_strobe=0).
-    wire sony_cmd_strobe = IS_35_INCH && (DRIVE_SELECT == DRIVE_SLOT) && lstrb && !prev_lstrb;
+    // Strobe fires on rising edge of LSTRB when this 3.5" drive is selected
+    // (`sony_selected` = IS_35_INCH && SEL35 && DRIVE_SELECT == DRIVE_SLOT).
+    // Gating on SEL35 ($C031 bit 6) is essential when 5.25" and 3.5" drives coexist:
+    // with SEL35=0, PH0-PH3 carry 5.25" Disk II stepper phases whose PH3 transitions
+    // would otherwise be misdecoded as Sony step / motor-on / eject commands.
+    // Global prev_lstrb (not per-slot) prevents spurious edges on DRIVE_SELECT changes.
+    wire sony_cmd_strobe = sony_selected && lstrb && !prev_lstrb;
 
     // Immediate direction reflects a same-cycle strobe of 0/1.
     assign step_direction_immediate = (sony_cmd_strobe && sony_cmd == 4'h0) ? 1'b0 :
@@ -345,11 +348,19 @@ module flux_drive (
     // Clamped to 35: bit_timer is 6 bits and 36*7/4 = 63 overflows on the +1 carry.
     wire [7:0]  eff_bit_timing = (OPTIMAL_BIT_TIMING == 8'd0) ? 8'd32 :
                                  (OPTIMAL_BIT_TIMING > 8'd35) ? 8'd35 : OPTIMAL_BIT_TIMING;
-    wire [10:0] timing_x7      = {3'b000, eff_bit_timing} * 11'd7;   // max 245
+    wire [10:0] timing_x7      = {eff_bit_timing, 3'b000} - {3'b000, eff_bit_timing}; // eff_bit_timing * 7 (max 245)
     wire [5:0]  cell525_base   = timing_x7[7:2];                     // timing*7/4
-    wire [9:0]  cell525_step   = {8'd0, timing_x7[1:0]} * 10'd250;   // .00/.25/.50/.75
+    wire [9:0]  cell525_step   = (timing_x7[1:0] == 2'd0) ? 10'd0 :
+                                 (timing_x7[1:0] == 2'd1) ? 10'd250 :
+                                 (timing_x7[1:0] == 2'd2) ? 10'd500 : 10'd750;
     wire [5:0]  half525_base   = timing_x7[8:3];                     // timing*7/8
-    wire [9:0]  half525_step   = {7'd0, timing_x7[2:0]} * 10'd125;   // eighths
+    wire [9:0]  half525_step   = (timing_x7[2:0] == 3'd0) ? 10'd0 :
+                                 (timing_x7[2:0] == 3'd1) ? 10'd125 :
+                                 (timing_x7[2:0] == 3'd2) ? 10'd250 :
+                                 (timing_x7[2:0] == 3'd3) ? 10'd375 :
+                                 (timing_x7[2:0] == 3'd4) ? 10'd500 :
+                                 (timing_x7[2:0] == 3'd5) ? 10'd625 :
+                                 (timing_x7[2:0] == 3'd6) ? 10'd750 : 10'd875;
 
     wire [5:0]  bit_cell_base = IS_35_INCH ? BIT_CELL_35 : cell525_base;
 // Uncomment to trace the derived 5.25" bit cell as disks are mounted.
@@ -376,12 +387,10 @@ module flux_drive (
     // Do NOT scale based on FLUX_TOTAL_TICKS - that caused timing mismatch
     // with iwm_flux.v's fixed 28-cycle (2µs) window timing.
     // The track data may not fill a full 200ms rotation, which is fine.
-    wire [31:0] flux_phase_inc = 32'd1000;
-    wire [31:0] flux_phase_mod = 32'd1790;
-    wire [32:0] flux_phase_sum = {1'b0, flux_phase_accum} + {1'b0, flux_phase_inc};
-    wire [32:0] flux_phase_diff = flux_phase_sum - {1'b0, flux_phase_mod};
-    wire        flux_tick = (flux_phase_sum >= {1'b0, flux_phase_mod});
-    wire [31:0] flux_phase_next = flux_tick ? flux_phase_diff[31:0] : flux_phase_sum[31:0];
+    wire [8:0]  flux_phase_sum  = {1'b0, flux_phase_accum} + 9'd100;
+    wire [8:0]  flux_phase_diff = flux_phase_sum - 9'd179;
+    wire        flux_tick       = (flux_phase_sum >= 9'd179);
+    wire [7:0]  flux_phase_next = flux_tick ? flux_phase_diff[7:0] : flux_phase_sum[7:0];
 
     // Current byte and bit within that byte
     // Use modulo-like calculation to handle track size changes during side selection
@@ -392,46 +401,62 @@ module flux_drive (
     //
     // This preserves angular position through rapid side toggles, matching MAME's
     // behavior where position is time-based and independent of track selection.
-    wire [16:0] track_bit_count_17 = TRACK_BIT_COUNT[16:0];
-    wire        pos_exceeds_1x = (bit_position >= track_bit_count_17) && (TRACK_BIT_COUNT > 0);
+    wire [31:0] default_write_bits = IS_35_INCH ?
+        ((head_phase[8:6] == 3'd0) ? 32'd76928 :
+         (head_phase[8:6] == 3'd1) ? 32'd70592 :
+         (head_phase[8:6] == 3'd2) ? 32'd64192 :
+         (head_phase[8:6] == 3'd3) ? 32'd57856 : 32'd51456) :
+        32'd51200;
+    // Persist the last valid track bit count across transient unmapped half/quarter-tracks
+    // (TMAP == $FF -> TRACK_BIT_COUNT == 0 during a 2-phase step) so spindle wrap and
+    // INFO[3] proportional angular scaling preserve exact rotational phase.
+    reg  [16:0] last_nonzero_tbc;
+    reg  [5:0]  scale_step;
+    reg  [33:0] scale_mcand;
+    reg  [16:0] scale_mplier;
+    reg  [33:0] scale_prod;
+    reg  [16:0] scale_div;
+    reg  [17:0] scale_rem;
+    reg  [16:0] scale_quot;
+    reg  [16:0] scale_new_tbc;
+    reg  [2:0]  scale_elapsed;
+
+    wire [31:0] eff_track_bit_count = (TRACK_BIT_COUNT > 32'd0) ? TRACK_BIT_COUNT :
+                                      (WRITE_MODE ? default_write_bits :
+                                      (TRACK_SYNCHRONIZED ? {15'd0, last_nonzero_tbc} : 32'd0));
+    wire [16:0] track_bit_count_17 = eff_track_bit_count[16:0];
+    wire        pos_exceeds_1x = (bit_position >= track_bit_count_17) && (eff_track_bit_count > 0);
     wire [16:0] pos_minus_1x = bit_position - track_bit_count_17;
-    wire        pos_exceeds_2x = (pos_minus_1x >= track_bit_count_17) && (TRACK_BIT_COUNT > 0);
+    wire        pos_exceeds_2x = (pos_minus_1x >= track_bit_count_17) && (eff_track_bit_count > 0);
     wire [16:0] pos_minus_2x = pos_minus_1x - track_bit_count_17;
     wire [16:0] effective_bit_position = pos_exceeds_1x ?
                                          (pos_exceeds_2x ? pos_minus_2x : pos_minus_1x) :
                                          bit_position;
 
+    // Shared combinational fractional bit-timer reload math (used by all 3 reload sites)
+    wire [10:0] next_cell_frac_sum  = {1'b0, bit_cell_frac} + {1'b0, bit_cell_step};
+    wire        next_cell_frac_wrap = (next_cell_frac_sum >= 11'd1000);
+    wire [9:0]  next_cell_frac_val  = next_cell_frac_wrap ? (next_cell_frac_sum[9:0] - 10'd1000) : next_cell_frac_sum[9:0];
+    wire [5:0]  next_cell_full_val  = next_cell_frac_wrap ? (bit_cell_base + 6'd1) : bit_cell_base;
+
+    wire [10:0] next_half_frac_sum  = {1'b0, bit_half_frac} + {1'b0, bit_half_step};
+    wire        next_half_frac_wrap = (next_half_frac_sum >= 11'd1000);
+    wire [9:0]  next_half_frac_val  = next_half_frac_wrap ? (next_half_frac_sum[9:0] - 10'd1000) : next_half_frac_sum[9:0];
+    wire [5:0]  next_half_full_val  = next_half_frac_wrap ? (bit_half_base + 6'd1) : bit_half_base;
+
     task automatic load_bit_timers;
-        reg [9:0] tmp;
-        reg [5:0] next_full;
-        reg [5:0] next_half;
         begin
-            next_full = bit_cell_base;
-            tmp = bit_cell_frac + bit_cell_step;
-            if (tmp >= 10'd1000) begin
-                next_full = bit_cell_base + 6'd1;
-                bit_cell_frac <= tmp - 10'd1000;
-            end else begin
-                bit_cell_frac <= tmp;
-            end
-
-            next_half = bit_half_base;
-            tmp = bit_half_frac + bit_half_step;
-            if (tmp >= 10'd1000) begin
-                next_half = bit_half_base + 6'd1;
-                bit_half_frac <= tmp - 10'd1000;
-            end else begin
-                bit_half_frac <= tmp;
-            end
-
-            bit_timer <= next_full;
-            bit_half_timer <= next_half;
-            bit_cell_cycles_reg <= next_full;
+            bit_cell_frac <= next_cell_frac_val;
+            bit_half_frac <= next_half_frac_val;
+            bit_timer <= next_cell_full_val;
+            bit_half_timer <= next_half_full_val;
+            bit_cell_cycles_reg <= next_cell_full_val;
         end
     endtask
 
     wire [15:0] raw_byte_index = {2'b00, effective_bit_position[16:3]};    // effective_bit_position / 8 (14-bit result zero-extended)
-    wire [15:0] max_byte_index = (TRACK_BIT_COUNT > 0) ? 16'((TRACK_BIT_COUNT - 32'd1) >> 3) : 16'd0;
+    wire [16:0] track_max_bit_17 = track_bit_count_17 - 17'd1;
+    wire [15:0] max_byte_index = (eff_track_bit_count != 32'd0) ? {2'b00, track_max_bit_17[16:3]} : 16'd0;
     wire [15:0] byte_index = (raw_byte_index > max_byte_index) ? max_byte_index : raw_byte_index;
     wire [2:0]  bit_shift = 3'd7 - effective_bit_position[2:0]; // MSB first (bit 7 = first bit)
 
@@ -473,7 +498,9 @@ module flux_drive (
     // If we revert at timer=1, BRAM_DATA would be wrong at the flux check!
     wire        at_byte_end = (bit_shift == 3'd0);
     wire        about_to_advance = (bit_timer <= 6'd2) && (bit_timer >= 6'd1);
-    wire        wrap_next_bit = (TRACK_BIT_COUNT > 0) && (effective_bit_position + 1 >= track_bit_count_17);
+    wire [16:0] bit_position_plus_1 = bit_position + 17'd1;
+    wire        eff_pos_at_end = (effective_bit_position + 17'd1 >= track_bit_count_17);
+    wire        wrap_next_bit = ((TRACK_BIT_COUNT > 32'd0) || (TRACK_SYNCHRONIZED && (eff_track_bit_count > 32'd0))) && eff_pos_at_end;
     wire        need_lookahead = at_byte_end && about_to_advance && motor_spinning && TRACK_LOADED;
     wire        need_wrap_prefetch = wrap_next_bit && about_to_advance && motor_spinning && TRACK_LOADED;
     wire        need_prefetch = need_lookahead || need_wrap_prefetch;
@@ -776,21 +803,24 @@ module flux_drive (
     reg [13:0] step_hold_cnt;
 
     always @(posedge CLK_14M or posedge RESET) begin
-        integer phase_change;
-        integer new_phase;
-        integer snap_diff;
+        reg signed [3:0]  phase_change;
+        reg signed [10:0] new_phase;
+        reg signed [4:0]  snap_diff;
         reg [3:0] rel_phase;
         reg [3:0] snap_pole;
 
         if (RESET) begin
-            head_phase <= 9'd0;
+            // In the 5.25" quarter-track model, Track 0.00 (PH0 pole, TMAP[0])
+            // sits at head_phase=2 (woz_track_id = HEAD_QTRACK - 2). Starting or
+            // clamping below 2 places the head at virtual track -0.5 (PH3 pole),
+            // 180 degrees out of phase with PH1 on an outward Track 0 -> 1 seek.
+            head_phase <= IS_35_INCH ? 9'd0 : 9'd2;
             prev_phases_525 <= 4'b0000;
             last_valid_phases <= 4'b0000;
             step_hold_cnt <= 14'd0;
             step_direction_slot <= 2'b00;  // Default: toward higher tracks (matches MAME m_dir=0)
             prev_lstrb <= 1'b0;            // No strobe active initially
             sony_motor_on <= 1'b0;         // Default: motor off
-            prev_sony_selected <= 1'b0;
             EJECT_REQ <= 1'b0;
             disk_switched <= 1'b1;  // Normal at reset; mount/unmount edge detection (below) handles real changes
             prev_disk_mounted <= 1'b0;
@@ -804,8 +834,6 @@ module flux_drive (
                 step_busy_cnt <= step_busy_cnt - 9'd1;
             if (track0_settle_cnt != 17'd0)
                 track0_settle_cnt <= track0_settle_cnt - 17'd1;
-
-            prev_sony_selected <= sony_selected;
 
             // Track disk removal/insertion for disk-change latch
             // MAME convention: disk_switched=1 is normal, =0 means "disk was changed"
@@ -888,7 +916,6 @@ module flux_drive (
 
                     4'h4: begin
                         // Step one track - ROM step0adr=4 (see SENDSTEPS)
-                        // Ignore SEL35 deassertions; the ROM clears $C031 between commands.
                         if (DISK_MOUNTED) begin
                             if (step_direction_slot[DRIVE_SELECT] == 1'b0) begin
                                 if ({1'b0, head_phase} + 10'd4 <= max_phase)
@@ -912,7 +939,6 @@ module flux_drive (
 
                     4'h8: begin
                         // Motor on - ROM mtronadr=8
-                        // Ignore SEL35 deassertions; the ROM clears $C031 between commands.
                         if (DISK_MOUNTED) begin
                             sony_motor_on <= 1'b1;
 `ifdef DEBUG_VERBOSE
@@ -982,16 +1008,19 @@ module flux_drive (
             end
             prev_lstrb <= lstrb;
 
-            // Redirecting an enabled drive clears the previous Sony motor command.
-            // A plain IWM disable preserves it across ROM command boundaries.
-            if (SW_MOTOR_ON && prev_sony_selected && !sony_selected)
+            // Enabling the IWM while another drive (or the 5.25" bus) is selected
+            // clears this drive's Sony motor latch. A plain IWM disable ($C0E8
+            // followed by STZ $C031 on ROM exit) preserves it across command
+            // boundaries, and re-entering the same 3.5" drive sets $C031 and
+            // $C0EA/$C0EB before touching $C0E9 so warm spin is preserved.
+            if (SW_MOTOR_ON && !sony_selected)
                 sony_motor_on <= 1'b0;
 
             if (motor_spinning) begin  // Only step when motor is on
             // NOTE: 3.5" Sony drives use command-based stepping (cmd 1 = step on)
             // implemented in the sony_cmd_strobe handler above.
-            // Only 5.25" drives use the traditional 4-phase stepper logic below.
-            if (!IS_35_INCH) begin
+            // Only the currently selected 5.25" drive (on the 5.25" bus) energizes stepper coils.
+            if (!IS_35_INCH && !SEL35 && (DRIVE_SELECT == DRIVE_SLOT)) begin
                 // 5.25" 4-phase stepper logic.
                 //
                 // Apply the phase table ONCE PER PHASE-LINE TRANSITION (edge-
@@ -1003,8 +1032,8 @@ module flux_drive (
                 // DOS 3.3 style seeks. A real head has inertia and barely moves on
                 // a microsecond blip; reference emulators (clemens/KEGS) likewise
                 // apply one bounded delta per phase-state change.
-                phase_change = 0;
-                new_phase = {23'd0, head_phase};
+                phase_change = 4'sd0;
+                new_phase = $signed({2'b00, head_phase});
                 rel_phase = PHASES;
 
                 case (head_phase[2:1])
@@ -1017,29 +1046,29 @@ module flux_drive (
 
                 if (head_phase[0] == 1'b1) begin
                     case (rel_phase)
-                        4'b0001: phase_change = -3;
-                        4'b0010: phase_change = -1;
-                        4'b0011: phase_change = -2;
-                        4'b0100: phase_change = 1;
-                        4'b0101: phase_change = -1;
-                        4'b0110: phase_change = 0;
-                        4'b0111: phase_change = -1;
-                        4'b1000: phase_change = 3;
-                        4'b1001: phase_change = 0;
-                        4'b1010: phase_change = 1;
-                        4'b1011: phase_change = -3;
-                        default: phase_change = 0;
+                        4'b0001: phase_change = -4'sd3;
+                        4'b0010: phase_change = -4'sd1;
+                        4'b0011: phase_change = -4'sd2;
+                        4'b0100: phase_change = 4'sd1;
+                        4'b0101: phase_change = -4'sd1;
+                        4'b0110: phase_change = 4'sd0;
+                        4'b0111: phase_change = -4'sd1;
+                        4'b1000: phase_change = 4'sd3;
+                        4'b1001: phase_change = 4'sd0;
+                        4'b1010: phase_change = 4'sd1;
+                        4'b1011: phase_change = -4'sd3;
+                        default: phase_change = 4'sd0;
                     endcase
                 end else begin
                     case (rel_phase)
-                        4'b0001: phase_change = -2;
-                        4'b0011: phase_change = -1;
-                        4'b0100: phase_change = 2;
-                        4'b0110: phase_change = 1;
-                        4'b1001: phase_change = 1;
-                        4'b1010: phase_change = 2;
-                        4'b1011: phase_change = -2;
-                        default: phase_change = 0;
+                        4'b0001: phase_change = -4'sd2;
+                        4'b0011: phase_change = -4'sd1;
+                        4'b0100: phase_change = 4'sd2;
+                        4'b0110: phase_change = 4'sd1;
+                        4'b1001: phase_change = 4'sd1;
+                        4'b1010: phase_change = 4'sd2;
+                        4'b1011: phase_change = -4'sd2;
+                        default: phase_change = 4'sd0;
                     endcase
                 end
 
@@ -1060,10 +1089,10 @@ module flux_drive (
                 prev_phases_525 <= PHASES;
 
                 if (step_hold_cnt >= PHASE_DEBOUNCE) begin
-                    new_phase = {23'd0, head_phase} + phase_change;
-                    if (new_phase < 0)
-                        head_phase <= 9'd0;
-                    else if (new_phase > max_phase)
+                    new_phase = $signed({2'b00, head_phase}) + $signed({{7{phase_change[3]}}, phase_change});
+                    if (new_phase < 11'sd2)
+                        head_phase <= 9'd2;
+                    else if (new_phase > $signed({1'b0, max_phase}))
                         head_phase <= max_phase[8:0];
                     else
                         head_phase <= new_phase[8:0];
@@ -1100,13 +1129,13 @@ module flux_drive (
                     endcase
                     if (snap_pole != 4'd15) begin
                         // move to the nearest qtrack ≡ snap_pole (mod 8)
-                        snap_diff = {28'd0, snap_pole} - {29'd0, head_phase[2:0]};
-                        if (snap_diff > 3)  snap_diff = snap_diff - 8;
-                        if (snap_diff < -4) snap_diff = snap_diff + 8;
-                        new_phase = {23'd0, head_phase} + snap_diff;
-                        if (new_phase < 0)
-                            head_phase <= 9'd0;
-                        else if (new_phase > max_phase)
+                        snap_diff = $signed({1'b0, snap_pole}) - $signed({2'b00, head_phase[2:0]});
+                        if (snap_diff > 5'sd3)  snap_diff = snap_diff - 5'sd8;
+                        if (snap_diff < -5'sd4) snap_diff = snap_diff + 5'sd8;
+                        new_phase = $signed({2'b00, head_phase}) + $signed({{6{snap_diff[4]}}, snap_diff});
+                        if (new_phase < 11'sd2)
+                            head_phase <= 9'd2;
+                        else if (new_phase > $signed({1'b0, max_phase}))
                             head_phase <= max_phase[8:0];
                         else
                             head_phase <= new_phase[8:0];
@@ -1212,9 +1241,9 @@ module flux_drive (
     always @(posedge CLK_14M or posedge RESET) begin
         if (RESET) begin
             bit_position <= 17'd0;
-            bit_timer <= bit_cell_base;  // Start at full bit cell time
-            bit_half_timer <= bit_half_base;
-            bit_cell_cycles_reg <= bit_cell_base;
+            bit_timer <= 6'd56;
+            bit_half_timer <= 6'd28;
+            bit_cell_cycles_reg <= 6'd56;
             bit_cell_frac <= 10'd0;
             bit_half_frac <= 10'd0;
             prev_write_mode <= 1'b0;
@@ -1226,20 +1255,32 @@ module flux_drive (
             prev_motor_for_position <= 1'b0;
             prev_drive_ready <= 1'b0;
             prev_track_bit_count <= 32'd0;
+            last_nonzero_tbc <= IS_35_INCH ? 17'd76928 : 17'd51200;
+            scale_step <= 6'd0;
+            scale_mcand <= 34'd0;
+            scale_mplier <= 17'd0;
+            scale_prod <= 34'd0;
+            scale_div <= 17'd1;
+            scale_rem <= 18'd0;
+            scale_quot <= 17'd0;
+            scale_new_tbc <= 17'd0;
+            scale_elapsed <= 3'd0;
             // Flux timing playback state
-            flux_phase_accum <= 32'd0;
+            flux_phase_accum <= 8'd0;
             flux_byte_counter <= 8'd0;
             flux_byte_addr <= 16'd0;
             flux_byte_pending <= 1'b1;  // Need to load first byte
             flux_waiting_bram <= 1'b0;
             flux_is_continuation <= 1'b0;
+            flux_no_flux_ticks <= 9'd0;
+            flux_weak_cell_cnt <= 5'd0;
             next_flux_byte <= 8'd0;
             next_byte_valid <= 1'b0;
 
             lfsr <= 16'hACE1;               // Non-zero seed for LFSR
             weak_lfsr <= 16'hACE1;          // Same seed each revolution -> repeatable noise
             head_window <= 4'hF;            // Init non-zero (not in fake area)
-            zero_run_count <= 8'd0;
+            zero_run_count <= 3'd0;
             weak_bit_active <= 1'b0;
             bram_first_read_pending <= 1'b1;  // Wait for registered BRAM on startup
             flux_startup_delay <= 6'd0;
@@ -1251,6 +1292,7 @@ module flux_drive (
         end else begin
             // Default: no flux transition this cycle, no rotation complete
             FLUX_TRANSITION <= 1'b0;
+            SD_TRACK_REQ    <= 8'd0;
             SD_TRACK_STROBE <= 1'b0;
 
             // Advance LFSR every clock cycle for weak-bit randomization.
@@ -1273,10 +1315,11 @@ module flux_drive (
             // to give BRAM one cycle to load the new track's first byte before flux checks.
             if (track_load_reset) begin
                 bit_position <= 17'd0;
+                scale_step <= 6'd0;
+                if (TRACK_BIT_COUNT[16:0] != 17'd0)
+                    last_nonzero_tbc <= TRACK_BIT_COUNT[16:0];
                 bit_timer <= bit_cell_base;  // Full bit cell time
                 bit_half_timer <= bit_half_base;
-                bit_cell_cycles_reg <= bit_cell_base;
-                bit_cell_cycles_reg <= bit_cell_base;
                 bit_cell_cycles_reg <= bit_cell_base;
                 bit_cell_frac <= 10'd0;
                 bit_half_frac <= 10'd0;
@@ -1284,15 +1327,17 @@ module flux_drive (
                 // Wait 1 cycle for registered BRAM data before first flux check
                 bram_first_read_pending <= 1'b1;
                 // Reset flux playback state for new track
-                flux_phase_accum <= 32'd0;
+                flux_phase_accum <= 8'd0;
                 flux_byte_counter <= 8'd0;
                 flux_byte_addr <= 16'd0;
                 flux_byte_pending <= 1'b1;  // Need to load first byte
                 flux_waiting_bram <= 1'b0;
                 flux_is_continuation <= 1'b0;
+                flux_no_flux_ticks <= 9'd0;
+                flux_weak_cell_cnt <= 5'd0;
                 next_byte_valid <= 1'b0;
                 head_window <= 4'hF;      // Reset MC3470 window for new track
-                zero_run_count <= 8'd0;
+                zero_run_count <= 3'd0;
                 weak_bit_active <= 1'b0;
 `ifdef DEBUG_VERBOSE
                 $display("FLUX_DRIVE[%0d]: TRACK_LOAD_COMPLETE - resetting bit_position to 0 (was %0d) is_flux=%0d", DRIVE_ID, bit_position, IS_FLUX_TRACK);
@@ -1333,12 +1378,14 @@ module flux_drive (
                 bit_cell_cycles_reg <= bit_cell_base;
                 bit_cell_frac <= 10'd0;
                 bit_half_frac <= 10'd0;
-                flux_phase_accum <= 32'd0;
+                flux_phase_accum <= 8'd0;
                 flux_byte_counter <= 8'd0;
                 flux_byte_addr <= 16'd0;
                 flux_byte_pending <= 1'b1;
                 flux_waiting_bram <= 1'b0;
                 flux_is_continuation <= 1'b0;
+                flux_no_flux_ticks <= 9'd0;
+                flux_weak_cell_cnt <= 5'd0;
                 next_byte_valid <= 1'b0;
                 bram_first_read_pending <= 1'b1;  // Wait for BRAM to load new track data
 `ifdef DEBUG_VERBOSE
@@ -1363,6 +1410,9 @@ module flux_drive (
             // fresh BRAM data. The first flux check after restart would otherwise use stale data.
             if (drive_ready_rising) begin
                 bit_position <= 17'd0;
+                scale_step <= 6'd0;
+                if (TRACK_BIT_COUNT[16:0] != 17'd0)
+                    last_nonzero_tbc <= TRACK_BIT_COUNT[16:0];
                 bit_timer <= bit_cell_base;  // Full bit cell time
                 bit_half_timer <= bit_half_base;
                 bit_cell_frac <= 10'd0;
@@ -1371,12 +1421,14 @@ module flux_drive (
                 // Wait 1 cycle for registered BRAM data before first flux check
                 bram_first_read_pending <= 1'b1;
                 // Also reset flux playback state
-                flux_phase_accum <= 32'd0;
+                flux_phase_accum <= 8'd0;
                 flux_byte_counter <= 8'd0;
                 flux_byte_addr <= 16'd0;
                 flux_byte_pending <= 1'b1;
                 flux_waiting_bram <= 1'b0;
                 flux_is_continuation <= 1'b0;
+                flux_no_flux_ticks <= 9'd0;
+                flux_weak_cell_cnt <= 5'd0;
                 next_byte_valid <= 1'b0;
                 // Startup delay: suppress flux for first bit-cell to ensure bit_position advances
                 // before first flux is detected by IWM. This matches testbench behavior.
@@ -1426,6 +1478,74 @@ module flux_drive (
 `endif
             end
             prev_track_bit_count <= TRACK_BIT_COUNT;
+
+            // Zero-DSP 34-clock proportional cross-track angular phase remapper:
+            // Remaps bit_position := floor((pos_old * new_tbc) / old_tbc) + elapsed_cells
+            // across variable-length synchronized tracks (WOZ INFO[3]==1) and 3.5" speed zones.
+            if (motor_spinning && !track_load_reset && !drive_ready_rising &&
+                TRACK_LOADED && (TRACK_BIT_COUNT[16:0] != 17'd0)) begin
+                if ((last_nonzero_tbc != 17'd0) && (TRACK_BIT_COUNT[16:0] != last_nonzero_tbc) &&
+                    TRACK_SYNCHRONIZED) begin
+                    reg [16:0] cur_mod_pos;
+                    cur_mod_pos = (bit_position >= last_nonzero_tbc)
+                                ? ((bit_position - last_nonzero_tbc >= last_nonzero_tbc)
+                                   ? (bit_position - {last_nonzero_tbc[15:0], 1'b0})
+                                   : (bit_position - last_nonzero_tbc))
+                                : bit_position;
+                    scale_mcand   <= {17'd0, cur_mod_pos};
+                    scale_mplier  <= TRACK_BIT_COUNT[16:0];
+                    scale_prod    <= 34'd0;
+                    scale_div     <= last_nonzero_tbc;
+                    scale_rem     <= 18'd0;
+                    scale_quot    <= 17'd0;
+                    scale_new_tbc <= TRACK_BIT_COUNT[16:0];
+                    scale_elapsed <= 3'd0;
+                    scale_step    <= 6'd1;
+                end
+                last_nonzero_tbc <= TRACK_BIT_COUNT[16:0];
+            end else if (!motor_spinning && TRACK_LOADED && (TRACK_BIT_COUNT[16:0] != 17'd0)) begin
+                last_nonzero_tbc <= TRACK_BIT_COUNT[16:0];
+            end
+
+            if (scale_step != 6'd0 && !track_load_reset && !drive_ready_rising) begin
+                reg [2:0] next_el;
+                next_el = scale_elapsed + ((motor_spinning && (bit_timer == 6'd1) && !skip_position_advance) ? 3'd1 : 3'd0);
+                scale_elapsed <= next_el;
+                if (scale_step < 6'd17) begin
+                    if (scale_mplier[0])
+                        scale_prod <= scale_prod + scale_mcand;
+                    scale_mcand  <= {scale_mcand[32:0], 1'b0};
+                    scale_mplier <= {1'b0, scale_mplier[16:1]};
+                    scale_step   <= scale_step + 6'd1;
+                end else if (scale_step == 6'd17) begin
+                    reg [33:0] p_fin;
+                    p_fin = scale_prod + (scale_mplier[0] ? scale_mcand : 34'd0);
+                    scale_rem  <= {1'b0, p_fin[33:17]};
+                    scale_prod <= {p_fin[16:0], 17'd0};
+                    scale_step <= 6'd18;
+                end else begin
+                    reg [18:0] r_sh;
+                    reg        r_ge;
+                    reg [16:0] q_fin;
+                    reg [17:0] q_adj;
+                    r_sh  = {scale_rem, scale_prod[33]};
+                    r_ge  = (r_sh >= {2'b00, scale_div});
+                    q_fin = {scale_quot[15:0], r_ge};
+                    scale_rem  <= r_ge ? (r_sh[17:0] - {1'b0, scale_div}) : r_sh[17:0];
+                    scale_quot <= q_fin;
+                    scale_prod <= {scale_prod[32:0], 1'b0};
+                    if (scale_step == 6'd34) begin
+                        q_adj = {1'b0, q_fin} + {15'd0, next_el};
+                        bit_position <= (q_adj >= {1'b0, scale_new_tbc})
+                                      ? (q_adj[16:0] - scale_new_tbc)
+                                      : q_adj[16:0];
+                        bram_first_read_pending <= 1'b1;
+                        scale_step <= 6'd0;
+                    end else begin
+                        scale_step <= scale_step + 6'd1;
+                    end
+                end
+            end
 
 
 `ifdef DEBUG_VERBOSE
@@ -1488,15 +1608,10 @@ module flux_drive (
                         flux_waiting_bram <= 1'b0;
                         
                         if (flux_byte_pending) begin
-                            // This was the initial load (first byte)
-                            // Weak-bit: replace 0xFF with random transition
-                            if (BRAM_DATA == 8'hFF) begin
-                                flux_byte_counter <= {2'b00, lfsr[4:0]} + 8'd16;
-                                flux_is_continuation <= 1'b0;
-                            end else begin
-                                flux_byte_counter <= BRAM_DATA;
-                                flux_is_continuation <= 1'b0;
-                            end
+                            // Initial/stall load (WOZ 2.1 FLUX spec):
+                            // 0xFF = 255 ticks with NO transition (accumulates with following byte(s)).
+                            flux_byte_counter <= (BRAM_DATA == 8'd0) ? 8'd1 : BRAM_DATA;
+                            flux_is_continuation <= (BRAM_DATA == 8'hFF);
                             flux_byte_pending <= 1'b0;
                         end else begin
                             // This was a prefetch
@@ -1526,18 +1641,37 @@ module flux_drive (
                         flux_phase_accum <= flux_phase_next;
 
                         if (flux_byte_counter > 8'd1) begin
-                            // Still counting down
+                            // Still counting down (exact 255-tick duration preserved for 0xFF)
                             flux_byte_counter <= flux_byte_counter - 8'd1;
-                            
+                            if (flux_no_flux_ticks < 9'd320)
+                                flux_no_flux_ticks <= flux_no_flux_ticks + 9'd1;
+
+                            // Multi-0xFF weak-bit MC3470 AGC noise: only after >255 ticks of silence
+                            // AND while inside a 0xFF continuation byte, so single [0xFF, N] long
+                            // flux intervals accumulate deterministically without spurious pulses.
+                            if (flux_is_continuation && (flux_no_flux_ticks >= (IS_35_INCH ? 9'd256 : 9'd320))) begin
+                                if (flux_weak_cell_cnt >= (IS_35_INCH ? 5'd15 : 5'd31)) begin
+                                    flux_weak_cell_cnt <= 5'd0;
+                                    weak_lfsr <= {weak_lfsr[14:0],
+                                                  weak_lfsr[15] ^ weak_lfsr[13] ^ weak_lfsr[12] ^ weak_lfsr[10]};
+                                    if (drive_ready && !WRITE_MODE && (weak_lfsr[3:0] < 4'd5))
+                                        FLUX_TRANSITION <= 1'b1;
+                                end else begin
+                                    flux_weak_cell_cnt <= flux_weak_cell_cnt + 5'd1;
+                                end
+                            end
+
                             // PREFETCH LOGIC: If counter is low, request next byte now
                             if (flux_byte_counter <= 8'd3 && !next_byte_valid && !flux_waiting_bram) begin
                                 flux_waiting_bram <= 1'b1;
                             end
                         end else if (flux_byte_counter <= 8'd1) begin
-                            // Counter expired - generate transition if not a continuation byte.
-                            // Do NOT suppress the first bit-cell here; that drops a bit and shifts byte alignment.
-                            if (!flux_is_continuation && drive_ready && !WRITE_MODE) begin
-                                FLUX_TRANSITION <= 1'b1;
+                            // Counter expired - generate real transition ONLY if not a 0xFF continuation byte.
+                            if (!flux_is_continuation) begin
+                                flux_no_flux_ticks <= 9'd0;
+                                flux_weak_cell_cnt <= 5'd0;
+                                if (drive_ready && !WRITE_MODE) begin
+                                    FLUX_TRANSITION <= 1'b1;
 `ifdef DEBUG_VERBOSE
                                     if (flux_count_debug < 110) begin
                                         $display("FLUX_PLAY[%0d]: Transition #%0d cycle=%0d byte_addr=%0d",
@@ -1545,35 +1679,38 @@ module flux_drive (
                                     end
 `endif
 `ifdef DEBUG_BYTE_OFFSET
-                                if (dbg_ready_started && dbg_flux_count < 20) begin
-                                    $display("BYTE_OFFSET_FLUX: Transition #%0d at pos=%0d cycle=%0d flux_addr=%0d phase_accum=%0d",
-                                             dbg_flux_count, bit_position, cycle_count_debug, flux_byte_addr - 1, flux_phase_accum);
-                                end
+                                    if (dbg_ready_started && dbg_flux_count < 20) begin
+                                        $display("BYTE_OFFSET_FLUX: Transition #%0d at pos=%0d cycle=%0d flux_addr=%0d phase_accum=%0d",
+                                                 dbg_flux_count, bit_position, cycle_count_debug, flux_byte_addr - 1, flux_phase_accum);
+                                    end
 `endif
                                 end
-                                
-                                // Load next byte from prefetch buffer.
-                                // Weak-bit emulation: 0xFF continuation bytes represent gaps
-                                // with no reliable flux transitions. Real analog hardware
-                                // produces noise during these gaps. Replace ALL 0xFF bytes
-                                // with random transitions to emulate this noise. Normal GCR
-                                // data never produces 0xFF timing bytes (max ~49 ticks).
-                                if (next_byte_valid) begin
-                                    if (next_flux_byte == 8'hFF) begin
-                                        // Continuation byte = unreliable flux area.
-                                        // Inject random transition (16-47 ticks, ~2-6us)
-                                        flux_byte_counter <= {2'b00, lfsr[4:0]} + 8'd16;
-                                        flux_is_continuation <= 1'b0;
+                            end else begin
+                                if (flux_no_flux_ticks < 9'd320)
+                                    flux_no_flux_ticks <= flux_no_flux_ticks + 9'd1;
+                                if (flux_no_flux_ticks >= (IS_35_INCH ? 9'd256 : 9'd320)) begin
+                                    if (flux_weak_cell_cnt >= (IS_35_INCH ? 5'd15 : 5'd31)) begin
+                                        flux_weak_cell_cnt <= 5'd0;
+                                        weak_lfsr <= {weak_lfsr[14:0],
+                                                      weak_lfsr[15] ^ weak_lfsr[13] ^ weak_lfsr[12] ^ weak_lfsr[10]};
+                                        if (drive_ready && !WRITE_MODE && (weak_lfsr[3:0] < 4'd5))
+                                            FLUX_TRANSITION <= 1'b1;
                                     end else begin
-                                        flux_byte_counter <= next_flux_byte;
-                                        flux_is_continuation <= 1'b0;
+                                        flux_weak_cell_cnt <= flux_weak_cell_cnt + 5'd1;
                                     end
-                                    next_byte_valid <= 1'b0;
-                                    // Trigger immediate fetch for NEXT byte if the loaded one is small
-                                    if (next_flux_byte <= 8'd3) begin
-                                        flux_waiting_bram <= 1'b1;
-                                    end
-                                end else begin
+                                end
+                            end
+
+                            // Load next byte from prefetch buffer (preserving 255-tick 0xFF accumulation).
+                            if (next_byte_valid) begin
+                                flux_byte_counter <= (next_flux_byte == 8'd0) ? 8'd1 : next_flux_byte;
+                                flux_is_continuation <= (next_flux_byte == 8'hFF);
+                                next_byte_valid <= 1'b0;
+                                // Trigger immediate fetch for NEXT byte if the loaded one is small
+                                if (next_flux_byte <= 8'd3) begin
+                                    flux_waiting_bram <= 1'b1;
+                                end
+                            end else begin
                                     // UNDERFLOW - Prefetch didn't finish in time (or initial)
                                     // Stall and wait for BRAM (via flux_byte_pending logic above)
                                     // But flux_byte_pending triggers a wait state which stops accumulator
@@ -1612,22 +1749,18 @@ module flux_drive (
                     if (bit_timer == 6'd1 && !skip_position_advance) begin
                         load_bit_timers();
                         // Advance bit position with wraparound
-                        if (TRACK_BIT_COUNT > 0) begin
-                            if (effective_bit_position + 1 >= track_bit_count_17) begin
-                                bit_position <= 17'd0;
-                            end else begin
-                                bit_position <= bit_position + 1'd1;
-                            end
+                        if (wrap_next_bit) begin
+                            bit_position <= 17'd0;
                         end else begin
-                            bit_position <= bit_position + 1'd1;
+                            bit_position <= bit_position_plus_1;
                         end
                     end else if (!skip_position_advance) begin
                         bit_timer <= bit_timer - 1'd1;
                     end
 
-                end else if (!IS_FLUX_TRACK) begin
+                end else if (!IS_FLUX_TRACK || TRACK_SYNCHRONIZED) begin
                     //=================================================================
-                    // BITSTREAM PLAYBACK MODE (original code)
+                    // BITSTREAM PLAYBACK MODE (and continuous spindle tracking while !TRACK_LOADED)
                     //=================================================================
                     // Generate flux pulse.
                     // The WOZ bitstream encodes flux transitions as 1-bits in fixed bit cells.
@@ -1726,14 +1859,10 @@ module flux_drive (
                     // preventing bit_timer from also advancing in the same bit cell.
                     if (WRITE_MODE && WRITE_STROBE && !skip_position_advance) begin
                         // WRITE_STROBE fires: advance position and mark this cell as handled
-                        if (TRACK_BIT_COUNT > 0) begin
-                            if (effective_bit_position + 1 >= track_bit_count_17)
-                                bit_position <= 17'd0;
-                            else
-                                bit_position <= bit_position + 1'd1;
-                        end else begin
-                            bit_position <= bit_position + 1'd1;
-                        end
+                        if ((eff_track_bit_count != 32'd0) && eff_pos_at_end)
+                            bit_position <= 17'd0;
+                        else
+                            bit_position <= bit_position_plus_1;
                         write_strobe_steal <= 1'b1;
                     end
 
@@ -1751,44 +1880,25 @@ module flux_drive (
                         head_window <= {head_window[2:0], current_bit};
 
                         if (current_bit) begin
-                            zero_run_count <= 8'd0;
+                            zero_run_count <= 3'd0;
                             weak_bit_active <= 1'b0;
                         end else begin
-                            if (zero_run_count < 8'd255)
-                                zero_run_count <= zero_run_count + 8'd1;
-                            // Threshold of 7+ matches Clemens/GSplus behaviour
-                            // more closely: typical Apple II sync patterns
-                            // (FF with 10-bit cells) already contain 2-3
-                            // consecutive zero bits. A low threshold (3)
-                            // corrupts legitimate gap data on some 13-sector
-                            // and copy-protected disks — notably the
-                            // Cyclotron WOZ-a-Day capture whose track 0
-                            // begins with a 4-bit zero run that is part of
-                            // the real bitstream, not weak bits.
-                            if (zero_run_count >= 8'd7)
+                            if (zero_run_count < 3'd7)
+                                zero_run_count <= zero_run_count + 3'd1;
+                            if (zero_run_count == 3'd7)
                                 weak_bit_active <= 1'b1;
                         end
 
-                        // Advance bit_position — UNLESS WRITE_STROBE already advanced
-                        // it for this cell. Check both the registered steal flag from a
-                        // prior cycle and the live WRITE_STROBE condition from this cycle:
-                        // both blocks execute in the same always_ff, so relying only on the
-                        // registered flag misses the case where WRITE_STROBE and bit_timer==1
-                        // coincide and would otherwise double-advance the position.
                         if (write_strobe_steal || (WRITE_MODE && WRITE_STROBE)) begin
                             write_strobe_steal <= 1'b0;  // Consumed — next cell is normal
                         end else begin
-                            if (TRACK_BIT_COUNT > 0) begin
-                                if (effective_bit_position + 1 >= track_bit_count_17) begin
-                                    bit_position <= 17'd0;
-                                    head_window <= 4'hF;
-                                    zero_run_count <= 8'd0;
-                                    weak_bit_active <= 1'b0;
-                                end else begin
-                                    bit_position <= bit_position + 1'd1;
-                                end
+                            if (wrap_next_bit) begin
+                                bit_position <= 17'd0;
+                                head_window <= 4'hF;
+                                zero_run_count <= 3'd0;
+                                weak_bit_active <= 1'b0;
                             end else begin
-                                bit_position <= bit_position + 1'd1;
+                                bit_position <= bit_position_plus_1;
                             end
                         end
 

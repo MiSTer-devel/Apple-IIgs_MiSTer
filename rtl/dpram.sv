@@ -70,13 +70,17 @@ end
 
 // Port B
 always @(posedge clock_b) begin
+  if (enable_b) begin
     if(wren_b) begin
         ram[address_b] <= data_b;
         q_b      <= data_b;
+`ifdef DEBUG_VERBOSE
         $display("writingb: %x %x",address_b,data_b);
+`endif
     end else begin
         q_b      <= ram[address_b];
     end
+  end
 end
 
 endmodule

@@ -54,6 +54,8 @@ module zipgs_regs (
     // 1 ms clock on $C05A bit 7. When fast (normal operation) $C05A bit 7 is the
     // clean speed-nibble top bit that Control Panel cdevs read.
     input  wire       mtr_slow,
+    input  wire       delay_active, // 1 = temporary slowdown currently in effect ($C05B bit 3)
+    input  wire [3:0] cyareg_motor, // $C036[3:0] slot 7..4 Disk II motor-detect override on $C05C read
 
     // Host (OSD / CLI) speed control. Applied whenever the value changes
     // (and once out of reset), so a mid-session OSD change takes effect.
@@ -161,7 +163,7 @@ module zipgs_regs (
       unlock    <= 3'd0;
       disabled  <= 1'b1;      // power-on: acceleration off (native machine)
       sp        <= 4'd0;      // 100% (of the enabled speed) once engaged
-      speed_reg <= 3'd0;
+      speed_reg <= 3'd3;      // 7.16 MHz ready when software writes $C05B enable
       reg_c059  <= 8'h57;     // KEGS/GSplus power on with $5F; we clear bit 3
                               // (CPS follow OFF) as a deliberate divergence —
                               // following $C036 bit 7 during the Zip CDA speed
@@ -188,7 +190,7 @@ module zipgs_regs (
         if (host_speed != (disabled ? 3'd0 : speed_reg)) begin
           if (host_speed == 3'd0) begin
             disabled  <= 1'b1;
-            speed_reg <= 3'd0;
+            speed_reg <= sp_to_code(sp);
           end else begin
             disabled  <= 1'b0;
             speed_reg <= host_speed;
@@ -218,6 +220,7 @@ module zipgs_regs (
             end
             else if ((wr_data & 8'hF0) == 8'hA0) unlock <= 3'd0;
             else if (zip_unlocked)               disabled <= 1'b1;
+            else                                 unlock <= 3'd0;
           end
           3'h3: if (zip_unlocked) disabled <= 1'b0;              // $C05B: enable
           3'h5: if (zip_unlocked) begin                          // $C05D: speed
@@ -243,17 +246,15 @@ module zipgs_regs (
   // mtr_slow is currently unused (kept for reference).
   always_comb begin
     case (rd_addr)
-      3'h1:    rd_data = reg_c059;                              // $C059
-      3'h2:    rd_data = {ms_toggle, sp[2:0], 4'hF};            // $C05A (bit7 = 1ms clk)
-      3'h3:    rd_data = {ms_toggle, 1'b1, 1'b0, disabled, 4'h0}; // $C05B
-      3'h4:    rd_data = reg_c05c;                              // $C05C
-      default: rd_data = 8'h00;                                 // $C058/5D/5E/5F
+      3'h1:    rd_data = reg_c059;                                              // $C059
+      3'h2:    rd_data = {ms_toggle, sp[2:0], 4'hF};                            // $C05A (bit7 = 1ms clk)
+      3'h3:    rd_data = {ms_toggle, 1'b1, reg_c059[7], disabled, delay_active, 3'b000}; // $C05B
+      3'h4:    rd_data = {reg_c05c[7:4] | cyareg_motor, reg_c05c[3:0]};         // $C05C
+      default: rd_data = 8'h00;                                                 // $C058/5D/5E/5F
     endcase
   end
 
-`ifdef VERILATOR
-  // One line per state change — cheap, invaluable for validating the
-  // software unlock path end-to-end in simulation.
+`ifdef DEBUG_VERBOSE
   reg [2:0] dbg_code;
   reg       dbg_unlocked;
   always @(posedge clk) begin

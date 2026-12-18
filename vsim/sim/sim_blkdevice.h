@@ -32,8 +32,9 @@ public:
 
 	int bytecnt;
 	int xfer_len;                // bytes in the current read request
-        long int disk_size[kVDNUM];
-	long int header_size[kVDNUM];
+        int64_t disk_size[kVDNUM];
+	int64_t header_size[kVDNUM];
+	bool readonly[kVDNUM];
 	bool reading;
 	bool writing;
 	int ack_delay;

@@ -14,6 +14,8 @@ module clock_divider (
     input wire we,                     // Write enable signal
     input wire valid,                  // VPA|VDA: bus cycle is valid (address bus meaningful)
     input wire is_rom_access,          // True when accessing ROM (refresh hidden)
+    input wire rom_select,             // 1 = ROM1 (no TXT2 shadow), 0 = ROM3
+    input wire pal_mode,               // 1 = PAL 50Hz (910 ticks/line, no PH0 stretch)
 
     // Fast-cycle length in CLK_14M ticks minus one (accelerator speed step).
     // 4 = native 5-tick / 2.864 MHz; 3 = 3.58; 2 = 4.77; 1 = 7.16; 0 = 14.32.
@@ -81,7 +83,7 @@ module clock_divider (
     // Clock states for debugging/interfacing
     output reg         ph0_state,      // Current PH0 level
     output reg         slow,             // Slow mode indicator
-    output reg         slowMem/*verilator public_flat*/             // Slow mode indicator
+    output reg         slowMem/*verilator public_flat_rd*/             // Slow mode indicator
 );
 
 // Clock divider counters
@@ -105,10 +107,12 @@ wire [3:0] eff_thresh_now = dma_active ? 4'd4 : fast_thresh;
 // SDRAM_SIM coherency checker (stale ROM fetch right after a boot
 // floppy-scan hold-off at --speed 4; the 14.3 MHz GS/OS boot corruption).
 // Reset value = native.
-reg [3:0] eff_thresh = 4'd4;
+reg [3:0]  eff_thresh = 4'd4;
+wire [3:0] active_thresh = (eff_thresh < eff_thresh_now) ? eff_thresh_now : eff_thresh;
+wire       fast_downshift;
 always @(posedge clk_14M) begin
-    if (reset)       eff_thresh <= 4'd4;
-    else if (ph2_en) eff_thresh <= eff_thresh_now;
+    if (reset)                        eff_thresh <= 4'd4;
+    else if (ph2_en || fast_downshift) eff_thresh <= eff_thresh_now;
 end
 
 // Combinational mirror of the registered slowMem classification below (keep
@@ -122,35 +126,53 @@ end
 // so the hold can never trigger and native timing is bit-identical.
 // $C058-$C05F while the Zip registers are unlocked: on-card, full speed
 wire zipreg_access = zipregs_fast && (addr[15:3] == 13'b1100000001011);
+wire is_ext_ram_bk = (bank >= 8'h02 && bank < 8'hE0) || (bank >= 8'hE2 && bank < 8'hF0);
+wire fpi_shd_bank  = (bank == 8'h00 || bank == 8'h01 || (cyareg[4] && is_ext_ram_bk));
+wire fpi_io_bank   = fpi_shd_bank && !shadow[6];
+wire any_io_bank   = fpi_io_bank || (bank == 8'hE0) || (bank == 8'hE1);
+wire odd_fpi_bank  = bank[0];
+
+wire fpi_fast_c0_now = (addr == 16'hC02D && !we) ||
+                       (addr == 16'hC035) ||
+                       (addr == 16'hC036) ||
+                       (addr == 16'hC037) ||
+                       (addr == 16'hC068 && !we) ||
+                       (addr >= 16'hC071 && addr <= 16'hC07F && !we);
+wire e0e1_fpi_fast_now = (addr[15:8] == 8'hC0 && fpi_fast_c0_now) ||
+                         (!we && addr[15:12] == 4'hC && addr[11:8] != 4'h0 && !slot_access);
+
+wire fpi_fast_c0_reg = (addr == 16'hC02D && !we_reg) ||
+                       (addr == 16'hC035) ||
+                       (addr == 16'hC036) ||
+                       (addr == 16'hC037) ||
+                       (addr == 16'hC068 && !we_reg) ||
+                       (addr >= 16'hC071 && addr <= 16'hC07F && !we_reg);
+wire e0e1_fpi_fast_reg = (addr[15:8] == 8'hC0 && fpi_fast_c0_reg) ||
+                         (!we_reg && addr[15:12] == 4'hC && addr[11:8] != 4'h0 && !slot_access);
 
 wire slow_class_now = valid && !zipreg_access && (
-     (slot_access && fast_thresh != 4'd4) ||
-     (bank == 8'hE0 || bank == 8'hE1) ||
-     ( (bank == 8'h00 || bank == 8'h01) && addr[15:8] == 8'hC0 && !shadow[6] &&
-       !(
-         (addr == 16'hC02D && !we) ||
-         (addr == 16'hC035) ||
-         (addr == 16'hC036) ||
-         (addr == 16'hC037) ||
-         (addr == 16'hC068 && !we) ||
-         (addr >= 16'hC071 && addr <= 16'hC07F)
-       )
-     ) ||
-     (we && (bank == 8'h00 || bank == 8'h01) &&
+     slot_access ||
+     ((bank == 8'hE0 || bank == 8'hE1) && !e0e1_fpi_fast_now) ||
+     (fpi_io_bank && ((addr[15:8] == 8'hC0 && !fpi_fast_c0_now) ||
+                      (we && addr[15:12] == 4'hC && addr[11:8] != 4'h0))) ||
+     (we && fpi_shd_bank &&
         (
             (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||
-            (addr >= 16'h0800 && addr <= 16'h0BFF && ~shadow[5]) ||
-            (addr >= 16'h2000 && addr <= 16'h3FFF && ~shadow[1] && !(bank == 8'h01 && shadow[4])) ||
-            (addr >= 16'h4000 && addr <= 16'h5FFF && ~shadow[2] && !(bank == 8'h01 && shadow[4])) ||
-            (addr >= 16'h2000 && addr <= 16'h9FFF && bank == 8'h01 && ~shadow[3])
+            (addr >= 16'h0800 && addr <= 16'h0BFF && ~shadow[5] && ~rom_select) ||
+            (addr >= 16'h2000 && addr <= 16'h3FFF && ~shadow[1] && !(odd_fpi_bank && shadow[4])) ||
+            (addr >= 16'h4000 && addr <= 16'h5FFF && ~shadow[2] && !(odd_fpi_bank && shadow[4])) ||
+            (addr >= 16'h2000 && addr <= 16'h9FFF && odd_fpi_bank && ~shadow[3])
         )
      ));
-reg [3:0]  refresh_counter;    // Refresh cycle counter (every 9th cycle)
-reg        cycle_is_refresh;   // Next cycle is a refresh (10-tick) cycle
+reg [5:0]  ref_tick_ctr;       // Modulo-50 14M FPI DRAM refresh timer (3.492 us)
+reg        refresh_pending;    // 1 = 5-tick DRAM refresh needed
+reg        cycle_is_refresh;   // Current Fast-RAM cycle extended to 10 ticks (5 ref + 5 RAM)
 reg        clk_7M_div;         // 7M divider flip-flop
 reg [3:0]  ph2_gap_count;      // Ticks since last ph2_en (for debug tracking)
 reg [6:0]  scanline_ph0_ctr;   // PH0 cycles since scanline start (0..64); 65 PH0 cycles per scanline
-reg        fast_stretch;       // NTSC per-scanline stretch pending: add 2 ticks to the next fast cycle
+
+wire       ref_tick_wrap    = (ref_tick_ctr == 6'd49);
+wire       is_fastram_cycle = !is_rom_access;
 
 // Pipeline registers for clean PH2/PH0 synchronization (Option 3)
 reg [3:0] ph0_counter_next;     // Next cycle ph0_counter value (for enable calculation)
@@ -253,9 +275,8 @@ wire accel_active = (fast_thresh != 4'd4);
 // prevents ph2_en_r from rising while slow_class_now is set, so the gate
 // never sees a 1 to suppress).
 reg  ph2_en_r;
-// Note: keyed off the LATCHED eff_thresh (not live fast_thresh) so the gate
-// agrees with the cycle length actually in effect for the current cycle.
-wire fast_escape = (eff_thresh != 4'd4) && !dma_active && !slow && !slowMem && slow_class_now;
+assign fast_downshift = ph2_en_r && (eff_thresh < eff_thresh_now) && !slow && !slowMem;
+wire fast_escape = ((eff_thresh != 4'd4) && !dma_active && !slow && !slowMem && slow_class_now) || fast_downshift;
 assign ph2_en = ph2_en_r & ~fast_escape;
 
 wire slow_request = (cyareg[7] == 1'b0 && !accel_active) ||
@@ -298,29 +319,31 @@ always @(posedge clk_14M) begin
         // Track motor state UNCONDITIONALLY (like MAME does)
         // The cyareg bits gate whether motor forces slow mode (in slow_request), not tracking
 
-        if (IO && addr == 16'hC0C9) begin
+        // Track motor state UNCONDITIONALLY across both internal (IO) and external
+        // ("Your Card" EXTERNAL_IO) slot decodes, matching FPI address-bus snooping.
+        if (valid && any_io_bank && addr == 16'hC0C9) begin
             waitforC0C8 <= 1;
         end
-        if (IO && addr == 16'hC0D9) begin
+        if (valid && any_io_bank && addr == 16'hC0D9) begin
             waitforC0D8 <= 1;
         end
-        if (IO && addr == 16'hC0E9) begin
+        if (valid && any_io_bank && addr == 16'hC0E9) begin
             waitforC0E8 <= 1;
         end
-        if (IO && addr == 16'hC0F9) begin
+        if (valid && any_io_bank && addr == 16'hC0F9) begin
             waitforC0F8 <= 1;
         end
 
-        if (waitforC0C8 && IO && addr == 16'hC0C8) begin
+        if (waitforC0C8 && valid && any_io_bank && addr == 16'hC0C8) begin
             waitforC0C8 <= 0;
         end
-        if (waitforC0D8 && IO && addr == 16'hC0D8) begin
+        if (waitforC0D8 && valid && any_io_bank && addr == 16'hC0D8) begin
             waitforC0D8 <= 0;
         end
-        if (waitforC0E8 && IO && addr == 16'hC0E8) begin
+        if (waitforC0E8 && valid && any_io_bank && addr == 16'hC0E8) begin
             waitforC0E8 <= 0;
         end
-        if (waitforC0F8 && IO && addr == 16'hC0F8) begin
+        if (waitforC0F8 && valid && any_io_bank && addr == 16'hC0F8) begin
             waitforC0F8 <= 0;
         end
 
@@ -358,7 +381,8 @@ always @(posedge clk_14M) begin
         clk_14M_counter <= 4'd0;
         ph0_counter <= 4'd0;
         ph2_counter <= 4'd0;
-        refresh_counter <= 4'd0;
+        ref_tick_ctr <= 6'd0;
+        refresh_pending <= 1'b0;
         cycle_is_refresh <= 1'b0;
         clk_7M_div <= 1'b0;
         
@@ -378,7 +402,6 @@ always @(posedge clk_14M) begin
         we_reg <= 1'b0;
         ph2_gap_count <= 4'd0;
         scanline_ph0_ctr <= 7'd0;
-        fast_stretch <= 1'b0;
         knob_stall <= 16'd0;
         prev_slow_base <= 1'b0;
 `ifdef DEBUG_VERBOSE
@@ -405,31 +428,17 @@ always @(posedge clk_14M) begin
         // internal cycles are always fast (no memory access occurring).
         slowMem <= 1'b0;
         if ( valid && !zipreg_access && (
-             (slot_access && fast_thresh != 4'd4) ||
-             (bank == 8'hE0 || bank == 8'hE1) ||
-             ( (bank == 8'h00 || bank == 8'h01) && addr[15:8] == 8'hC0 && !shadow[6] &&
-               // IOLC shadow gate: $C0xx in banks 00/01 is real I/O (slow) only when
-               // I/O+LanguageCard shadowing is enabled (shadow[6]=0). When inhibited
-               // (shadow[6]=1) it is plain fast RAM and must not incur a SYNC penalty.
-               // Matches gssquared is_iolc_shadowed(); normal operation has shadow[6]=0.
-               !(
-                 (addr == 16'hC02D && !we_reg) ||   // Slot ROM Select: read-fast, write-slow
-                 (addr == 16'hC035) ||               // Shadow register: always fast
-                 (addr == 16'hC036) ||               // Speed register: always fast
-                 (addr == 16'hC037) ||               // DMA register: always fast
-                 (addr == 16'hC068 && !we_reg) ||    // State register: read-fast, write-slow
-                 (addr >= 16'hC071 && addr <= 16'hC07F)  // Interrupt ROM: always fast
-               )
-             ) ||
-             (we_reg && (bank == 8'h00 || bank == 8'h01) &&
+             slot_access ||
+             ((bank == 8'hE0 || bank == 8'hE1) && !e0e1_fpi_fast_reg) ||
+             (fpi_io_bank && ((addr[15:8] == 8'hC0 && !fpi_fast_c0_reg) ||
+                              (we_reg && addr[15:12] == 4'hC && addr[11:8] != 4'h0))) ||
+             (we_reg && fpi_shd_bank &&
                 (
-                    // Shadow bits are "inhibit" flags: bit=0 means shadow ENABLED (slow access)
-                    // bit=1 means shadow DISABLED (fast access). Use inverted bits for slowMem.
-                    (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||                              // Text 1
-                    (addr >= 16'h0800 && addr <= 16'h0BFF && ~shadow[5]) ||                              // Text 2
-                    (addr >= 16'h2000 && addr <= 16'h3FFF && ~shadow[1] && !(bank == 8'h01 && shadow[4])) || // HiRes 1
-                    (addr >= 16'h4000 && addr <= 16'h5FFF && ~shadow[2] && !(bank == 8'h01 && shadow[4])) || // HiRes 2
-                    (addr >= 16'h2000 && addr <= 16'h9FFF && bank == 8'h01 && ~shadow[3])                // SHR (bank 01)
+                    (addr >= 16'h0400 && addr <= 16'h07FF && ~shadow[0]) ||
+                    (addr >= 16'h0800 && addr <= 16'h0BFF && ~shadow[5] && ~rom_select) ||
+                    (addr >= 16'h2000 && addr <= 16'h3FFF && ~shadow[1] && !(odd_fpi_bank && shadow[4])) ||
+                    (addr >= 16'h4000 && addr <= 16'h5FFF && ~shadow[2] && !(odd_fpi_bank && shadow[4])) ||
+                    (addr >= 16'h2000 && addr <= 16'h9FFF && odd_fpi_bank && ~shadow[3])
                 )
              )
            ))
@@ -458,29 +467,18 @@ always @(posedge clk_14M) begin
         clk_7M_en <= ~clk_7M_div;  // Enable on rising edge of 7M
         
         // PH0 generation (Apple II compatible 1MHz clock).
-        // NTSC line stretch: a normal PH0 is 14 ticks (wrap at 13); the LAST (65th)
-        // PH0 of each scanline is a 16-tick "long cycle" (wrap at 15) so the CPU
-        // scanline = 64*14 + 16 = 912 ticks. Because slow-mode CPU cycles are gated
-        // by this PH0, this keeps the CPU locked to the 912-tick video line in SLOW
-        // mode too (the vsync spin), eliminating the per-frame drift that wobbled
-        // $C02F by 1 char. (Fast-mode cycles are not PH0-gated, so they still use the
-        // fast_stretch +2 below; the two are mutually exclusive per line by speed.)
+        // Line stretch: 64 normal PH0 cycles of 14 ticks (wrap at 13) + 65th PH0
+        // "long cycle" of 16 ticks (wrap at 15) = 912 ticks/line in both 60Hz & 50Hz.
+        // Per Daniel Kruszyna's FPI timing specification, VGC STRETCH only
+        // stretches recreated 1 MHz PH0 — NEVER 2.86 MHz fast cycles (so fast and
+        // 1 MHz sides drift and realign every 22,800 14M ticks = 25 scanlines).
         if (ph0_anchor_en && line_stb_vid) begin
-            // Beam line boundary: (re)anchor the CPU PH0 grid to the video
-            // timebase. Once locked this fires on the SAME tick as the natural
-            // 65th-PH0 long-cycle wrap below (both timebases are 912 ticks per
-            // line), so after the one-time boot phase correction it is a
-            // structural no-op and PH0 periods stay perfectly regular.
             ph0_counter_next = 4'd0;
             scanline_ph0_ctr <= 7'd0;
-            if (!slow && !slowMem) fast_stretch <= 1'b1;
-        end else if (ph0_counter == ((scanline_ph0_ctr == 7'd64) ? 4'd15 : 4'd13)) begin
+        end else if (ph0_counter == ((!pal_mode && scanline_ph0_ctr == 7'd2) ? 4'd15 : 4'd13)) begin
             ph0_counter_next = 4'd0;
             if (scanline_ph0_ctr == 7'd64) begin
                 scanline_ph0_ctr <= 7'd0;
-                // In fast mode, stretch a fast CPU cycle (+2). In slow/sync mode the
-                // 16-tick long PH0 above already supplies the stretch -> don't double.
-                if (!slow && !slowMem) fast_stretch <= 1'b1;
             end else begin
                 scanline_ph0_ctr <= scanline_ph0_ctr + 7'd1;
             end
@@ -488,6 +486,15 @@ always @(posedge clk_14M) begin
             ph0_counter_next = ph0_counter + 1'b1;
         end
         ph0_counter <= ph0_counter_next;
+
+        // Free-running 50-tick (3.492 us) FPI DRAM refresh timer:
+        // Sets refresh_pending every 50 14M clocks (= every 9th 5-tick Fast-RAM
+        // cycle: 8*5 + 1*10 = 50 ticks). Any non-Fast-RAM cycle (ROM, internal
+        // VPA=VDA=0, fast FPI register, slow 1 MHz, or slowMem sync) hides the
+        // refresh concurrently with zero speed penalty.
+        ref_tick_ctr <= ref_tick_wrap ? 6'd0 : (ref_tick_ctr + 6'd1);
+        if (ref_tick_wrap)
+            refresh_pending <= 1'b1;
 
         if (ph0_counter_next < 4'd7) begin
             ph0_state <= 1'b0;
@@ -507,102 +514,57 @@ always @(posedge clk_14M) begin
             ph2_gap_count <= ph2_gap_count + 4'd1;
 
 	if (slow==1'b1) begin
-		// Pure slow mode (C036[7]=0): every cycle runs at PHI0 rate (1.023 MHz)
-		// Fire ph2_en on every PHI0 boundary.
-		if (ph0_counter_next == 4'd0) begin
+		if (ph0_counter_next == 4'd0 && ph2_gap_count >= 4'd6) begin
 			ph2_en_r <= 1'b1;
 			ph2_counter <= 4'd0;
-			// Refresh cadence counts this slow cycle too (hidden here); see the
-			// slowMem note above.
-			if (refresh_counter >= 4'd8)
-				refresh_counter <= 4'd0;
-			else
-				refresh_counter <= refresh_counter + 4'd1;
+			refresh_pending <= ref_tick_wrap;
 			cycle_is_refresh <= 1'b0;
 		end else begin
 			ph2_en_r <= 1'b0;
 			ph2_counter <= 4'd0;
 		end
 	end else if (slowMem==1'b1) begin
-		// Sync cycle per krue FPI doc: extend PH2 to overlap one full PH0 cycle.
-		// Total cycle = 14-27 ticks (2 low + 12-25 high).
-		// Fire ph2_en at first PH0 falling edge where total cycle >= 14 ticks,
-		// ensuring one complete PH0 period is contained within PH2 high.
-		// ph2_counter tracks elapsed ticks since cycle start (inherited from
-		// fast path, keeps counting through sync).
+		// Sync cycle per krue FPI doc: extend PH2 to overlap one full PH0 cycle
+		// (14..27 ticks normal, 16..29 ticks across the 65th stretched PH0).
+		// Fast-RAM DRAM refresh is hidden inside the sync cycle with no penalty.
+		cycle_is_refresh <= 1'b0;
 		if (ph2_counter < 4'd15)
 			ph2_counter <= ph2_counter + 4'd1;
 
-		if (ph0_counter_next == 4'd0 && ph2_counter >= 4'd13) begin
+		if (ph0_counter_next == 4'd0 &&
+		    ph2_counter >= ((!pal_mode && scanline_ph0_ctr == 7'd2) ? 4'd15 : 4'd13)) begin
 			ph2_en_r <= 1'b1;
 			ph2_counter <= 4'd0;
-			// +ph0_dbg=1: CPU-PH0 vs beam-PH0 phase at each sync fire
-			// (locked = equal; historical bug = phase_vid == ph0_counter+8 mod 14)
+			refresh_pending <= ref_tick_wrap;
 			if (ph0_dbg_en && ph0_dbg_cnt < 16'd300) begin
 				$display("PH0DBG: ph0_ctr=%0d phase_vid=%0d scanline_ctr=%0d",
 				         ph0_counter, ph0_phase_vid, scanline_ph0_ctr);
 				ph0_dbg_cnt <= ph0_dbg_cnt + 16'd1;
 			end
-			// RAM refresh is every 9th PH2 cycle (FPI). It is HIDDEN (no speed
-			// loss) in a sync/slow-bus cycle, but the sync cycle still COUNTS
-			// toward the cadence -- so a sync-heavy fast blit (e.g. textfunk's
-			// shadowed-write beam-race) still gets the right number of fast-RAM
-			// refresh cycles, keeping each screen-row block at exactly 912 clocks.
-			if (refresh_counter >= 4'd8)
-				refresh_counter <= 4'd0;   // 9th cycle: refresh absorbed by this sync
-			else
-				refresh_counter <= refresh_counter + 4'd1;
-			cycle_is_refresh <= 1'b0;
 		end else begin
 			ph2_en_r <= 1'b0;
 		end
 	end else begin
-        // Fast mode with RAM refresh penalty:
-        // Every 9th fast RAM cycle takes 10 ticks instead of 5.
-        // ROM access hides refresh (stays at full 2.8636 MHz).
+        // Fast mode:
+        // Sample the NEW CPU cycle's is_fastram_cycle at ph2_counter == 1 (1 tick
+        // after P65C816 updates A_OUT/VPA/VDA on the ph2_en posedge; or == 0 at
+        // 14.32 MHz 1-tick cycles where refresh is hidden anyway):
         ph2_counter <= ph2_counter + 1'b1;
 
-        if (cycle_is_refresh) begin
-            // Refresh cycle: 10 ticks (12 if it absorbs the per-scanline NTSC stretch)
-            if (ph2_counter >= (fast_stretch ? 4'd11 : 4'd9)) begin
-                ph2_counter <= 4'd0;
-                ph2_en_r <= 1'b1;
-                cycle_is_refresh <= 1'b0;
-                refresh_counter <= 4'd0;
-                fast_stretch <= 1'b0;       // stretch consumed
-            end else begin
-                ph2_en_r <= 1'b0;
-            end
+        if (((active_thresh == 4'd0) ? (ph2_counter == 4'd0) : (ph2_counter == 4'd1)) &&
+            refresh_pending && !slow_class_now) begin
+            refresh_pending  <= ref_tick_wrap;
+            cycle_is_refresh <= is_fastram_cycle && (active_thresh == 4'd4);
+        end
+
+        if (cycle_is_refresh
+            ? (ph2_counter >= 4'd9)
+            : (ph2_counter >= active_thresh && !(slow_class_now && active_thresh != 4'd4))) begin
+            ph2_counter <= 4'd0;
+            ph2_en_r <= 1'b1;
+            cycle_is_refresh <= 1'b0;
         end else begin
-            // Normal fast cycle: eff_thresh+1 ticks (5 at native), +2 if it
-            // absorbs the per-scanline NTSC stretch. DMA always native pace.
-            // At accelerated speeds, hold the fire while the current access
-            // classifies slow (slow_class_now) so the registered slowMem can
-            // reroute it to a sync cycle — see the comment at slow_class_now.
-            if (ph2_counter >= (fast_stretch ? (eff_thresh + 4'd2) : eff_thresh)
-                && !(slow_class_now && eff_thresh != 4'd4)) begin
-                ph2_counter <= 4'd0;
-                ph2_en_r <= 1'b1;
-                fast_stretch <= 1'b0;       // stretch consumed
-                // Decide next cycle:
-                if (is_rom_access) begin
-                    refresh_counter <= 4'd0;    // ROM hides refresh
-                    cycle_is_refresh <= 1'b0;
-                end else if (refresh_counter >= 4'd8 && fast_thresh == 4'd4) begin
-                    // RAM-refresh penalty models the FPI's DRAM refresh steal and
-                    // only applies at the native 5-tick cycle. Accelerated steps
-                    // model a ZipGS/TWGS-style cache in front of RAM, which hides
-                    // refresh (and the accelerated timing is not FPI-authentic
-                    // anyway).
-                    cycle_is_refresh <= 1'b1;   // Next is refresh (10-tick)
-                    refresh_counter <= 4'd0;
-                end else begin
-                    refresh_counter <= refresh_counter + 4'd1;
-                    cycle_is_refresh <= 1'b0;
-                end
-            end else begin
-                ph2_en_r <= 1'b0;
-            end
+            ph2_en_r <= 1'b0;
         end
     end
 

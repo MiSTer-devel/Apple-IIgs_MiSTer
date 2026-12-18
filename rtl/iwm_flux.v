@@ -96,6 +96,7 @@ module iwm_flux (
     // Drive type selection
     input  wire        IS_35_INCH,      // 1 = 3.5" drive, 0 = 5.25" drive
     input  wire [7:0]  OPTIMAL_BIT_TIMING, // WOZ INFO byte 39 for the 5.25" disk (0 = standard)
+    input  wire        EASY_WOZ_35,     // 1 = Main_MiSTer synthesized 3.5" easy-WOZ (populate D5 AA AD spare byte)
 
     // Per-drive status sensing (computed by flux_drive, muxed by iwm_woz)
     input  wire        SENSE_BIT,       // Status sense from selected drive
@@ -274,7 +275,7 @@ module iwm_flux (
     // the byte is latched. No windowing, no edge detection.
     // The window-based decoder introduces byte boundary alignment differences
     // that break timing-sensitive copy protection (nibble counting).
-    reg [5:0]  sr525_timer;          // Countdown: one bit cell (56 clocks at timing==32)
+    reg [6:0]  sr525_timer;          // Countdown: one bit cell (56 clocks at timing==32; 7-bit for PLL headroom)
     reg [9:0]  sr525_frac;           // Fractional remainder, thousandths of a cycle
     reg        sr525_flux_seen;      // Any flux transition during this bit cell?
     wire       sr525_active = !IS_35_INCH && !m_rw_mode && motor_decode_ok;
@@ -288,7 +289,25 @@ module iwm_flux (
                                 (OPTIMAL_BIT_TIMING > 8'd35) ? 8'd35 : OPTIMAL_BIT_TIMING;
     wire [10:0] sr_timing_x7  = {3'b000, sr_eff_timing} * 11'd7;
     wire [5:0]  SR525_BIT_CELL      = sr_timing_x7[7:2];
+    wire [6:0]  SR525_HALF_CELL     = {1'b0, sr_timing_x7[8:3]};
     wire [9:0]  SR525_BIT_CELL_STEP = {8'd0, sr_timing_x7[1:0]} * 10'd250;
+
+    // 5.25" edge-synced data-separator digital PLL:
+    // Nudges sr525_timer smoothly toward mid-cell (SR525_HALF_CELL, e.g. 28) on the
+    // first incoming flux_edge of each bit cell. Eliminates the FPGA boundary-lock
+    // hazard (where flux_edge lands repeatedly on sr525_timer==1) and tracks ±7%
+    // WOZ 2.1 FLUX track speed variations while maintaining exact 56-clock cells
+    // (+-1 deadband) once locked on standard bitstream disks.
+    wire        sr525_pll_edge = flux_edge && !sr525_flux_seen && !sr525_readload;
+    wire signed [7:0] sr525_phase_err = $signed({1'b0, SR525_HALF_CELL}) - $signed({1'b0, sr525_timer});
+    wire [7:0]  sr525_abs_err = sr525_phase_err[7] ? (~sr525_phase_err + 8'd1) : sr525_phase_err;
+    wire [6:0]  sr525_half_err = (sr525_abs_err >= 8'd16) ? 7'd8 : sr525_abs_err[7:1];
+    wire signed [7:0] sr525_pll_adj =
+        (sr525_abs_err <= 8'd1) ? 8'sd0 :
+        sr525_phase_err[7]      ? -$signed({1'b0, sr525_half_err}) :
+                                   $signed({1'b0, sr525_half_err});
+    wire signed [7:0] sr525_next_countdown =
+        $signed({1'b0, sr525_timer}) - 8'sd1 + (sr525_pll_edge ? sr525_pll_adj : 8'sd0);
 
     // 5.25" synchronous read follows the Disk II logic state sequencer (P6),
     // which the IWM reproduces in sync mode (mode bit 0 = 0). The data
@@ -313,15 +332,15 @@ module iwm_flux (
     reg         sr525_seq_armed;     // QA-hold sub-state: pulse seen while holding
     wire        sr525_readload = SW_Q6 && !SW_Q7;
 
-    task automatic load_sr525_timer;
+    task automatic load_sr525_timer(input [6:0] pll_extra);
         reg [9:0] tmp;
         begin
             tmp = sr525_frac + SR525_BIT_CELL_STEP;
             if (tmp >= 10'd1000) begin
-                sr525_timer <= SR525_BIT_CELL + 6'd1;
+                sr525_timer <= {1'b0, SR525_BIT_CELL} + 7'd1 + pll_extra;
                 sr525_frac  <= tmp - 10'd1000;
             end else begin
-                sr525_timer <= SR525_BIT_CELL;
+                sr525_timer <= {1'b0, SR525_BIT_CELL} + pll_extra;
                 sr525_frac  <= tmp;
             end
         end
@@ -418,7 +437,7 @@ module iwm_flux (
     wire [7:0] next_rsh_edge0 = {m_rsh[6:0], 1'b0};
     wire [7:0] next_rsh_edge1 = {m_rsh[6:0], 1'b1};
     // Simple 5.25" shift register byte completion detection
-    wire       sr525_shift_now = sr525_active && (sr525_timer == 6'd1);
+    wire       sr525_shift_now = sr525_active && (sr525_timer == 7'd1);
     // flux_edge folded in: matches the shift branch's same-cycle edge handling
     wire [7:0] sr525_next_rsh = {m_rsh[6:0], (sr525_flux_seen || flux_edge) ? 1'b1 : 1'b0};
     // No completion while the sequencer is holding a byte (QA=1, sync mode) or
@@ -481,6 +500,47 @@ module iwm_flux (
 
     reg [7:0]  prolog_last1;  // Most recent completed byte (for prolog detection)
     reg [7:0]  prolog_last2;  // Second most recent completed byte
+
+    // Stock Main_MiSTer easy-WOZ 3.5" writeback compatibility shim:
+    // Stock Main_MiSTer's a2_woz35_decode_track reads the logical sector index from the
+    // spare GCR byte immediately following D5 AA AD, whereas GS/OS formatters write 0xFF.
+    // Gated strictly on EASY_WOZ_35 (native .woz files are 100% untouched), capture the
+    // 6-and-2 GCR sector byte at +2 after D5 AA 96 (from either read headers or format
+    // headers) and substitute it on the single spare byte immediately after D5 AA AD.
+    reg [1:0]  ez_rd_hdr_step;
+    reg [2:0]  ez_wr_step;
+    reg [7:0]  ez_sec_gcr;
+    reg        ez_sec_valid;
+    wire [7:0] eff_write_data = (EASY_WOZ_35 && IS_35_INCH && is_async &&
+                                 (ez_wr_step == 3'd5) && ez_sec_valid &&
+                                 (current_write_data == 8'hFF))
+                                ? ez_sec_gcr : current_write_data;
+
+    task automatic advance_ez_wr_byte(input [7:0] wb);
+        begin
+            if (!IS_35_INCH || !is_async) begin
+                ez_wr_step <= 3'd0;
+            end else begin
+                case (ez_wr_step)
+                    3'd1: ez_wr_step <= (wb == 8'hAA) ? 3'd2 : ((wb == 8'hD5) ? 3'd1 : 3'd0);
+                    3'd2: ez_wr_step <= (wb == 8'h96) ? 3'd3 :
+                                        (wb == 8'hAD) ? 3'd5 :
+                                        (wb == 8'hD5) ? 3'd1 : 3'd0;
+                    3'd3: ez_wr_step <= 3'd4; // address track byte
+                    3'd4: begin               // address sector GCR byte
+                        ez_sec_gcr   <= wb;
+                        ez_sec_valid <= wb[7];
+                        ez_wr_step   <= 3'd0;
+                    end
+                    3'd5: begin               // D5 AA AD spare byte consumed
+                        ez_wr_step   <= 3'd0;
+                        ez_sec_valid <= 1'b0;
+                    end
+                    default: ez_wr_step <= (wb == 8'hD5) ? 3'd1 : 3'd0;
+                endcase
+            end
+        end
+    endtask
 
 `ifdef DEBUG_VERBOSE
     reg [31:0] debug_cycle;
@@ -622,7 +682,7 @@ module iwm_flux (
 `endif
             clear_rsh_pending   <= 1'b0;
             latch_hold_cnt <= 4'd0;
-            sr525_timer     <= SR525_BIT_CELL;
+            sr525_timer     <= 7'd56;
             sr525_frac      <= 10'd0;
             sr525_flux_seen <= 1'b0;
             sr525_seq_armed <= 1'b0;
@@ -635,6 +695,10 @@ module iwm_flux (
             prev_byte_completing_dbg <= 1'b0;
             prolog_last1 <= 8'h00;
             prolog_last2 <= 8'h00;
+            ez_rd_hdr_step <= 2'd0;
+            ez_wr_step     <= 3'd0;
+            ez_sec_gcr     <= 8'h96;
+            ez_sec_valid   <= 1'b0;
 `ifdef DEBUG_VERBOSE
             debug_cycle    <= 32'd0;
             byte_counter   <= 32'd0;
@@ -681,6 +745,7 @@ module iwm_flux (
             dbg_flux_count_after_idle <= 8'd0;
 `endif
         end else begin
+            m_whd[5:0] <= 6'h3F;
 `ifdef DEBUG_VERBOSE
             debug_cycle <= debug_cycle + 1;
 `endif
@@ -729,7 +794,7 @@ module iwm_flux (
                 m_data_next_gen <= 32'd0;
                 m_rw_mode <= 1'b0;
                 rw_state <= S_IDLE;
-                sr525_timer <= SR525_BIT_CELL;
+                sr525_timer <= {1'b0, SR525_BIT_CELL};
                 sr525_frac  <= 10'd0;
                 sr525_flux_seen <= 1'b0;
                 sr525_seq_armed <= 1'b0;
@@ -801,11 +866,12 @@ module iwm_flux (
                          DISK_BIT_POSITION, rw_state, window_counter, full_window_frac, flux_seen);
                 flux_edge_log_count <= flux_edge_log_count + 1'd1;
             end
+`endif
 
             // Latch mode hold counter (8 bit times after a completed byte).
             if (!latch_mode) begin
                 latch_hold_cnt <= 4'd0;
-            end else if ((shift_edge0_now || shift_edge1_now) && latch_hold_cnt != 4'd0) begin
+            end else if ((sr525_shift_now || shift_edge0_now || shift_edge1_now) && latch_hold_cnt != 4'd0) begin
                 latch_hold_cnt <= latch_hold_cnt - 1'd1;
 `ifdef DEBUG_VERBOSE
                 if ((DISK_BIT_POSITION >= 17'd7135) && (DISK_BIT_POSITION <= 17'd7205) &&
@@ -815,7 +881,6 @@ module iwm_flux (
                 end
 `endif
             end
-`endif
 
             // Latch flux edges that arrive in EDGE_1 so they can be applied to the next cell.
             // Do not latch EDGE_0 edges (they are handled immediately), and avoid carrying
@@ -920,22 +985,22 @@ module iwm_flux (
                         // cycle; treat as a full load. Pulses are discarded.
                         m_rsh <= {8{SENSE_BIT}};
                         sr525_seq_armed <= 1'b0;
-                        if (sr525_timer == 6'd1) begin
+                        if (sr525_timer == 7'd1) begin
                             sr525_flux_seen <= 1'b0;
-                            load_sr525_timer();
+                            load_sr525_timer(7'd0);
                         end else begin
-                            sr525_timer <= sr525_timer - 6'd1;
+                            sr525_timer <= sr525_timer - 7'd1;
                         end
-                    end else if (sr525_timer == 6'd1) begin
+                    end else if (sr525_timer == 7'd1) begin
                         // End of bit cell. Include a same-cycle flux_edge: the
                         // `sr525_flux_seen <= 1'b0` below textually follows the
                         // `if (flux_edge)` set above, so a pulse landing on the
                         // shift cycle would otherwise be swallowed (last
-                        // nonblocking assign wins). The drive's bit-cell timer and
-                        // this timer are both free-running mod-56 counters, so a boot
-                        // can phase-lock EVERY edge onto shift cycles.
+                        // nonblocking assign wins). If flux_edge landed right on
+                        // the boundary, nudge the next cell +4 ticks so the PLL
+                        // walks the boundary away from incoming edges toward mid-cell.
                         sr525_flux_seen <= 1'b0;
-                        load_sr525_timer();
+                        load_sr525_timer(sr525_pll_edge ? 7'd8 : 7'd0);
 
                         if (sync525_hold_mode && m_rsh[7]) begin
                             // QA=1: hold the completed byte until a pulse arrives,
@@ -1001,7 +1066,7 @@ module iwm_flux (
                             end
                         end
                     end else begin
-                        sr525_timer <= sr525_timer - 6'd1;
+                        sr525_timer <= (sr525_next_countdown < 8'sd1) ? 7'd1 : sr525_next_countdown[6:0];
                     end
                     // Keep rw_state at S_IDLE so write mode transitions work
                     rw_state <= S_IDLE;
@@ -1025,7 +1090,8 @@ module iwm_flux (
                             FLUX_WRITE_STROBE <= 1'b0;
                         end else if (m_rw_mode && write_byte_available) begin
                             // Write mode: CPU has written new data - load m_wsh and start shifting
-                            m_wsh <= current_write_data;
+                            m_wsh <= eff_write_data;
+                            advance_ez_wr_byte(current_write_data);
                             write_data_gen <= current_write_gen;
                             m_whd <= m_whd | 8'hC0;  // Byte consumed + no underrun (bits 7,6)
                             write_underrun_cnt <= WRITE_UNDERRUN_DELAY_7M;
@@ -1170,6 +1236,17 @@ module iwm_flux (
                                         // D5 AA AD can cause the next byte after AD to be sampled
                                         // twice or one bit late, which shows up in the logs as
                                         // AD/9x garbage immediately after a valid data prologue.
+                                    end
+                                    if (IS_35_INCH) begin
+                                        if (prolog_last2 == 8'hD5 && prolog_last1 == 8'hAA && shifted_rsh == 8'h96)
+                                            ez_rd_hdr_step <= 2'd1;
+                                        else if (ez_rd_hdr_step == 2'd1)
+                                            ez_rd_hdr_step <= 2'd2;
+                                        else if (ez_rd_hdr_step == 2'd2) begin
+                                            ez_sec_gcr     <= shifted_rsh;
+                                            ez_sec_valid   <= 1'b1;
+                                            ez_rd_hdr_step <= 2'd0;
+                                        end
                                     end
                                     prolog_last2 <= prolog_last1;
                                     prolog_last1 <= shifted_rsh;
@@ -1462,6 +1539,17 @@ module iwm_flux (
                                         // twice or one bit late, which shows up in the logs as
                                         // AD/9x garbage immediately after a valid data prologue.
                                     end
+                                    if (IS_35_INCH) begin
+                                        if (prolog_last2 == 8'hD5 && prolog_last1 == 8'hAA && shifted_rsh == 8'h96)
+                                            ez_rd_hdr_step <= 2'd1;
+                                        else if (ez_rd_hdr_step == 2'd1)
+                                            ez_rd_hdr_step <= 2'd2;
+                                        else if (ez_rd_hdr_step == 2'd2) begin
+                                            ez_sec_gcr     <= shifted_rsh;
+                                            ez_sec_valid   <= 1'b1;
+                                            ez_rd_hdr_step <= 2'd0;
+                                        end
+                                    end
                                     prolog_last2 <= prolog_last1;
                                     prolog_last1 <= shifted_rsh;
 `ifdef DEBUG_VERBOSE
@@ -1694,6 +1782,7 @@ module iwm_flux (
                         // Force return to S_IDLE so read state machine can start.
                         if (!m_rw_mode) begin
                             rw_state <= S_IDLE;
+                            ez_wr_step <= 3'd0;
                             FLUX_WRITE_STROBE <= 1'b0;
                             FLUX_WRITE <= 1'b0;
                         end else if (window_counter == 6'd1) begin
@@ -1713,6 +1802,7 @@ module iwm_flux (
                     SW_WINDOW_END: begin
                         if (!m_rw_mode) begin
                             rw_state <= S_IDLE;
+                            ez_wr_step <= 3'd0;
                             FLUX_WRITE_STROBE <= 1'b0;
                             FLUX_WRITE <= 1'b0;
                         end else if (window_counter == 6'd1) begin
@@ -1760,8 +1850,10 @@ module iwm_flux (
                                 write_underrun_cnt <= WRITE_UNDERRUN_DELAY_7M;
                                 // In sync mode, m_wsh was loaded directly by CPU write.
                                 // In async mode, reload from data buffer at byte boundary.
-                                if (is_async)
-                                    m_wsh <= current_write_data;
+                                if (is_async) begin
+                                    m_wsh <= eff_write_data;
+                                    advance_ez_wr_byte(current_write_data);
+                                end
                                 rw_state <= SW_WINDOW_MIDDLE;
                                 load_half_window();
                                 FLUX_WRITE_STROBE <= 1'b0;
@@ -1781,11 +1873,13 @@ module iwm_flux (
                     SW_UNDERRUN: begin
                         if (!m_rw_mode) begin
                             rw_state <= S_IDLE;
+                            ez_wr_step <= 3'd0;
                             FLUX_WRITE_STROBE <= 1'b0;
                             FLUX_WRITE <= 1'b0;
                         end else if (write_byte_available && restart_after_underrun) begin
                             // CPU wrote new data while in underrun - restart shifting
-                            m_wsh <= current_write_data;
+                            m_wsh <= eff_write_data;
+                            advance_ez_wr_byte(current_write_data);
                             write_data_gen <= current_write_gen;
                             write_bit_count <= 3'd0;
                             rw_state <= SW_WINDOW_MIDDLE;
@@ -1824,7 +1918,7 @@ module iwm_flux (
                 full_window_frac <= 10'd0;
                 half_window_frac <= 10'd0;
                 flux_seen <= 1'b0;
-                sr525_timer <= SR525_BIT_CELL;
+                sr525_timer <= {1'b0, SR525_BIT_CELL};
                 sr525_frac  <= 10'd0;
                 sr525_flux_seen <= 1'b0;
                 async_update_pending <= 1'b0;
@@ -1853,7 +1947,7 @@ module iwm_flux (
             // FIX9: Async deadline check now happens continuously (above), so no check needed here.
             // This matches MAME's sync() behavior where deadline is checked after processing
             // all time forward, not specifically at the moment of CPU access.
-            if ((RD || WR) && CEN && !access_in_progress) begin
+            if (((RD && !ADDR[0]) || (WR && ADDR[0])) && CEN && !access_in_progress) begin
                 access_in_progress <= 1'b1;
                 access_q7_latched <= immediate_q7;
                 access_q6_latched <= immediate_q6;
@@ -1866,7 +1960,7 @@ module iwm_flux (
             SP_RD_STROBE <= 1'b0;
             if (!CBUS_ENABLE2) begin
                 cbus_handshake_ctr <= 2'd0;
-            end else if (RD && CEN && immediate_q7 && !immediate_q6) begin
+            end else if (RD && !ADDR[0] && CEN && immediate_q7 && !immediate_q6) begin
                 cbus_handshake_ctr <= cbus_handshake_ctr + 2'd1;
             end
 `ifdef DEBUG_VERBOSE
@@ -1886,8 +1980,8 @@ module iwm_flux (
                 $display("SP_DEV_WR: data=%02h mode=%02h", DATA_IN, SW_MODE);
 `endif
             end
-            // SmartPort read capture: detect data register reads in SmartPort mode
-            if (RD && CEN && !immediate_q7 && !immediate_q6 && MOTOR_ACTIVE && smartport_mode && SP_RD_DATA_VALID) begin
+            // SmartPort read capture: detect data register reads in SmartPort mode (even offset only)
+            if (RD && !ADDR[0] && CEN && !immediate_q7 && !immediate_q6 && MOTOR_ACTIVE && smartport_mode && SP_RD_DATA_VALID) begin
                 SP_RD_STROBE <= 1'b1;
             end
 
@@ -1912,8 +2006,9 @@ module iwm_flux (
             end
 
             // Start of a CPU read cycle (PHI2-high). Track what the CPU will see.
-            // Capture data throughout PHI2-high so same-cycle byte completes are acknowledged.
-            if (RD && CEN) begin
+            // On IWM silicon, A[0] drives /OE of the read output latch, so only EVEN
+            // offsets (!ADDR[0]) output registers or acknowledge data reads.
+            if (RD && !ADDR[0] && CEN) begin
                 if (!rd_in_progress) begin
                     rd_in_progress <= 1'b1;
                     rd_was_data_reg <= rd_is_data_reg;
@@ -2156,7 +2251,7 @@ module iwm_flux (
     // routines like SDCLINES/ReadBit use BIT $C0E0/$C0E3/$C0E5 while scanning sectors,
     // and if those accesses drain m_data they can skip from one address field to the next
     // sector and eventually hang during directory/file reads.
-    assign rd_is_data_reg = ADDR[3] && (immediate_q7 == 1'b0) && (immediate_q6 == 1'b0);
+    assign rd_is_data_reg = ADDR[3] && !ADDR[0] && (immediate_q7 == 1'b0) && (immediate_q6 == 1'b0);
 
     // For 5.25" reads using the simple shift register, expose the partial shift
     // register value (m_rsh) when no complete byte is available. This matches

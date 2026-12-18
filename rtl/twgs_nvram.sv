@@ -62,20 +62,23 @@ module twgs_nvram (
     input  wire       host_gfx_en,
     input  wire       host_snd_en,
     output wire       gfx_en,
-    output wire       snd_en
+    output wire       snd_en,
+    output wire       dirty_stb
 );
 
-  // ---- 16 x 16-bit store ---------------------------------------------------
-  // Powers up ZERO = INVALID (word0 magic != $AE). With the Tier C reset
-  // overlay the firmware itself initializes NVRAM on first boot (diagnostics +
-  // startup intro + speed measurement -> NVRAM_Validate writes the $AE magic),
-  // and the MiSTer NVRAM save slot persists it from then on. The old Tier B
-  // pre-seed (which existed to short-circuit a boot that could never run) is
-  // obsolete.
-  reg [15:0] mem [0:15];
+  // ---- 64 x 8-bit M10K-backed store (0..31 = SRAM, 32..63 = EEPROM) ---------
+  (* ramstyle = "M10K, no_rw_check" *) reg [7:0] mem [0:63];
+  reg [7:0] ram_q;
+  reg [7:0] bk_q_reg;
+  reg [7:0] word2_lo;
   integer i;
   initial begin
-    for (i = 0; i < 16; i = i + 1) mem[i] = 16'h0000;
+    for (i = 0; i < 64; i = i + 1) mem[i] = 8'h00;
+    ram_q    = 8'h00;
+    bk_q_reg = 8'h00;
+    word2_lo = 8'h0C; // Default word 2 bits [3:2]=11 (Startup Sound & Graphics On)
+    mem[4]   = 8'h0C;
+    mem[36]  = 8'h0C;
   end
 
   localparam [1:0] S_IDLE = 2'd0, S_CMD = 2'd1, S_WR = 2'd2, S_RD = 2'd3;
@@ -91,77 +94,200 @@ module twgs_nvram (
   reg [4:0]  datacnt;         // data bit counter (0..16)
   reg [7:0]  shiftout;        // read data shift-out (current byte, MSB1st)
   reg        gfx_prev, snd_prev;
+  reg        rd_load_pend;
+  reg        wr_hi_pend;
+  reg [3:0]  wr_hi_addr;
+  reg [7:0]  wr_hi_data;
+  reg        host_upd_pend;
+  reg        nv_copy_act;     // 1 = 32-byte STORE (SRAM->EEPROM) or RECALL (EEPROM->SRAM)
+  reg        nv_copy_rcl;     // 0 = STORE, 1 = RECALL
+  reg        nv_copy_ph;      // 0 = read source byte, 1 = write dest byte
+  reg [4:0]  nv_copy_idx;
 
-  // Read data: drive DO while actively reading NVRAM. In FPGA-readback mode
-  // ($BC4001=$01: CE=0, bit0=1) return DO stuck HIGH ($80): the firmware's
-  // frame assembler inverts the bits (EOR #$FF), so constant-1 reads produce a
-  // $00 frame whose stop bit is CLEAR -> FPGA_Init_Readback returns carry
-  // clear and the boot SKIPS FPGA_Check_Readback (constant-0 reads assemble
-  // to $FF frames with a "valid" stop bit and the checker runs -> error 0001).
   assign data_dout = (state == S_RD && ce) ? {shiftout[7], 7'h00} :
                      (!ce && rd_dir)       ? 8'h80 : 8'h00;
 
-  // Full 8-bit command as of the 8th (last) command bit: the 7 bits already in
-  // `cmd` plus the bit arriving this cycle. op = [2:0], addr = [6:3].
   wire [7:0] cmd_final = {cmd[6:0], data_wr_data[7]};
+  wire       ce_eff    = ctrl_wr_stb ? ctrl_wr_data[7] : ce;
+
+  wire       ser_rd_lo = (!reset) && data_stb && ce_eff && (state == S_CMD) && (bitcnt == 4'd7) && (cmd_final[2:0] == 3'b111);
+  wire       ser_rd_hi = (!reset) && data_stb && ce_eff && (state == S_RD)  && (datacnt == 5'd7);
+  wire       ser_wr_lo = (!reset) && data_stb && ce_eff && (state == S_WR)  && (datacnt == 5'd15) && we_en;
+  wire       ser_busy  = ser_rd_lo | ser_rd_hi | ser_wr_lo;
+
+  wire       gfx_chg   = (!reset) && (host_gfx_en != gfx_prev);
+  wire       snd_chg   = (!reset) && (host_snd_en != snd_prev);
+  wire       do_host_w = (gfx_chg | snd_chg | host_upd_pend) && !bk_wr && !ser_busy && !wr_hi_pend && !nv_copy_act;
+  wire [7:0] next_w2   = {word2_lo[7:4],
+                          snd_chg ? host_snd_en : (host_upd_pend ? host_snd_en : word2_lo[3]),
+                          gfx_chg ? host_gfx_en : (host_upd_pend ? host_gfx_en : word2_lo[2]),
+                          word2_lo[1:0]};
+
+  reg        ram_we;
+  reg [5:0]  ram_a_addr;
+  reg [7:0]  ram_wdata;
+  reg        ee_mirror_pend;
+  reg [4:0]  ee_mirror_addr;
+  reg [7:0]  ee_mirror_data;
+  assign     dirty_stb = ram_we & ~bk_wr & ~ram_a_addr[5];
+
+  always @(*) begin
+    ram_we     = 1'b0;
+    ram_a_addr = {1'b0, addr, 1'b1};
+    ram_wdata  = 8'h00;
+    if (bk_wr) begin
+      ram_we     = 1'b1;
+      ram_a_addr = {1'b0, bk_addr};
+      ram_wdata  = bk_data;
+    end else if (ser_wr_lo) begin
+      ram_we     = 1'b1;
+      ram_a_addr = {1'b0, addr, 1'b0};
+      ram_wdata  = wbuf[14:7];
+    end else if (wr_hi_pend && !ser_rd_lo && !ser_rd_hi) begin
+      ram_we     = 1'b1;
+      ram_a_addr = {1'b0, wr_hi_addr, 1'b1};
+      ram_wdata  = wr_hi_data;
+    end else if (ser_rd_lo) begin
+      ram_a_addr = {1'b0, cmd_final[6:3], 1'b0};
+    end else if (ser_rd_hi) begin
+      ram_a_addr = {1'b0, addr, 1'b1};
+    end else if (ee_mirror_pend) begin
+      ram_we     = 1'b1;
+      ram_a_addr = {1'b1, ee_mirror_addr};
+      ram_wdata  = ee_mirror_data;
+    end else if (nv_copy_act) begin
+      if (!nv_copy_ph) begin
+        ram_a_addr = {nv_copy_rcl, nv_copy_idx};
+      end else begin
+        ram_we     = 1'b1;
+        ram_a_addr = {~nv_copy_rcl, nv_copy_idx};
+        ram_wdata  = ram_q;
+      end
+    end else if (do_host_w) begin
+      ram_we     = 1'b1;
+      ram_a_addr = 6'd4;
+      ram_wdata  = next_w2;
+    end
+  end
 
   always @(posedge clk) begin
+    if (ram_we)
+      mem[ram_a_addr] <= ram_wdata;
+    ram_q    <= mem[ram_a_addr];
+    bk_q_reg <= mem[{1'b0, bk_addr}];
+  end
+
+  always @(posedge clk) begin
+    if (bk_wr && (bk_addr == 5'd4))
+      word2_lo <= bk_data;
+    else if (ser_wr_lo && (addr == 4'd2))
+      word2_lo <= wbuf[14:7];
+    else if (nv_copy_act && nv_copy_ph && nv_copy_rcl && (nv_copy_idx == 5'd4))
+      word2_lo <= ram_q;
+    else if (do_host_w)
+      word2_lo <= next_w2;
+
+    if (bk_wr) begin
+      ee_mirror_pend <= 1'b1;
+      ee_mirror_addr <= bk_addr;
+      ee_mirror_data <= bk_data;
+    end else if (do_host_w) begin
+      ee_mirror_pend <= 1'b1;
+      ee_mirror_addr <= 5'd4;
+      ee_mirror_data <= next_w2;
+    end else if (ee_mirror_pend && !ser_busy && !(wr_hi_pend && !ser_rd_lo && !ser_rd_hi)) begin
+      ee_mirror_pend <= 1'b0;
+    end
+
     if (reset) begin
       state <= S_IDLE; ce <= 1'b0; we_en <= 1'b0; rd_dir <= 1'b0;
-      gfx_prev <= 1'b1; snd_prev <= 1'b1;   // match the OSD defaults (On)
+      gfx_prev <= 1'b1; snd_prev <= 1'b1;
       cmd <= 8'h00; bitcnt <= 4'd0; addr <= 4'd0;
       wbuf <= 16'h0000; datacnt <= 5'd0; shiftout <= 8'h00;
+      rd_load_pend <= 1'b0; wr_hi_pend <= 1'b0;
+      wr_hi_addr <= 4'd0; wr_hi_data <= 8'h00;
+      host_upd_pend <= 1'b0;
+      nv_copy_act <= 1'b0; nv_copy_rcl <= 1'b0; nv_copy_ph <= 1'b0; nv_copy_idx <= 5'd0;
+      ee_mirror_pend <= 1'b0; ee_mirror_addr <= 5'd0; ee_mirror_data <= 8'h00;
     end else begin
-      // ---- control write: chip-select edge starts a transaction ----------
+      if (rd_load_pend) begin
+        shiftout     <= ram_q;
+        rd_load_pend <= 1'b0;
+      end
+
+      if (nv_copy_act && !bk_wr && !ser_busy && !wr_hi_pend && !ee_mirror_pend) begin
+        if (!nv_copy_ph) begin
+          nv_copy_ph <= 1'b1;
+        end else begin
+          nv_copy_ph <= 1'b0;
+          if (nv_copy_idx == 5'd31)
+            nv_copy_act <= 1'b0;
+          else
+            nv_copy_idx <= nv_copy_idx + 5'd1;
+        end
+      end
+
+      if (wr_hi_pend && !bk_wr && !ser_wr_lo && !ser_rd_lo && !ser_rd_hi)
+        wr_hi_pend <= 1'b0;
+
+      gfx_prev <= host_gfx_en;
+      snd_prev <= host_snd_en;
+      if (gfx_chg | snd_chg) begin
+        if (!do_host_w) host_upd_pend <= 1'b1;
+      end else if (do_host_w) begin
+        host_upd_pend <= 1'b0;
+      end
+
       if (ctrl_wr_stb) begin
-        if (ctrl_wr_data[7] && !ce) begin      // CE rising: begin new command
+        if (ctrl_wr_data[7] && !ce) begin
           state <= S_CMD; bitcnt <= 4'd0; cmd <= 8'h00;
-        end else if (!ctrl_wr_data[7]) begin   // CE low: end transaction
+        end else if (!ctrl_wr_data[7]) begin
           state <= S_IDLE;
         end
         ce     <= ctrl_wr_data[7];
         rd_dir <= ctrl_wr_data[0];
       end
 
-      // ---- serial bit clock on each $BC4000 access -----------------------
-      if (data_stb && (ctrl_wr_stb ? ctrl_wr_data[7] : ce)) begin
+      if (data_stb && ce_eff) begin
         case (state)
-          // -------- shift in the 8-bit command --------------------------
           S_CMD: begin
             cmd    <= {cmd[6:0], data_wr_data[7]};
             bitcnt <= bitcnt + 4'd1;
             if (bitcnt == 4'd7) begin
-              // command complete this cycle; decode from the fully-formed value
               addr <= cmd_final[6:3];
               case (cmd_final[2:0])
-                3'b011: begin state <= S_WR; datacnt <= 5'd0;              end // WRITE
-                3'b111: begin state <= S_RD; datacnt <= 5'd0;                 // READ (lsb forced to 1)
-                              shiftout <= mem[cmd_final[6:3]][7:0]; end
-                3'b100: begin we_en <= 1'b1; state <= S_IDLE;             end // WREN
-                3'b000: begin we_en <= 1'b0; state <= S_IDLE;             end // WRDI
-                default:      state <= S_IDLE;                                // STORE/RECALL: no-op
+                3'b011: begin state <= S_WR; datacnt <= 5'd0; end
+                3'b111: begin state <= S_RD; datacnt <= 5'd0; rd_load_pend <= 1'b1; end
+                3'b100: begin we_en <= 1'b1; state <= S_IDLE; end
+                3'b000: begin we_en <= 1'b0; state <= S_IDLE; end
+                3'b001: begin // STORE (SRAM -> EEPROM) when write-enabled
+                  if (we_en) begin nv_copy_act <= 1'b1; nv_copy_rcl <= 1'b0; nv_copy_ph <= 1'b0; nv_copy_idx <= 5'd0; end
+                  state <= S_IDLE;
+                end
+                3'b101: begin // RECALL (EEPROM -> SRAM)
+                  nv_copy_act <= 1'b1; nv_copy_rcl <= 1'b1; nv_copy_ph <= 1'b0; nv_copy_idx <= 5'd0;
+                  state <= S_IDLE;
+                end
+                default:      state <= S_IDLE;
               endcase
             end
           end
-          // -------- shift in write data: low byte then high byte --------
           S_WR: begin
             wbuf    <= {wbuf[14:0], data_wr_data[7]};
             datacnt <= datacnt + 5'd1;
             if (datacnt == 5'd15) begin
-              // Include the bit arriving THIS access: wbuf has only 15 bits
-              // shifted in when the 16th lands (committing plain wbuf stored
-              // every word right-shifted by one -- $FFFF read back as $7FFF,
-              // caught by the firmware's own Test_NVRAM).
-              if (we_en)
-                mem[addr] <= {wbuf[6:0], data_wr_data[7], wbuf[14:7]}; // {high, low}
+              if (we_en) begin
+                wr_hi_pend <= 1'b1;
+                wr_hi_addr <= addr;
+                wr_hi_data <= {wbuf[6:0], data_wr_data[7]};
+              end
               state <= S_IDLE;
             end
           end
-          // -------- shift out read data: low byte then high byte --------
           S_RD: begin
             if (datacnt == 5'd7) begin
-              shiftout <= mem[addr][15:8];   // reload high byte after low byte
-              datacnt  <= 5'd8;
+              rd_load_pend <= 1'b1;
+              datacnt      <= 5'd8;
             end else begin
               shiftout <= {shiftout[6:0], 1'b0};
               datacnt  <= datacnt + 5'd1;
@@ -170,35 +296,20 @@ module twgs_nvram (
           default: ;
         endcase
       end
-
-      // OSD startup-bit toggles: edge-apply into the config word.
-      gfx_prev <= host_gfx_en;
-      snd_prev <= host_snd_en;
-      if (host_gfx_en != gfx_prev) mem[2][2] <= host_gfx_en;
-      if (host_snd_en != snd_prev) mem[2][3] <= host_snd_en;
-
-      // Backup load (SD -> mem): last in the block so it wins over a
-      // same-cycle serial write (loads happen at mount/OSD time).
-      if (bk_wr) begin
-        if (bk_addr[0]) mem[bk_addr[4:1]][15:8] <= bk_data;
-        else            mem[bk_addr[4:1]][7:0]  <= bk_data;
-      end
     end
   end
 
-  assign bk_q = bk_addr[0] ? mem[bk_addr[4:1]][15:8] : mem[bk_addr[4:1]][7:0];
-  assign gfx_en = mem[2][2];
-  assign snd_en = mem[2][3];
+  assign bk_q   = bk_q_reg;
+  assign gfx_en = word2_lo[2];
+  assign snd_en = word2_lo[3];
 
-  // Only bit7 of the control/data write matters (CE / serial DI, MSB-first);
-  // data_we is informational. Sink the rest to keep strict lint quiet.
   wire _unused = &{1'b0, data_we, ctrl_wr_data[6:0], data_wr_data[6:0], cmd[7]};
 
-`ifdef VERILATOR
+`ifdef DEBUG_VERBOSE
   always @(posedge clk) begin
     if (!reset && data_stb && state == S_CMD && bitcnt == 4'd7)
-      $display("TWGS-NVRAM: cmd=%02x op=%b addr=%0d mem=%04x",
-               cmd_final, cmd_final[2:0], cmd_final[6:3], mem[cmd_final[6:3]]);
+      $display("TWGS-NVRAM: cmd=%02x op=%b addr=%0d",
+               cmd_final, cmd_final[2:0], cmd_final[6:3]);
     if (!reset && data_stb && state == S_WR && datacnt == 5'd15)
       $display("TWGS-NVRAM: WRITE addr=%0d val=%04x we_en=%0d",
                addr, {wbuf[6:0], data_wr_data[7], wbuf[14:7]}, we_en);

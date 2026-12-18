@@ -41,8 +41,8 @@ module scc_iigs_wrapper
     input               rxd_b,          // Receive data B
     output              rts_a,          // Request to send A (active low: RX FIFO backpressure)
     output              rts_b,          // Request to send B (active low: RX FIFO backpressure)
-    output              dtr_a,          // Data terminal ready A / HSKo (active low: 0 when WR5[7]=0 via 26LS30)
-    output              dtr_b,          // Data terminal ready B / HSKo (active low: 0 when WR5[7]=0 via 26LS30)
+    output              dtr_a,          // Data terminal ready A / HSKo (active low: ~WR5[7])
+    output              dtr_b,          // Data terminal ready B / HSKo (active low: ~WR5[7])
     input               cts_a,          // Clear to send A / HSKi (active low: 0 = clear)
     input               cts_b,          // Clear to send B / HSKi (active low: 0 = clear)
     input               dcd_a,          // Data carrier detect A / GPi (1 = carrier detected)
@@ -54,22 +54,6 @@ module scc_iigs_wrapper
     output     [30:0]   uart_setup_b
 );
 
-
-// Clock divider: 14.32MHz -> ~1.79MHz (divide by 8) 
-// This matches the Apple IIgs PCLK timing used by SCC and DOC systems
-// Based on software emulator analysis: PCLK = 14.32MHz/8 ≈ 1.79MHz
-reg [2:0] clk_div;
-
-always @(posedge clk_14m or posedge reset) begin
-    if (reset) begin
-        clk_div <= 3'b000;
-    end else begin
-        clk_div <= clk_div + 1'b1;
-    end
-end
-
-// Generate clock enable pulses
-// Enable every 8th cycle to create ~1.79MHz PCLK timing from 14.32MHz
 
 // Address decoding for SCC registers
 // rs[1] = 0: Control registers, rs[1] = 1: Data registers  
@@ -106,8 +90,6 @@ end
 
 `else
 
-wire scc_out;
-
 // Generate enable signal - use cs directly since it's already registered
 // and indicates when an SCC access is active
 // The SCC module expects cen to be high when an access is happening
@@ -125,11 +107,7 @@ scc scc_inst (
     .we(we), 
     .rs(rs),                            // [1] = data(1)/ctl(0), [0] = a_side(1)/b_side(0)
     .wdata(wdata),
-`ifdef FAKESERIAL
-    .rdata(scc_out),
-`else
     .rdata(rdata),
-`endif
     ._irq(scc_internal_irq_n),          // Internal SCC interrupt
     
     // Serial connections - Channel A (Printer Port / Slot 1)

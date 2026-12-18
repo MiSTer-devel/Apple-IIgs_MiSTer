@@ -44,9 +44,15 @@ void SimBlockDevice::MountDisk( std::string file, int index) {
 		printf("BLKDEV: Closing existing disk %d before re-mount\n", index);
 		disk[index].close();
 	}
+	bool ro = false;
 	disk[index].open(file.c_str(), std::ios::out | std::ios::in | std::ios::binary | std::ios::ate);
+	if (!disk[index]) {
+		disk[index].clear();
+		disk[index].open(file.c_str(), std::ios::in | std::ios::binary | std::ios::ate);
+		if (disk[index]) ro = true;
+	}
         if (disk[index]) {
-           long int new_size = disk[index].tellg();
+           int64_t new_size = (int64_t)disk[index].tellg();
            disk[index].seekg(0);
            // Store basename for UI display
            std::string basename = file;
@@ -54,24 +60,25 @@ void SimBlockDevice::MountDisk( std::string file, int index) {
            if (slash != std::string::npos)
                basename = file.substr(slash + 1);
            disk_name[index] = basename;
-           printf("BLKDEV: disk %d inserted (%s) size=%ld bytes\n", index, file.c_str(), new_size);
+           printf("BLKDEV: disk %d inserted (%s) size=%lld bytes%s\n", index, file.c_str(), (long long)new_size, ro ? " [RO]" : "");
            if (index == 0) {
                // NIB floppy format check: 232960 = 35 tracks × 6656 bytes/track
                if (new_size == 232960) {
                    printf("BLKDEV: Detected 5.25\" NIB format (35 tracks × 6656 bytes)\n");
                } else {
-                   printf("BLKDEV: WARNING - Floppy size %ld doesn't match expected NIB size 232960\n", new_size);
+                   printf("BLKDEV: WARNING - Floppy size %lld doesn't match expected NIB size 232960\n", (long long)new_size);
                }
            }
            // MiSTer behavior: single mount pulse with new size, whether fresh or swap
            // For swap, Verilog side handles the rescan via 1-cycle glitch on woz_ctrl_mount
            disk_size[index] = new_size;
+           readonly[index] = ro;
            mountQueue[index] = 1;
            header_size[index] = 0;
            if (was_mounted)
-               printf("BLKDEV: Disk swap for drive %d (single pulse, size=%ld)\n", index, new_size);
+               printf("BLKDEV: Disk swap for drive %d (single pulse, size=%lld)\n", index, (long long)new_size);
            else
-               printf("BLKDEV: Fresh mount for drive %d (size=%ld)\n", index, new_size);
+               printf("BLKDEV: Fresh mount for drive %d (size=%lld)\n", index, (long long)new_size);
         }else {
 		fprintf(stderr,"BLKDEV ERROR: Failed to open: %s\n",file.c_str());
 	}
@@ -166,30 +173,34 @@ void SimBlockDevice::BeforeEval(int cycles)
                                                 | ((uint32_t)hdr[30] << 16) | ((uint32_t)hdr[31] << 24);
                             uint32_t block_cnt  = (uint32_t)hdr[20] | ((uint32_t)hdr[21] << 8)
                                                 | ((uint32_t)hdr[22] << 16) | ((uint32_t)hdr[23] << 24);
+                            uint64_t data_len64 = data_len;
+                            if (data_len64 == 0) data_len64 = (uint64_t)block_cnt * kBLKSZ;
                             if (hdr_len != 64 || data_off < 64 ||
-                                (long)(data_off + data_len) > disk_size[i]) {
+                                (int64_t)(data_off + data_len64) > disk_size[i]) {
                                     fprintf(stderr, "2IMG header looks malformed (hdr_len=%u "
-                                                    "data_off=%u data_len=%u file=%ld); "
+                                                    "data_off=%u data_len=%llu file=%lld); "
                                                     "skipping header adjustment\n",
-                                                    hdr_len, data_off, data_len,
-                                                    disk_size[i]);
+                                                    hdr_len, data_off, (unsigned long long)data_len64,
+                                                    (long long)disk_size[i]);
                             } else {
-                                    // data_len can be 0 for ProDOS images -- derive from block_count
-                                    if (data_len == 0) data_len = block_cnt * kBLKSZ;
-                                    fprintf(stderr, "Detected \"2IMG\" (data_off=%u data_len=%u)\n",
-                                                    data_off, data_len);
+                                    // 2MG lock bit (flags bit 31, hdr[15] bit 7) also marks image read-only
+                                    if (hdr[15] & 0x80) readonly[i] = true;
+                                    fprintf(stderr, "Detected \"2IMG\" (data_off=%u data_len=%llu%s)\n",
+                                                    data_off, (unsigned long long)data_len64,
+                                                    readonly[i] ? " [LOCKED]" : "");
                                     header_size[i] = data_off;
-                                    disk_size[i]   = data_len;
+                                    disk_size[i]   = (int64_t)data_len64;
                             }
                     }
             }
-           printf("BLKDEV: Mounting drive %d, img_size=%ld, header_offset=%ld\n", i, disk_size[i], header_size[i]);
+           printf("BLKDEV: Mounting drive %d, img_size=%lld, header_offset=%lld, ro=%d\n",
+                  i, (long long)disk_size[i], (long long)header_size[i], readonly[i] ? 1 : 0);
            if (i == 0) {
                printf("FLOPPY: Mount signal sent - setting img_mounted[0], expecting floppy_track to detect mount\n");
            }
            mountQueue[i]=0;
-           *img_size = disk_size[i];
-	   *img_readonly=0;
+           *img_size = (QData)disk_size[i];
+	   *img_readonly = readonly[i] ? 1 : 0;
            disk[i].seekg(header_size[i]);
            bitset(*img_mounted,i);
            ack_delay=1200;
@@ -205,7 +216,8 @@ void SimBlockDevice::BeforeEval(int cycles)
        // set current disk here..
        current_disk=i;
       if (!ack_delay) {
-        int lba = *(sd_lba[i]);
+        uint32_t lba = *(sd_lba[i]);
+        int64_t seek_off = (int64_t)lba * kBLKSZ + header_size[i];
         xfer_len = kBLKSZ;
         if (bitcheck(*sd_rd,i)) {
         	reading = true;
@@ -222,20 +234,20 @@ void SimBlockDevice::BeforeEval(int cycles)
 
         disk[i].clear();
         if (writing) {
-            disk[i].seekp((lba) * kBLKSZ + header_size[i]);
+            disk[i].seekp(seek_off);
         } else {
-            disk[i].seekg((lba) * kBLKSZ + header_size[i]);
+            disk[i].seekg(seek_off);
         }
         // Debug output for floppy (index 0) - show track calculation
         if (i == 0) {
-            int track = lba / 13;  // 13 sectors per track
-            int sector = lba % 13;
-            printf("FLOPPY DMA: LBA=%d (track=%d sector=%d) seek=%06X reading=%d writing=%d\n",
-                   lba, track, sector, (lba) * kBLKSZ + header_size[i], reading, writing);
+            uint32_t track = lba / 13;  // 13 sectors per track
+            uint32_t sector = lba % 13;
+            printf("FLOPPY DMA: LBA=%u (track=%u sector=%u) seek=%06llX reading=%d writing=%d\n",
+                   lba, track, sector, (unsigned long long)seek_off, reading, writing);
         }
         if (i == 4 || i == 5) {
-            printf("WOZ_DMA[%d]: LBA=%d seek=0x%06lX %s\n",
-                   i, lba, (long)((lba) * kBLKSZ + header_size[i]),
+            printf("WOZ_DMA[%d]: LBA=%u seek=0x%06llX %s\n",
+                   i, lba, (unsigned long long)seek_off,
                    writing ? "WRITE" : "READ");
         }
         bytecnt = 0;
@@ -288,6 +300,9 @@ SimBlockDevice::SimBlockDevice(DebugConsole c) {
            sd_blk_cnt[i] = NULL;
 	   sd_buff_din[i] = NULL;
            mountQueue[i]=0;
+           disk_size[i]=0;
+           header_size[i]=0;
+           readonly[i]=false;
         }
         sd_buff_wr=NULL;
         img_mounted=NULL;

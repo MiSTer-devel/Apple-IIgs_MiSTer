@@ -10,7 +10,7 @@ V_INC = +incdir+$(RTL)
 # variable; a stray `make ROM=rom1` is silently ignored.)
 
 V_NOWARN_DECL := $(shell $(V) --lint-only -Wno-USEBEFOREDECL 2>&1 | grep -q "Unknown warning" || echo -Wno-USEBEFOREDECL)
-V_DEFINE = +define+SIMULATION=1   -CFLAGS "-I../sim/imgui -I../sim/vinc -I../sim/ -g "  --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal \
+V_DEFINE = +define+SIMULATION=1   -CFLAGS "-I../sim/imgui -I../sim/vinc -I../sim/ "  --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal \
 	-I$(RTL)  \
 	-I$(RTL)/65C816  \
 	-I..
@@ -100,11 +100,11 @@ ifeq ($(findstring MINGW,$(UNAME_S)),MINGW)
 	CFLAGS = $(CXXFLAGS)
 endif
 
-CC_OPT = -O2
+CC_OPT = -O3 -march=native -flto=auto
 V_OPT = -O3 --x-assign fast --x-initial fast --noassert
 CXXFLAGS += $(CC_OPT) $(CXX_DEFINE)
 CFLAGS += $(CC_OPT) $(CC_DEFINE) -Iimgui
-LDFLAGS = $(LIBS)
+LDFLAGS = -flto=auto $(LIBS)
 EXE = ./obj_dir/Vemu
 
 V_SRC = \
@@ -127,6 +127,10 @@ V_SRC = \
 	$(RTL)/soundglu.v \
 	$(RTL)/syncram.v \
 	$(RTL)/es5503.v \
+	$(RTL)/via6522.sv \
+	$(RTL)/ay8913.sv \
+	$(RTL)/ssi263.sv \
+	$(RTL)/phasor.sv \
 	$(RTL)/paddle_timer.v \
 	$(RTL)/iwm_woz.v \
 	$(RTL)/iwm_flux.v \
@@ -142,6 +146,9 @@ V_SRC = \
 	$(RTL)/uart/txuart.v \
 	$(RTL)/scc8530.v \
 	$(RTL)/scc_iigs_wrapper.v \
+	$(RTL)/hayes_modem.sv \
+	$(RTL)/super_serial_card.sv \
+	$(RTL)/passport_midi.sv \
 	$(RTL)/mmu.sv \
 	$(RTL)/zipgs_regs.sv \
 	$(RTL)/twgs_regs.sv \
@@ -157,12 +164,17 @@ V_SRC = \
 
 C_SRC = \
 	sim_main.cpp  \
-	sim/sim_bus.cpp sim/sim_blkdevice.cpp sim/sim_clock.cpp sim/sim_console.cpp sim/sim_video.cpp sim/sim_console.cpp sim/sim_input.cpp  sim/sim_audio.cpp sim/iigs_fmt.cpp sim/sim_uthernet2.cpp sim/iigs_uthernet2_model.cpp \
+	sim/sim_bus.cpp sim/sim_blkdevice.cpp sim/sim_clock.cpp sim/sim_console.cpp sim/sim_video.cpp sim/sim_console.cpp sim/sim_input.cpp  sim/sim_audio.cpp sim/iigs_fmt.cpp sim/sim_uthernet2.cpp sim/iigs_uthernet2_model.cpp sim/sim_modem.cpp \
 	sim/imgui/imgui_impl_sdl.cpp sim/imgui/imgui_impl_opengl2.cpp sim/imgui/imgui_draw.cpp sim/imgui/imgui_widgets.cpp sim/imgui/imgui_tables.cpp sim/imgui/imgui.cpp sim/imgui/ImGuiFileDialog.cpp sim/imgui/implot.cpp sim/imgui/implot_items.cpp
 
 VOUT = obj_dir/Vemu.cpp
 
-all: $(EXE)
+all: chr.mem $(EXE)
+
+chr.mem: gen_chr.py
+	python3 gen_chr.py
+	cp chr_iigs.mem chr.mem
+	@[ -f ../chr.mem ] || cp chr_iigs.mem ../chr.mem
 
 $(VOUT): $(V_SRC)  Makefile
 	$V -cc $(V_OPT) -LDFLAGS "$(LDFLAGS) " -exe  --Mdir ./obj_dir $(V_DEFINE) $(V_INC) $(TOP) -CFLAGS "$(CFLAGS)" $(V_SRC) $(C_SRC)
@@ -170,7 +182,7 @@ $(VOUT): $(V_SRC)  Makefile
 
 $(EXE): $(VOUT) $(C_SRC)
 #	(cd obj_dir; make OPT="-fauto-inc-dec -fdce -fdefer-pop -fdse -ftree-ccp -ftree-ch -ftree-fre -ftree-dce -ftree-dse" -f Vemu.mk)
-	(cd obj_dir; make -f Vemu.mk OBJCACHE= OPT_FAST="-O2" OPT_SLOW="-O0" OPT_GLOBAL="-O2")
+	(cd obj_dir; $(MAKE) -j$(shell nproc 2>/dev/null || echo 4) -f Vemu.mk OBJCACHE= OPT_FAST="-O3 -march=native -flto=auto" OPT_SLOW="-O1 -flto=auto" OPT_GLOBAL="-O3 -march=native -flto=auto")
 
 fast:
 	(cd obj_dir; rm -f *.o ; make OPT="-fcompare-elim -fcprop-registers -fguess-branch-probability -fauto-inc-dec -fif-conversion2 -fif-conversion -fipa-pure-const -fdce -fipa-profile -fipa-reference -fmerge-constants -fsplit-wide-types -fdefer-pop -fdse -ftree-ccp -ftree-ch -ftree-fre -ftree-dce -ftree-dse -ftree-builtin-call-dce -ftree-copyrename -ftree-dominator-opts -ftree-forwprop -ftree-phiprop -ftree-sra -ftree-pta -ftree-ter -funit-at-a-time -ftree-bit-ccp -falign-functions  -falign-jumps -falign-loops  -falign-labels -fcaller-saves -fcrossjumping -fcse-follow-jumps -fcse-skip-blocks -fdelete-null-pointer-checks -fdevirtualize -fexpensive-optimizations -fgcse  -fgcse-lm -finline-small-functions -findirect-inlining -fipa-sra -foptimize-sibling-calls -fpartial-inlining -fpeephole2 -fregmove -freorder-blocks  -freorder-functions -frerun-cse-after-loop -fsched-interblock  -fsched-spec -fschedule-insns -fschedule-insns2 -fstrict-aliasing -fstrict-overflow -ftree-switch-conversion -ftree-pre -ftree-vrp" -f Vemu.mk)
@@ -182,7 +194,35 @@ mmutest:
 	(cd obj_dir_mmu; make -f Vmmu.mk)
 	./obj_dir_mmu/Vmmu_tb
 
-V_NOWARN_DECL ?= $(shell $(V) --lint-only -Wno-USEBEFOREDECL 2>&1 | grep -q "Unknown warning" || echo -Wno-USEBEFOREDECL)
+# Standalone ES5503 DOC + SoundGLU + Audio mixer hardware accuracy unit test.
+audiotest:
+	$V -cc --exe --top-module sound --Mdir ./obj_dir_audio -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-REALCVT -Wno-fatal -CFLAGS "-O2" ../sys/iir_filter.v ../rtl/syncram.v ../rtl/soundglu.v ../rtl/es5503.v ../rtl/sound.v audio_tb.cpp -o Vaudio_tb
+	(cd obj_dir_audio; make -f Vsound.mk)
+	./obj_dir_audio/Vaudio_tb
+
+# Standalone 65C816 CPU + FPI/CYA clock_divider + ZipGS unit test.
+cputest:
+	$V -cc --exe --top-module cpu_clk_top --Mdir ./obj_dir_cpu -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/65C816 -CFLAGS "-O2" rtl/cpu_clk_top.sv ../rtl/65C816/P65C816_pkg.sv ../rtl/65C816/P65C816.sv ../rtl/65C816/AddrGen.sv ../rtl/65C816/BCDAdder.v ../rtl/65C816/AddSubBCD.sv ../rtl/65C816/ALU.sv ../rtl/65C816/bit_adder.v ../rtl/65C816/adder4.v ../rtl/65C816/mcode.sv ../rtl/clock_divider.v ../rtl/zipgs_regs.sv cpu_clk_tb.cpp -o Vcpu_tb
+	(cd obj_dir_cpu; make -f Vcpu_clk_top.mk)
+	./obj_dir_cpu/Vcpu_tb
+
+# Standalone VGC + Mega II video & floating-bus hardware accuracy unit test.
+vgctest: chr.mem
+	$V -cc --exe --top-module vgc_top --Mdir ./obj_dir_vgc -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/vgc_top.sv ../rtl/video_timing.v ../rtl/video_geom.sv ../rtl/dpram.sv ../rtl/rom.v ../rtl/vgc.v vgc_tb.cpp -o Vvgc_tb
+	(cd obj_dir_vgc; make -f Vvgc_top.mk)
+	./obj_dir_vgc/Vvgc_tb
+
+# Standalone ADB + Gameport NE558 + Z8530 SCC + IWM/Flux/WOZ accuracy & format unit test.
+periphtest:
+	$V -cc --exe --top-module periph_top --Mdir ./obj_dir_periph -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-IMPLICIT -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" rtl/periph_top.sv ../rtl/rom.v ../rtl/bram.sv ../rtl/adb.v ../rtl/prtc.v ../rtl/paddle_timer.v ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/scc8530.v ../rtl/woz_floppy_controller.sv ../rtl/flux_drive.v ../rtl/iwm_flux.v ../rtl/smartport_dev.v ../rtl/iwm_woz.v periph_tb.cpp -o Vperiph_tb
+	(cd obj_dir_periph; make -f Vperiph_top.mk)
+	./obj_dir_periph/Vperiph_tb
+
+# Standalone Slot 7 ProDOS + SmartPort + Extended SmartPort HDD unit test.
+hddtest:
+	$V -cc --exe --top-module hdd --Mdir ./obj_dir_hdd -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" ../rtl/dpram.sv ../rtl/rom.v ../rtl/hdd.v hdd_tb.cpp -o Vhdd_tb
+	(cd obj_dir_hdd; make -f Vhdd.mk)
+	./obj_dir_hdd/Vhdd_tb
 
 # Standalone Z8530 SCC hardware accuracy unit test.
 scctest:
@@ -191,6 +231,35 @@ scctest:
 	(cd obj_dir_scc8530; make -f Vscc_top.mk)
 	./obj_dir_scc8530/Vscc_tb
 
+# Standalone USRobotics Courier HST Virtual Telnet Modem unit test.
+modemtest:
+	$V -cc --exe --top-module hayes_modem -GGUARD_TICKS=20000 -GRING_TICKS=250000 --Mdir ./obj_dir_modem -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/uart +incdir+../rtl -CFLAGS "-O2" ../rtl/dpram.sv ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/hayes_modem.sv modem_tb.cpp -o Vmodem_tb
+	(cd obj_dir_modem; make -f Vhayes_modem.mk)
+	./obj_dir_modem/Vmodem_tb
+
+# Standalone Slot 2 Super Serial Card + USRobotics HST Virtual Modem integration test.
+ssctest:
+	$V -cc --exe --top-module ssc_modem_top --Mdir ./obj_dir_ssc -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl -I../rtl/uart +incdir+../rtl -CFLAGS "-O2" rtl/ssc_modem_top.sv ../rtl/rom.v ../rtl/dpram.sv ../rtl/uart/rxuart.v ../rtl/uart/txuart.v ../rtl/super_serial_card.sv ../rtl/passport_midi.sv ../rtl/hayes_modem.sv ssc_modem_tb.cpp -o Vssc_modem_tb
+	(cd obj_dir_ssc; make -f Vssc_modem_top.mk)
+	./obj_dir_ssc/Vssc_modem_tb
+
+# Standalone TransWarp GS 0-BRAM diagnostic windows + WOZ 16KB/ping-pong unit test.
+woztest:
+	$V -cc --exe --timescale-override 1ps/1ps -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl --top-module woz_top --Mdir ./obj_dir_woz -CFLAGS "-O2" \
+		rtl/woz_top.sv ../rtl/bram.sv ../rtl/twgs_regs.sv ../rtl/twgs_nvram.sv ../rtl/twgs_rom.sv ../rtl/twgs_card.sv ../rtl/flux_drive.v ../rtl/woz_floppy_controller.sv sim/iigs_fmt.cpp woz_tb.cpp -o Vwoz_tb
+	(cd obj_dir_woz; make -f Vwoz_top.mk)
+	./obj_dir_woz/Vwoz_tb
+
+# Standalone Applied Engineering / ReActiveMicro Phasor (2x R6522 + 4x AY-3-8913 + SSI-263) unit test.
+phasortest:
+	$V -cc --exe --top-module phasor --Mdir ./obj_dir_phasor -Wno-TIMESCALEMOD $(V_NOWARN_DECL) -Wno-fatal -I../rtl +incdir+../rtl -CFLAGS "-O2" ../rtl/via6522.sv ../rtl/ay8913.sv ../rtl/ssi263.sv ../rtl/phasor.sv phasor_tb.cpp -o Vphasor_tb
+	(cd obj_dir_phasor; make -f Vphasor.mk)
+	./obj_dir_phasor/Vphasor_tb
+
+# Automated Apple IIgs ROM 01 & ROM 03 built-in diagnostic self-test + Mega II $C041/$C046/$C048 gate.
+selftest: $(EXE)
+	bash ./selftest.sh
+
 clean:
 	rm -f obj_dir/*
-	rm -rf obj_dir_mmu obj_dir_scc8530
+	rm -rf obj_dir_mmu obj_dir_audio obj_dir_cpu obj_dir_vgc obj_dir_periph obj_dir_hdd obj_dir_scc8530 obj_dir_modem obj_dir_ssc obj_dir_woz obj_dir_phasor
